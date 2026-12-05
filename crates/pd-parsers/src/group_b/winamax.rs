@@ -21,7 +21,9 @@ use std::collections::HashMap;
 /// - Missing `Uncalled bet`: computed from contributor difference and deducted from Winamax's
 ///   gross `collected` payout so chip balance = 0 and net matches to the cent.
 /// - HU push over all-in written as raise (`winamax-raise-over-allin`): normalized cleanly to `Call`.
-/// - Dead SB hands.
+/// - Dead SB hands: `posts small blind X out of position` and an SB posted by a player who also
+///   posts a BB are dead money (counted in the pot, never part of that player's street bet).
+/// - ESCAPE (fast-fold) `Escape to Pot: total X` money added to the pot by the room.
 pub struct WinamaxParser;
 
 impl RoomParser for WinamaxParser {
@@ -276,6 +278,11 @@ impl RoomParser for WinamaxParser {
         let mut collected_list: Vec<(usize, u8, Units)> = Vec::new(); // (seat_idx, board_idx, amt)
         let mut summary_collects: Vec<(usize, Units)> = Vec::new();
         let mut seat_had_activity = vec![false; n];
+        // ESCAPE `Escape to Pot: total X` (room money added to the pot, not posted by any seat)
+        let mut escape_units: Units = 0;
+        // Index in `events` of each seat's live `posts small blind` (to demote it to dead money
+        // when the same seat also posts a big blind).
+        let mut live_sb_event: Vec<Option<usize>> = vec![None; n];
 
         for &raw_line in &lines[body_start..] {
             let line = raw_line.trim();
@@ -423,6 +430,15 @@ impl RoomParser for WinamaxParser {
                 continue;
             }
 
+            // ESCAPE tables: `Escape to Pot: total 0.50€`
+            if let Some(rest) = line.strip_prefix("Escape to Pot:") {
+                let tok = rest.trim().trim_start_matches("total").trim();
+                if let Some(u) = parse_units(tok.split_whitespace().next().unwrap_or("")) {
+                    escape_units += u.max(0);
+                }
+                continue;
+            }
+
             // `Dealt to <nick> [cards]`
             if let Some(rest) = line.strip_prefix("Dealt to ") {
                 if let Some(open) = rest.rfind('[') {
@@ -472,7 +488,22 @@ impl RoomParser for WinamaxParser {
                     events.push(ev);
                 }
             } else if let Some(after) = clean.strip_prefix("posts small blind ") {
-                if let Some(amt) = parse_units(after.split_whitespace().next().unwrap_or("")) {
+                let dead_oop = after.trim_end().ends_with("out of position");
+                if dead_oop {
+                    // Dead SB: in the pot, but never part of this seat's street bet.
+                    if let Some(amt) = parse_units(after.split_whitespace().next().unwrap_or("")) {
+                        let add = amt.max(0).min(stacks[idx]);
+                        stacks[idx] -= add;
+                        put[idx] += add;
+                        if stacks[idx] == 0 && add > 0 {
+                            allin[idx] = true;
+                        }
+                        seat_had_activity[idx] = true;
+                        let mut ev = RawEvent::simple(sno, Street::Preflop, ActionKind::PostDead, amt);
+                        ev.is_allin_marked = is_allin;
+                        events.push(ev);
+                    }
+                } else if let Some(amt) = parse_units(after.split_whitespace().next().unwrap_or("")) {
                     let add = amt.max(0).min(stacks[idx]);
                     stacks[idx] -= add;
                     put[idx] += add;
@@ -486,9 +517,17 @@ impl RoomParser for WinamaxParser {
                     seat_had_activity[idx] = true;
                     let mut ev = RawEvent::simple(sno, Street::Preflop, ActionKind::PostSb, amt);
                     ev.is_allin_marked = is_allin;
+                    live_sb_event[idx] = Some(events.len());
                     events.push(ev);
                 }
             } else if let Some(after) = clean.strip_prefix("posts big blind ") {
+                // A seat posting both SB and BB: its SB becomes dead money.
+                if let Some(ei) = live_sb_event[idx].take() {
+                    let sb_amt = events[ei].amount.max(0).min(street_put[idx]);
+                    street_put[idx] -= sb_amt;
+                    events[ei].action = ActionKind::PostDead;
+                    max_bet = street_put.iter().copied().max().unwrap_or(0);
+                }
                 if let Some(amt) = parse_units(after.split_whitespace().next().unwrap_or("")) {
                     let add = amt.max(0).min(stacks[idx]);
                     stacks[idx] -= add;
@@ -681,7 +720,8 @@ impl RoomParser for WinamaxParser {
         }
 
         // 1) Deduct any fake HU raise-over-allin excess that Winamax included in collected
-        let total_put: Units = put.iter().sum();
+        // Room-added ESCAPE money is paid out inside `collected` exactly like player money.
+        let total_put: Units = put.iter().sum::<Units>() + escape_units;
         let mut total_col: Units = collected_list.iter().map(|(_, _, a)| *a).sum();
         for idx in 0..n {
             if normalized_excess[idx] > 0 && total_col > total_put - rake_units {
@@ -784,7 +824,7 @@ impl RoomParser for WinamaxParser {
             tournament_level,
             rake_units,
             splash_fee_units: 0,
-            splash_dropped_units: 0,
+            splash_dropped_units: escape_units,
             jackpot_units: 0,
             cashout_fee_units: 0,
             total_pot_reported,

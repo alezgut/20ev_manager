@@ -265,6 +265,242 @@ Seat 2: Shorty (big blind) showed [Kh Kd] and lost
         assert_eq!(hero.rec.net_units, 1000 * UNIT_SCALE);
     }
 
+    /// Checks one anonymized real Winamax cash hand end to end: parse + canonicalize with zero imbalance.
+    fn winamax_cash_ok(hh: &str) -> pd_model::CanonicalHand {
+        let parser = winamax::WinamaxParser;
+        assert!(parser.can_parse(hh));
+        let raw = parser.parse_hand(hh).expect("parse Winamax cash");
+        let ch = canonicalize_and_verify(raw, 2, 1).expect("canonicalize Winamax cash");
+        assert_eq!(ch.accounting.imbalance_units, 0);
+        ch
+    }
+
+    #[test]
+    fn unit_winamax_escape_to_pot_room_money() {
+        // Real ESCAPE hands (names anonymized): the room adds `Escape to Pot` money to the pot.
+        let hh1 = "\
+Winamax Poker - ESCAPE \"Floride\" - HandId: #23051574-183474-1792253538 - Holdem no limit (0.05€/0.10€) - 2026/10/17 16:12:18 UTC
+Table: 'Floride' 6-max (real money) Seat #6 is the button
+Seat 1: PlayerA (2.98€)
+Seat 2: PlayerB (15.47€)
+Seat 3: Hero (10.41€)
+Seat 4: PlayerD (2.42€)
+Seat 5: PlayerE (5.74€)
+Seat 6: PlayerF (8.14€)
+Escape to Pot: total 0.50€
+*** ANTE/BLINDS ***
+PlayerA posts small blind 0.05€
+PlayerB posts big blind 0.10€
+Dealt to Hero [Js 7h]
+*** PRE-FLOP ***
+Hero folds
+PlayerD folds
+PlayerE folds
+PlayerF calls 0.10€
+PlayerA raises 2.88€ to 2.98€ and is all-in
+PlayerB folds
+PlayerF folds
+PlayerA collected 3.68€ from pot
+*** SUMMARY ***
+Total pot 3.68€ | No rake
+Seat 1: PlayerA (small blind) won 3.68€
+";
+        let ch = winamax_cash_ok(hh1);
+        let a = ch.players.iter().find(|p| p.player_name == "PlayerA").unwrap();
+        // won 3.68 after putting 2.98 in
+        assert_eq!(a.rec.net_units, 70 * UNIT_SCALE / 100);
+
+        let hh2 = "\
+Winamax Poker - ESCAPE \"Floride\" - HandId: #23051574-265396-1792343819 - Holdem no limit (0.05€/0.10€) - 2026/10/18 17:16:59 UTC
+Table: 'Floride' 6-max (real money) Seat #6 is the button
+Seat 1: PlayerA (1.52€)
+Seat 2: PlayerB (10.67€)
+Seat 3: PlayerC (8.42€)
+Seat 4: Hero (10€)
+Seat 5: PlayerE (2.10€)
+Seat 6: PlayerF (19.40€)
+Escape to Pot: total 1€
+*** ANTE/BLINDS ***
+PlayerA posts small blind 0.05€
+PlayerB posts big blind 0.10€
+Dealt to Hero [3s 3c]
+*** PRE-FLOP ***
+PlayerC raises 0.10€ to 0.20€
+Hero folds
+PlayerE calls 0.20€
+PlayerF raises 1€ to 1.20€
+PlayerA raises 0.32€ to 1.52€ and is all-in
+PlayerB folds
+PlayerC folds
+PlayerE folds
+PlayerF calls 0.32€
+*** FLOP *** [Ts 4h 5d]
+*** TURN *** [Ts 4h 5d][Jc]
+*** RIVER *** [Ts 4h 5d Jc][8d]
+*** SHOW DOWN ***
+PlayerA shows [9c 9d] (One pair : 9)
+PlayerF shows [Tc Ah] (One pair : Tens)
+PlayerF collected 4.19€ from pot
+*** SUMMARY ***
+Total pot 4.19€ | Rake 0.35€
+Board: [Ts 4h 5d Jc 8d]
+Seat 1: PlayerA (small blind) showed [9c 9d] and lost with One pair : 9
+Seat 6: PlayerF (button) showed [Tc Ah] and won 4.19€ with One pair : Tens
+";
+        winamax_cash_ok(hh2);
+    }
+
+    #[test]
+    fn unit_winamax_dead_blind_out_of_position() {
+        // 1) Dead SB only (`posts small blind X out of position`), later a full `calls 0.50€`.
+        let sb_only = "\
+Winamax Poker - CashGame - HandId: #22992953-544-1790890416 - Holdem no limit (0.10€/0.20€) - 2026/10/01 21:33:36 UTC
+Table: 'Alcorcon 06' 9-max (real money) Seat #1 is the button
+Seat 1: PlayerA (40.06€)
+Seat 2: PlayerB (20.90€)
+Seat 3: PlayerC (19.64€)
+Seat 4: PlayerD (15.56€)
+Seat 5: Hero (21.23€)
+Seat 6: PlayerF (66.94€)
+Seat 7: PlayerG (16.10€)
+Seat 8: PlayerH (4.80€)
+Seat 9: PlayerI (40.06€)
+*** ANTE/BLINDS ***
+PlayerB posts small blind 0.10€
+PlayerC posts big blind 0.20€
+PlayerH posts small blind 0.10€ out of position
+Dealt to Hero [5s As]
+*** PRE-FLOP ***
+PlayerD folds
+Hero raises 0.30€ to 0.50€
+PlayerF calls 0.50€
+PlayerG folds
+PlayerH calls 0.50€
+PlayerI folds
+PlayerA folds
+PlayerB folds
+PlayerC calls 0.30€
+*** FLOP *** [Jh Th 8d]
+PlayerC checks
+Hero checks
+PlayerF checks
+PlayerH checks
+*** TURN *** [Jh Th 8d][Jc]
+PlayerC bets 0.77€
+Hero folds
+PlayerF folds
+PlayerH calls 0.77€
+*** RIVER *** [Jh Th 8d Jc][2s]
+PlayerC checks
+PlayerH checks
+*** SHOW DOWN ***
+PlayerH shows [8h 7s] (Two pairs : Jacks and 8)
+PlayerC shows [Ad Js] (Trips of Jacks)
+PlayerC collected 3.52€ from pot
+*** SUMMARY ***
+Total pot 3.52€ | Rake 0.22€
+Board: [Jh Th 8d Jc 2s]
+Seat 3: PlayerC (big blind) showed [Ad Js] and won 3.52€ with Trips of Jacks
+Seat 8: PlayerH showed [8h 7s] and lost with Two pairs : Jacks and 8
+";
+        let ch = winamax_cash_ok(sb_only);
+        let h = ch.players.iter().find(|p| p.player_name == "PlayerH").unwrap();
+        // dead 0.10 + 0.50 + 0.77 lost
+        assert_eq!(h.rec.net_units, -137 * UNIT_SCALE / 100);
+
+        // 2) SB + BB out of position from the same seat: SB dead, BB live (then `checks`).
+        let sb_bb = "\
+Winamax Poker - CashGame - HandId: #22968701-627-1790371060 - Holdem no limit (0.10€/0.20€) - 2026/09/25 21:17:40 UTC
+Table: 'Dakar 02' 9-max (real money) Seat #7 is the button
+Seat 1: PlayerA (35.31€)
+Seat 2: PlayerB (21.19€)
+Seat 3: PlayerC (26.45€)
+Seat 4: PlayerD (25.90€)
+Seat 5: PlayerE (16.48€)
+Seat 6: PlayerF (17.87€)
+Seat 7: PlayerG (17.25€)
+Seat 8: PlayerH (35.73€)
+Seat 9: PlayerI (21.12€)
+*** ANTE/BLINDS ***
+PlayerH posts small blind 0.10€
+PlayerI posts big blind 0.20€
+PlayerF posts small blind 0.10€ out of position
+PlayerF posts big blind 0.20€ out of position
+Dealt to PlayerI [4c Ac]
+*** PRE-FLOP ***
+PlayerA folds
+PlayerB folds
+PlayerC folds
+PlayerE calls 0.20€
+PlayerF checks
+PlayerG folds
+PlayerH calls 0.10€
+PlayerI checks
+*** FLOP *** [8d 8s Ah]
+PlayerH checks
+PlayerI checks
+PlayerE checks
+PlayerF checks
+*** TURN *** [8d 8s Ah][5h]
+PlayerH checks
+PlayerI bets 0.50€
+PlayerE calls 0.50€
+PlayerF folds
+PlayerH folds
+*** RIVER *** [8d 8s Ah 5h][Qh]
+PlayerI bets 1.10€
+PlayerE raises 2.28€ to 3.38€
+PlayerI folds
+PlayerE collected 6.14€ from pot
+*** SUMMARY ***
+Total pot 6.14€ | Rake 0.24€
+Board: [8d 8s Ah 5h Qh]
+Seat 5: PlayerE won 6.14€
+";
+        let ch = winamax_cash_ok(sb_bb);
+        let f = ch.players.iter().find(|p| p.player_name == "PlayerF").unwrap();
+        assert_eq!(f.rec.net_units, -30 * UNIT_SCALE / 100);
+
+        // 3) A seat posts a plain SB and also a BB out of position: its SB becomes dead money.
+        let sb_then_bb_oop = "\
+Winamax Poker - CashGame - HandId: #23053965-180-1792094080 - Holdem no limit (0.10€/0.20€) - 2026/10/15 19:54:40 UTC
+Table: 'Dakar 06' 9-max (real money) Seat #6 is the button
+Seat 1: PlayerA (21.44€)
+Seat 2: PlayerB (20.12€)
+Seat 3: PlayerC (18.60€)
+Seat 4: PlayerD (25.78€)
+Seat 5: PlayerE (65.74€)
+Seat 6: PlayerF (20€)
+Seat 7: PlayerG (0€)
+Seat 8: PlayerH (21.17€)
+Seat 9: Hero (26.99€)
+*** ANTE/BLINDS ***
+PlayerE posts small blind 0.10€
+PlayerH posts big blind 0.20€
+PlayerE posts big blind 0.20€ out of position
+Dealt to Hero [3h 5h]
+*** PRE-FLOP ***
+Hero folds
+PlayerA folds
+PlayerB folds
+PlayerC raises 0.20€ to 0.50€
+PlayerE calls 0.30€
+PlayerF folds
+PlayerH folds
+*** FLOP *** [Qd Kc Js]
+PlayerC bets 0.50€
+PlayerE folds
+PlayerC collected 1.73€ from pot
+*** SUMMARY ***
+Total pot 1.73€ | Rake 0.07€
+Board: [Qd Kc Js]
+Seat 3: PlayerC won 1.73€
+";
+        let ch = winamax_cash_ok(sb_then_bb_oop);
+        let e = ch.players.iter().find(|p| p.player_name == "PlayerE").unwrap();
+        assert_eq!(e.rec.net_units, -60 * UNIT_SCALE / 100);
+    }
+
     #[test]
     fn unit_chico_hu_allin_call_written_as_raise_normalized() {
         // Chico HU call-as-raise normalization pattern (#1581460932)

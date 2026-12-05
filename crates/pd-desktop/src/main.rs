@@ -525,8 +525,11 @@ fn build_hud_webview(
     let wvb = WebViewBuilder::new_with_web_context(ctx)
         .with_url(&url)
         .with_initialization_script(token_init_script)
-        .with_transparent(true)
-        .with_background_color((0x0e, 0x10, 0x12, 0xff))
+        // Opaque on purpose: the window region already cuts the overlay down to the panels, and a
+        // transparent WebView/window shows the host's light background for a frame whenever a
+        // panel shrinks or grows before the region follows (seen as a white flash on hover).
+        .with_transparent(false)
+        .with_background_color((0x11, 0x12, 0x14, 0xff))
         .with_focused(false)
         .with_hotkeys_zoom(false)
         .with_devtools(devtools_enabled)
@@ -1173,7 +1176,8 @@ fn run() -> Result<()> {
                     let wb = WindowBuilder::new()
                         .with_title(format!("HUD · {}", t.table_name))
                         .with_decorations(false)
-                        .with_transparent(true)
+                        .with_transparent(false)
+                        .with_background_color((0x11, 0x12, 0x14, 0xff))
                         .with_resizable(false)
                         .with_focused(false)
                         .with_visible(false)

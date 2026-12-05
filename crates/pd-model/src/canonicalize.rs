@@ -220,6 +220,22 @@ pub fn canonicalize_and_verify(
     hand_uid: u64,
     upload_id: u32,
 ) -> Result<CanonicalHand, QuarantineReason> {
+    canonicalize_inner(raw, hand_uid, upload_id, true)
+}
+
+/// Same as [`canonicalize_and_verify`] for a hand that is still being played (live HUD): skips
+/// the end-of-hand checks (chip conservation, a dealt street nobody has acted on yet). Never use
+/// it for imported hands.
+pub fn canonicalize_hand_in_progress(raw: RawParsedHand) -> Result<CanonicalHand, QuarantineReason> {
+    canonicalize_inner(raw, 0, 0, false)
+}
+
+fn canonicalize_inner(
+    raw: RawParsedHand,
+    hand_uid: u64,
+    upload_id: u32,
+    strict: bool,
+) -> Result<CanonicalHand, QuarantineReason> {
     if raw.bb_units <= 0 {
         return Err(QuarantineReason::InvalidBigBlind);
     }
@@ -1060,7 +1076,7 @@ pub fn canonicalize_and_verify(
     } else {
         0
     };
-    if max_dealt_street >= 1 {
+    if strict && max_dealt_street >= 1 {
         let final_live_with_chips = (0..n)
             .filter(|&i| {
                 participated[i]
@@ -1098,7 +1114,7 @@ pub fn canonicalize_and_verify(
         - raw.cashout_fee_units;
 
     // Allow <= 1 cent (100 units) for minor split-pot odd-cent rounding; quarantine anything larger.
-    if imbalance_units.abs() > chip_tolerance {
+    if strict && imbalance_units.abs() > chip_tolerance {
         return Err(QuarantineReason::ChipImbalance {
             imbalance_units,
             bb_units: raw.bb_units,

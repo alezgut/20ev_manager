@@ -1369,6 +1369,10 @@ pub struct ImportedPage {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub panels: Vec<ImportedPanelMeta>,
     pub cells: Vec<ImportedCell>,
+    /// H2N3 HUD: per-table visibility conditions (`StatPageItem.display_options`), indexed by
+    /// `ImportedCell::panel_idx`. Empty when no table of the page has any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub panel_display_options: Vec<Option<DisplayOptions>>,
 }
 
 /// Current layout decoding version for `ImportedPopup`.

@@ -1238,8 +1238,22 @@ fn resolve_stats_tables_to_page(
     let mut page_max_row = 0u32;
     let mut page_max_col = 0u32;
 
+    let mut panel_display_options: Vec<Option<DisplayOptions>> = Vec::with_capacity(tables.len());
     for (idx, (item, table)) in tables.iter().enumerate() {
         let panel_idx = idx as u16;
+        if let Some(o) = item.display_options.as_ref() {
+            for &fid in o.filters_to_hit.iter().chain(o.excluding_filters.iter()) {
+                if fid != 0 {
+                    acc.referenced_filters.insert(fid);
+                }
+            }
+            if let Some(fid) = o.opportunities_filter_id {
+                if fid != 0 {
+                    acc.referenced_filters.insert(fid);
+                }
+            }
+        }
+        panel_display_options.push(item.display_options.clone());
         let (rows, cols) = append_stats_table_cells(catalog, table, panel_idx, &mut cells, acc);
         page_max_row = page_max_row.max(rows);
         page_max_col = page_max_col.max(cols);
@@ -1276,6 +1290,11 @@ fn resolve_stats_tables_to_page(
         layout: None,
         panels,
         cells,
+        panel_display_options: if panel_display_options.iter().any(Option::is_some) {
+            panel_display_options
+        } else {
+            Vec::new()
+        },
     }
 }
 
@@ -1665,6 +1684,21 @@ fn append_stats_table_cells(
             CellContent::NotesIcon => ImportedCellKind::NotesIcon,
             CellContent::Unknown { .. } => ImportedCellKind::Empty,
         };
+
+        // Dynamic HUD visibility conditions are H2N filters too (evaluated on the hand in
+        // progress): carry their definitions so the live HUD can compile them.
+        if let Some(o) = c.display_options.as_ref() {
+            for &fid in o.filters_to_hit.iter().chain(o.excluding_filters.iter()) {
+                if fid != 0 {
+                    acc.referenced_filters.insert(fid);
+                }
+            }
+            if let Some(fid) = o.opportunities_filter_id {
+                if fid != 0 {
+                    acc.referenced_filters.insert(fid);
+                }
+            }
+        }
 
         cells.push(ImportedCell {
             panel_idx,

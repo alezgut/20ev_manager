@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../../api/client';
 import type { PointerEvent as ReactPointerEvent } from 'react';
-import type { HudConfig, HudSeat, HudTableResponse } from '../../api/client';
+import type { HudConfig, HudDynPanel, HudDynResponse, HudSeat, HudTableResponse } from '../../api/client';
 import { HudStatPanelBody, hudCardPlacement } from './HudStatPanel';
 
 /**
@@ -108,6 +108,7 @@ export function HudOverlay() {
     []
   );
   const [data, setData] = useState<HudTableResponse | null>(null);
+  const [dyn, setDyn] = useState<HudDynResponse | null>(null);
   const [cfg, setCfg] = useState<HudConfig | null>(null);
   const [hoverSeat, setHoverSeat] = useState<number | null>(null);
   const rootRef = useRef<HTMLDivElement | null>(null);
@@ -172,6 +173,31 @@ export function HudOverlay() {
       ctrl.current?.abort();
     };
   }, [tableName]);
+
+  // Dynamic HUD: follows the hand in progress (Winamax client log), so it polls faster.
+  const dynEnabled = !!cfg?.dynamic_enabled && !!cfg?.dynamic_popup_id;
+  useEffect(() => {
+    if (!tableName || !dynEnabled) {
+      setDyn(null);
+      return undefined;
+    }
+    let alive = true;
+    let timer: number | undefined;
+    const tick = async () => {
+      try {
+        const res = await api.hudDynamic(tableName);
+        if (alive) setDyn(res.active ? res : null);
+      } catch {
+        /* keep the last state */
+      }
+      if (alive) timer = window.setTimeout(tick, 700);
+    };
+    void tick();
+    return () => {
+      alive = false;
+      if (timer !== undefined) window.clearTimeout(timer);
+    };
+  }, [tableName, dynEnabled]);
 
   /**
    * Sends the visible/clickable rectangles to the native side, which clips the window to them.
@@ -374,9 +400,22 @@ export function HudOverlay() {
           if (!slots[idx]) return null;
           const pos = panelPos(idx, seat.is_hero);
           const st = seat.stats;
+          const dynSeat = dyn?.seats.find((d) => d.name === seat.name);
+          const below = pos.y <= 0.55;
           return (
+            <div key={`${seat.seat_no}:${seat.name}`} style={{ display: 'contents' }}>
+            {dynSeat && dynSeat.panels.length > 0 && hoverSeat !== seat.seat_no ? (
+              <div
+                className={`hud-dyn ${below ? 'is-below' : 'is-above'}`}
+                data-hud-hit=""
+                style={{ left: `${pos.x * 100}%`, top: `${pos.y * 100}%` }}
+              >
+                {dynSeat.panels.map((p, i) => (
+                  <DynPanel key={`${p.page}:${i}`} panel={p} />
+                ))}
+              </div>
+            ) : null}
             <div
-              key={`${seat.seat_no}:${seat.name}`}
               data-hud-hit=""
               className={`hud-panel${seat.is_hero ? ' is-hero' : ''}${seat.sitting_stats ? ' is-sitting' : ''}`}
               style={{ left: `${pos.x * 100}%`, top: `${pos.y * 100}%` }}
@@ -406,8 +445,41 @@ export function HudOverlay() {
                 }
               />
             </div>
+            </div>
           );
         })}
+    </div>
+  );
+}
+
+/** One table of the dynamic HUD (cells already filtered to the current hand). */
+function DynPanel({ panel }: { panel: HudDynPanel }) {
+  return (
+    <div
+      className="hud-dyn-panel"
+      style={{
+        gridTemplateColumns: `repeat(${panel.cols}, auto)`,
+        background: panel.background ?? undefined,
+      }}
+      title={panel.page}
+    >
+      {panel.cells.map((c, i) => (
+        <span
+          key={i}
+          className={`hud-dyn-cell${c.opps !== undefined ? ' is-stat' : ''}`}
+          style={{
+            gridRow: c.row + 1,
+            gridColumn: `${c.col + 1} / span ${c.col_span}`,
+            color: c.fg ?? undefined,
+            background: c.bg ?? undefined,
+            fontWeight: c.bold ? 700 : 500,
+            fontSize: c.font_size ? `${Math.max(0.7, Math.min(1.4, c.font_size / 12))}em` : undefined,
+          }}
+          title={c.opps !== undefined ? `${c.opps} opp.` : undefined}
+        >
+          {c.text}
+        </span>
+      ))}
     </div>
   );
 }

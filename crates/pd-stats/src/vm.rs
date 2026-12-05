@@ -334,6 +334,11 @@ pub struct LineStep {
     pub full_raise: Option<bool>,
     #[serde(default)]
     pub posted_straddle: Option<bool>,
+    /// Actor is (Some(true)) / is not (Some(false)) the room hero (H2N `IsHeroByNickname` /
+    /// `IsNotHeroByNickname` on a villain action). Hero seats are known only when the caller sets
+    /// `HandScratch::extra_hero_seats` (live HUD); otherwise only the subject's own hero flag counts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub actor_is_hero: Option<bool>,
     #[serde(default)]
     pub position: Option<Position>,
     #[serde(default)]
@@ -388,6 +393,7 @@ impl LineStep {
             allin: None,
             full_raise: None,
             posted_straddle: None,
+            actor_is_hero: None,
             position: None,
             position_mask: None,
             min_size_bp: None,
@@ -611,6 +617,7 @@ const TOK_IS_FOLD: u16 = 1 << 11;
 const TOK_IS_IP_VPIPED: u16 = 1 << 12;
 const TOK_IS_OOP_VPIPED: u16 = 1 << 13;
 const TOK_POSTED_STRADDLE: u16 = 1 << 14;
+const TOK_IS_HERO: u16 = 1 << 15;
 
 #[inline]
 fn finalize_street_tokens(
@@ -772,6 +779,11 @@ fn step_matches_token(
     }
     if let Some(req_straddle) = step.posted_straddle {
         if ((tok.flags & TOK_POSTED_STRADDLE) != 0) != req_straddle {
+            return false;
+        }
+    }
+    if let Some(req_hero) = step.actor_is_hero {
+        if ((tok.flags & TOK_IS_HERO) != 0) != req_hero {
             return false;
         }
     }
@@ -5344,6 +5356,8 @@ pub(crate) struct HandScratch {
     pub went_to_sd: bool,
     pub hero_had_allin: bool,
     pub hero_posted_straddle: bool,
+    /// Seats of the room hero, set by callers that know them (live HUD); never reset by replay.
+    pub extra_hero_seats: u16,
     pub starting_eff_stack: Units,
     pub first_dec_own_stack: Units,
     pub first_dec_eff_stack: Units,
@@ -5412,6 +5426,7 @@ impl HandScratch {
             went_to_sd: false,
             hero_had_allin: false,
             hero_posted_straddle: false,
+            extra_hero_seats: 0,
             starting_eff_stack: 0,
             first_dec_own_stack: 0,
             first_dec_eff_stack: 0,
@@ -5651,6 +5666,12 @@ impl HandScratch {
         let mut allin_before_street = [false; 16];
         let mut vpiped = [false; 16];
         let mut straddle_seats_mask: u16 = 0;
+        let hero_seats_mask: u16 = self.extra_hero_seats
+            | if (player.preflop_flags & pf_flags::IS_HERO) != 0 {
+                1u16 << (player.seat_idx & 15)
+            } else {
+                0
+            };
         let mut seat_stack = [0i64; 16];
         let mut seat_stack_known = [false; 16];
         let mut seat_initial_stack = [0i64; 16];
@@ -6248,6 +6269,9 @@ impl HandScratch {
                 }
                 if (straddle_seats_mask & (1u16 << s)) != 0 {
                     tflags |= TOK_POSTED_STRADDLE;
+                }
+                if (hero_seats_mask & (1u16 << s)) != 0 {
+                    tflags |= TOK_IS_HERO;
                 }
                 let (
                     sz_bp,
@@ -11016,5 +11040,36 @@ fn eval_ast(
                 eval_ast(else_branch, registry, results, cache, visiting)
             }
         }
+    }
+}
+
+/// Evaluates plain stats on one in-memory hand (live HUD: the hand still being played).
+/// Compile once, call [`SingleHandEvaluator::actions_fired`] per player.
+pub struct SingleHandEvaluator {
+    batch: CompiledBatch,
+    n: usize,
+}
+
+impl SingleHandEvaluator {
+    pub fn new(defs: &[PlainStatDef]) -> Self {
+        Self { batch: CompiledBatch::compile(defs), n: defs.len() }
+    }
+
+    /// For each stat (in `defs` order): did its action happen for `player` in this hand?
+    pub fn actions_fired(
+        &self,
+        hand: &pd_model::binary::HandRec,
+        player: &pd_model::binary::PlayerHandRec,
+        events: &[pd_model::binary::EventV2Rec],
+        hero_seat: Option<u8>,
+    ) -> Vec<bool> {
+        let cf = crate::query::QueryFilter::default().compile(&crate::query::Subject::AllPlayers);
+        let mut scratch = HandScratch::new();
+        scratch.extra_hero_seats = hero_seat.map(|s| 1u16 << (s & 15)).unwrap_or(0);
+        let mut fired = vec![0u32; self.n];
+        let mut accs = vec![StatAccumulator::default(); self.n];
+        self.batch
+            .eval_hand_into(hand, player, events, &cf, &mut scratch, &mut fired, 1, &mut accs);
+        accs.iter().map(|a| a.actions > 0).collect()
     }
 }

@@ -807,6 +807,7 @@ pub fn import_popupstudio_project(project: &PopupStudioProject) -> ImportedPopup
                 layout,
                 panels: Vec::new(),
                 cells,
+                panel_display_options: Vec::new(),
             }
         })
         .collect();

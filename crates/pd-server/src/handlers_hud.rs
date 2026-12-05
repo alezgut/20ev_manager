@@ -40,6 +40,11 @@ pub struct HudConfig {
     pub opacity: f64,
     /// Font scale `0.6..=2.0`.
     pub scale: f64,
+    /// Show the dynamic HUD (imported H2N3 HUD with per-situation display options) next to
+    /// the panels, driven by the hand in progress from the Winamax client log.
+    pub dynamic_enabled: bool,
+    /// Popup id of that HUD (`None` = off).
+    pub dynamic_popup_id: Option<i64>,
 }
 
 impl Default for HudConfig {
@@ -50,6 +55,8 @@ impl Default for HudConfig {
             popup_id: None,
             opacity: 0.92,
             scale: 1.0,
+            dynamic_enabled: false,
+            dynamic_popup_id: None,
         }
     }
 }
@@ -66,6 +73,7 @@ impl HudConfig {
             .take(16)
             .collect();
         self.popup_id = self.popup_id.filter(|&p| p > 0);
+        self.dynamic_popup_id = self.dynamic_popup_id.filter(|&p| p > 0);
         self
     }
 }

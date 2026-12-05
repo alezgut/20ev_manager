@@ -750,6 +750,13 @@ export const api = {
       signal,
     }),
 
+  hudDynamic: (tableName: string, signal?: AbortSignal) =>
+    requestJson<HudDynResponse>('/api/hud/dynamic', {
+      method: 'POST',
+      body: JSON.stringify({ table_name: tableName }),
+      signal,
+    }),
+
   hudPlayerDetail: (playerId: number, signal?: AbortSignal) =>
     requestJson<HudPlayerDetail>('/api/hud/player-detail', {
       method: 'POST',
@@ -1425,6 +1432,45 @@ export interface HudConfig {
   popup_id: number | null;
   opacity: number;
   scale: number;
+  dynamic_enabled: boolean;
+  dynamic_popup_id: number | null;
+}
+
+/** One cell of a dynamic HUD table (hidden rows / columns already removed). */
+export interface HudDynCell {
+  row: number;
+  col: number;
+  col_span: number;
+  text: string;
+  fg?: string;
+  bg?: string;
+  font_size?: number;
+  bold: boolean;
+  opps?: number;
+}
+
+export interface HudDynPanel {
+  page: string;
+  rows: number;
+  cols: number;
+  background?: string;
+  cells: HudDynCell[];
+}
+
+export interface HudDynSeat {
+  name: string;
+  position: string;
+  folded: boolean;
+  panels: HudDynPanel[];
+}
+
+export interface HudDynResponse {
+  active: boolean;
+  reason?: string;
+  hand_id?: string;
+  street: number;
+  finished: boolean;
+  seats: HudDynSeat[];
 }
 
 export interface HudSeatStats {

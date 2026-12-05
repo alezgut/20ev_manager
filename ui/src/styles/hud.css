@@ -223,3 +223,35 @@
 /* Replayer: the card overlays neighbouring seats, the dealer button and bet chips. */
 .hud-panel.hud-inline .hud-card { font-size: 11px; z-index: 30; }
 .tbl-seat:has(.hud-inline:hover) { z-index: 40; }
+
+/* Dynamic HUD (imported H2N3 HUD, tables matching the hand in progress). Hangs under / over
+   the capsule; its own clip rectangle on the live overlay. */
+.hud-dyn {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.15em;
+  font-size: 0.62em;
+  pointer-events: auto;
+  z-index: 5;
+}
+.hud-dyn.is-below { transform: translate(-50%, 1.15em); }
+.hud-dyn.is-above { transform: translate(-50%, calc(-100% - 1.15em)); }
+.hud-dyn-panel {
+  display: grid;
+  gap: 1px;
+  padding: 1px;
+  border-radius: 0.3em;
+  background: #2c2c2c;
+  font-family: 'Roboto', 'Segoe UI', system-ui, sans-serif;
+  line-height: 1.15;
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+.hud-dyn-cell {
+  padding: 0.05em 0.3em;
+  color: #c8c8c8;
+  text-align: center;
+}
+.hud-dyn-cell.is-stat { color: #ffffff; }

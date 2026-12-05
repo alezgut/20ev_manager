@@ -725,7 +725,9 @@ fn compile_history_step(
                     extra.push(Pred::not(Pred::IsHeroByNickname));
                 }
             }
-            15 | 36 | 37 | 38 | 43 | 45 | 46 => {
+            15 => step.actor_is_hero = Some(true),
+            46 => step.actor_is_hero = Some(false),
+            36 | 37 | 38 | 43 | 45 => {
                 let pname = p.name.as_deref().unwrap_or("player_type");
                 notes.warnings.push(format!("action_param:p{}({pname})", p.id));
             }

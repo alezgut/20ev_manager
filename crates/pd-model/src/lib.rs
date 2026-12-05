@@ -9,7 +9,7 @@ pub use binary::{
     EventV2Rec, HandRec, PlayerCsrEntry, PlayerHandRec, RawIndexEntry, SegmentHeader,
     SEGMENT_MAGIC, SEGMENT_VERSION,
 };
-pub use canonicalize::{canonicalize_and_verify, CanonicalHand, CanonicalPlayer};
+pub use canonicalize::{canonicalize_and_verify, canonicalize_hand_in_progress, CanonicalHand, CanonicalPlayer};
 pub use card::{BoardSet, Card, HoleCards, NO_CARD};
 pub use event::{ev_flags, ratio_bp, ActionKind, RawEvent, SizingBases, Street};
 pub use hand::{

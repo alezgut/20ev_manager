@@ -8,6 +8,7 @@ pub mod handlers_bulochka;
 pub mod handlers_db;
 pub mod handlers_hands;
 pub mod handlers_hud;
+pub mod hud_live;
 pub mod handlers_players;
 pub mod handlers_popup_catalog;
 pub mod handlers_popups;
@@ -689,6 +690,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/hud/table", post(handlers_hud::hud_table))
         .route("/hud/players", post(handlers_hud::hud_players))
         .route("/hud/player-detail", post(handlers_hud::hud_player_detail))
+        .route("/hud/dynamic", post(hud_live::hud_dynamic))
         // Detached Floating Windows (native OS windows in pd-desktop: hands & popups)
         .route("/windows/hand", post(handlers_hands::open_hand_window))
         .route("/windows/popup", post(handlers_hands::open_popup_window))
@@ -8123,6 +8125,7 @@ Total pot 125 | Rake 0";
             rows: 2,
             cols: 2,
             cells: vec![],
+            panel_display_options: Vec::new(),
             ..ImportedPage::default()
         });
         popup.filters.insert(

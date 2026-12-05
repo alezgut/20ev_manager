@@ -77,6 +77,38 @@ export function HudSettingsSection({
           ))}
         </select>
       </label>
+      <label style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+        <input
+          type="checkbox"
+          checked={cfg.dynamic_enabled}
+          disabled={saving}
+          onChange={(e) => void save({ dynamic_enabled: e.target.checked })}
+        />
+        {tr('Динамический HUD (по ходу раздачи)', 'Dynamic HUD (follows the hand)')}
+      </label>
+      <label style={{ display: 'grid', gap: 4 }}>
+        {tr('Профиль динамического HUD', 'Dynamic HUD profile')}
+        <select
+          value={cfg.dynamic_popup_id ?? ''}
+          disabled={saving}
+          onChange={(e) => void save({ dynamic_popup_id: e.target.value ? Number(e.target.value) : null })}
+        >
+          <option value="">{tr('Не выбран', 'None')}</option>
+          {popups
+            .filter((p) => p.is_hud)
+            .map((p) => (
+              <option key={p.popup_id} value={p.popup_id}>
+                {p.name}
+              </option>
+            ))}
+        </select>
+        <span style={{ fontSize: 12, opacity: 0.75 }}>
+          {tr(
+            'Импортированный HUD из Hand2Note 3 (например, GT adaptive dynamic HUD): под панелью игрока показываются только таблицы, подходящие к текущей раздаче — позиции, кто открыл, улица. Ход раздачи читается из лога клиента Winamax в реальном времени.',
+            'An imported Hand2Note 3 HUD (e.g. GT adaptive dynamic HUD): only the tables matching the current hand (positions, who opened, street) are shown under each player. The hand is read live from the Winamax client log.'
+          )}
+        </span>
+      </label>
       <label style={{ display: 'grid', gap: 4 }}>
         {tr('Размер шрифта', 'Font size')}: {cfg.scale.toFixed(2)}
         <input

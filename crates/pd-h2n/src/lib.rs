@@ -2007,7 +2007,7 @@ mod tests {
             "Opp step with Straddle(1024)+p88 must preserve straddle bit and flag: {sn_steps:?}"
         );
 
-        // Opponent p15 still logs a transparent warning because cross-seat nickname flag is unavailable in LineStep.
+        // Opponent p15 compiles to the step's actor_is_hero flag (no warning).
         let opp_nick = FilterEntity {
             header: MultiEntityHeader {
                 id: 906,
@@ -2041,9 +2041,15 @@ mod tests {
         };
         let compiled_on = compile_h2n_filter(&opp_nick);
         assert!(
-            compiled_on.notes.warnings.iter().any(|w| w.starts_with("action_param:p15(")),
-            "Opp p15 should log transparent warning: {:?}",
+            !compiled_on.notes.warnings.iter().any(|w| w.starts_with("action_param:p15(")),
+            "Opp p15 must compile without warning: {:?}",
             compiled_on.notes.warnings
+        );
+        let mut on_steps = Vec::new();
+        collect_test_steps(&compiled_on.def.opp, &mut on_steps);
+        assert!(
+            on_steps.iter().any(|s| s.actor_is_hero == Some(true)),
+            "Opp p15 must set actor_is_hero on the villain step: {on_steps:?}"
         );
         let opp_on = format!("{:?}", compiled_on.def.opp);
         assert!(
@@ -2303,6 +2309,7 @@ mod tests {
                 assigned_popup_id: None,
                 display_options: None,
             }],
+            panel_display_options: Vec::new(),
         });
         let bytes_empty = export_popup_xlsx_bytes(&popup, &PopupEvalContext::default())
             .expect("xlsx export with empty eval ctx must succeed");
@@ -2340,6 +2347,7 @@ mod tests {
                 layout: None,
                 panels: Vec::new(),
                 cells: vec![starter_stat(0, 0, "VPIP", Some(valid))],
+                panel_display_options: Vec::new(),
             });
             assert!(
                 normalize_and_validate_custom_popup(&mut popup, None, &reg).is_ok(),
@@ -2360,6 +2368,7 @@ mod tests {
             layout: None,
             panels: Vec::new(),
             cells: vec![starter_stat(0, 0, "VPIP", Some("bogus_metric"))],
+            panel_display_options: Vec::new(),
         });
         let err = normalize_and_validate_custom_popup(&mut bad_popup, None, &reg).unwrap_err();
         assert!(

@@ -685,6 +685,7 @@ pub(crate) fn build_open_source_starter_popup() -> ImportedPopup {
             layout: None,
             panels: Vec::new(),
             cells,
+            panel_display_options: Vec::new(),
         }],
         filters: BTreeMap::new(),
         expressions: BTreeMap::new(),
@@ -1212,7 +1213,7 @@ pub struct PopupDetailResponse {
     pub pages: Vec<PopupPageDto>,
 }
 
-fn page_cell_ids(page: &ImportedPage) -> Vec<String> {
+pub(crate) fn page_cell_ids(page: &ImportedPage) -> Vec<String> {
     let mut seen: HashMap<(u16, u32, u32), usize> = HashMap::new();
     let mut out = Vec::with_capacity(page.cells.len());
     for cell in &page.cells {

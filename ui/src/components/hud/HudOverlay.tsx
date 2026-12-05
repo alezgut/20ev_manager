@@ -368,7 +368,7 @@ export function HudOverlay() {
     >
       {data?.found &&
         data.seats.map((seat) => {
-          if (seat.anonymous) return null;
+          if (seat.anonymous && !seat.stats) return null;
           if (!seat.is_hero && !fresh) return null;
           const idx = slotIndex(seat, data);
           if (!slots[idx]) return null;
@@ -378,9 +378,9 @@ export function HudOverlay() {
             <div
               key={`${seat.seat_no}:${seat.name}`}
               data-hud-hit=""
-              className={`hud-panel${seat.is_hero ? ' is-hero' : ''}`}
+              className={`hud-panel${seat.is_hero ? ' is-hero' : ''}${seat.sitting_stats ? ' is-sitting' : ''}`}
               style={{ left: `${pos.x * 100}%`, top: `${pos.y * 100}%` }}
-              title={`${seat.name}\nVPIP / PFR / 3Bet / hands\nWTSD / WWSF / W$SD / bb100\nClick: popup · drag: move · right-click: reset position`}
+              title={`${seat.name}${seat.sitting_stats ? ' (incognito: this sitting only)' : ''}\nVPIP / PFR / 3Bet / hands\nWTSD / WWSF / W$SD / bb100\nClick: popup · drag: move · right-click: reset position`}
               onMouseEnter={() => expandHover(seat.seat_no)}
               onMouseLeave={() => collapseHover(seat.seat_no)}
               onPointerDown={(e) => onPointerDown(e, idx, pos)}

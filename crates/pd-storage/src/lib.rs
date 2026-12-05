@@ -4776,6 +4776,27 @@ fn accumulate_player_hand_summary(
     d.ev_bb_sum += sign_f * ((rec.ev_net_units as f64) / bb);
 }
 
+/// `player_summary` deltas of one hand, keyed by seat number, with exactly the definitions the
+/// database uses (VPIP/PFR from preflop decisions, preflop all-in WTSD/WWSF exclusion). For stats
+/// computed outside the database, e.g. the live HUD on Winamax incognito tables.
+pub fn hand_summary_by_seat(
+    hand: &HandRec,
+    events: &[EventV2Rec],
+    players: &[PlayerHandRec],
+) -> Vec<(u8, PlayerSummaryDelta)> {
+    let masks = segment::scan_hand_summary_masks(events);
+    let mut deltas: HashMap<u64, PlayerSummaryDelta> = HashMap::new();
+    for rec in players {
+        let mut keyed = *rec;
+        keyed.player_id = rec.seat_no as u64;
+        accumulate_player_hand_summary(hand, &masks, &keyed, 1, &mut deltas);
+    }
+    let mut out: Vec<(u8, PlayerSummaryDelta)> =
+        deltas.into_iter().map(|(seat, d)| (seat as u8, d)).collect();
+    out.sort_by_key(|(seat, _)| *seat);
+    out
+}
+
 #[allow(dead_code)]
 fn accumulate_hand_player_summaries(
     hand: &HandRec,

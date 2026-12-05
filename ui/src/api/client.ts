@@ -1438,6 +1438,8 @@ export interface HudSeat {
   is_hero: boolean;
   is_button: boolean;
   anonymous: boolean;
+  /** `stats` cover only the current sitting at this seat (incognito tables). */
+  sitting_stats?: boolean;
   player_id: number | null;
   stats: HudSeatStats | null;
 }

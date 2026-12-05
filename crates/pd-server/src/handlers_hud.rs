@@ -9,11 +9,16 @@ use crate::error::{ApiError, ApiResult};
 use crate::state::AppState;
 use axum::extract::State;
 use axum::Json;
-use pd_model::Room;
+use pd_model::{canonicalize_and_verify, Room};
+use pd_parsers::group_b::winamax::WinamaxParser;
+use pd_parsers::RoomParser;
+use pd_storage::{hand_summary_by_seat, PlayerSummaryDelta, PlayerSummaryRecord};
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
 
 /// Settings key for the persisted HUD configuration JSON (`HudConfig`).
 pub const SETTING_HUD_CONFIG: &str = "hud_config_json";
@@ -311,8 +316,187 @@ pub fn parse_live_winamax_hand(hand: &str) -> Option<LiveTableState> {
     })
 }
 
-/// Winamax incognito tables rename every opponent `Incognito N` per hand, so no stats can ever
-/// belong to a real player there.
+// ============================================================================
+// Incognito tables: stats of the current sitting only
+// ============================================================================
+
+/// Longest break between two hands of one incognito sitting (the table was left otherwise).
+const INCOGNITO_MAX_GAP_SECS: i64 = 15 * 60;
+/// Most bytes read from the end of a table's file for incognito sittings (hundreds of hands).
+const INCOGNITO_READ_BYTES: u64 = 4 * 1024 * 1024;
+
+/// One hand of an incognito table: who sat where and their summary deltas for that hand.
+#[derive(Clone, Debug)]
+struct IncognitoHand {
+    timestamp_utc: i64,
+    /// `(seat_no, anonymous name, summary delta)`; the delta is empty if the hand did not parse.
+    seats: Vec<(u8, bool, PlayerSummaryDelta)>,
+}
+
+struct IncognitoFileCache {
+    len: u64,
+    modified: Option<SystemTime>,
+    hands: Arc<Vec<IncognitoHand>>,
+}
+
+fn incognito_cache() -> &'static Mutex<HashMap<PathBuf, IncognitoFileCache>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, IncognitoFileCache>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Splits Winamax hand-history text into hands (each starts with a `Winamax Poker - ` header).
+fn split_winamax_hands(text: &str) -> Vec<&str> {
+    let starts: Vec<usize> = text.match_indices("Winamax Poker - ").map(|(i, _)| i).collect();
+    let mut out = Vec::with_capacity(starts.len());
+    for (k, &st) in starts.iter().enumerate() {
+        let end = starts.get(k + 1).copied().unwrap_or(text.len());
+        let hand = text[st..end].trim();
+        if !hand.is_empty() {
+            out.push(hand);
+        }
+    }
+    out
+}
+
+fn parse_incognito_hand(hand: &str) -> Option<IncognitoHand> {
+    let live = parse_live_winamax_hand(hand)?;
+    let ts = hand_timestamp_utc(&live.header).unwrap_or(0);
+    let deltas: HashMap<u8, PlayerSummaryDelta> = WinamaxParser
+        .parse_hand(hand)
+        .ok()
+        .and_then(|raw| canonicalize_and_verify(raw, 0, 0).ok())
+        .map(|ch| {
+            let recs: Vec<_> = ch.players.iter().map(|p| p.rec).collect();
+            hand_summary_by_seat(&ch.hand_rec, &ch.events, &recs).into_iter().collect()
+        })
+        .unwrap_or_default();
+    Some(IncognitoHand {
+        timestamp_utc: ts,
+        seats: live
+            .seats
+            .iter()
+            .map(|s| {
+                let anon = live.hero_name.as_deref() != Some(s.name.as_str()) && is_anonymous_name(&s.name);
+                (s.seat_no, anon, deltas.get(&s.seat_no).copied().unwrap_or_default())
+            })
+            .collect(),
+    })
+}
+
+/// `2026/12/05 20:07:02 UTC` from a Winamax header line.
+fn hand_timestamp_utc(header: &str) -> Option<i64> {
+    let i = header.rfind(" - ")?;
+    let t = header[i + 3..].trim().trim_end_matches(" UTC");
+    let (date, time) = t.split_once(' ')?;
+    let mut d = date.split('/').map(|x| x.parse::<i64>());
+    let (y, m, day) = (d.next()?.ok()?, d.next()?.ok()?, d.next()?.ok()?);
+    let mut hms = time.split(':').map(|x| x.parse::<i64>());
+    let (hh, mm, ss) = (hms.next()?.ok()?, hms.next()?.ok()?, hms.next()?.ok()?);
+    // Days from civil (Howard Hinnant).
+    let y2 = if m <= 2 { y - 1 } else { y };
+    let era = y2.div_euclid(400);
+    let yoe = y2 - era * 400;
+    let mp = (m + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    let days = era * 146_097 + doe - 719_468;
+    Some(days * 86_400 + hh * 3600 + mm * 60 + ss)
+}
+
+/// Parsed hands of an incognito table's file, re-read only when the file changes.
+fn incognito_hands(path: &Path) -> std::io::Result<Arc<Vec<IncognitoHand>>> {
+    let meta = std::fs::metadata(path)?;
+    let (len, modified) = (meta.len(), meta.modified().ok());
+    if let Ok(cache) = incognito_cache().lock() {
+        if let Some(c) = cache.get(path) {
+            if c.len == len && c.modified == modified {
+                return Ok(c.hands.clone());
+            }
+        }
+    }
+    let mut f = std::fs::File::open(path)?;
+    let start = len.saturating_sub(INCOGNITO_READ_BYTES);
+    f.seek(SeekFrom::Start(start))?;
+    let mut buf = Vec::with_capacity((len - start) as usize);
+    f.read_to_end(&mut buf)?;
+    let text = String::from_utf8_lossy(&buf);
+    let mut chunks = split_winamax_hands(&text);
+    if start > 0 && !chunks.is_empty() {
+        chunks.remove(0); // the first hand may be cut at the window start
+    }
+    let hands: Arc<Vec<IncognitoHand>> = Arc::new(chunks.into_iter().filter_map(parse_incognito_hand).collect());
+    if let Ok(mut cache) = incognito_cache().lock() {
+        if cache.len() > 64 {
+            cache.clear();
+        }
+        cache.insert(path.to_path_buf(), IncognitoFileCache { len, modified, hands: hands.clone() });
+    }
+    Ok(hands)
+}
+
+/// Stats of whoever sits at `seat_no` now: hands going back from the newest one while that seat
+/// stayed taken by an `Incognito N` player without a break longer than `INCOGNITO_MAX_GAP_SECS`.
+/// An empty seat in any hand ends the sitting (someone else may sit down after it).
+fn incognito_sitting_stats(hands: &[IncognitoHand], seat_no: u8) -> Option<HudSeatStats> {
+    let mut sum = PlayerSummaryDelta::default();
+    let mut newer_ts: Option<i64> = None;
+    for h in hands.iter().rev() {
+        let Some(&(_, anon, d)) = h.seats.iter().find(|(s, _, _)| *s == seat_no) else {
+            break;
+        };
+        if !anon {
+            break;
+        }
+        if newer_ts.is_some_and(|t| t - h.timestamp_utc > INCOGNITO_MAX_GAP_SECS) {
+            break;
+        }
+        newer_ts = Some(h.timestamp_utc);
+        sum.hands += d.hands;
+        sum.vpip_opps += d.vpip_opps;
+        sum.vpip_count += d.vpip_count;
+        sum.pfr_count += d.pfr_count;
+        sum.three_bet_opps += d.three_bet_opps;
+        sum.three_bet_count += d.three_bet_count;
+        sum.saw_flop_count += d.saw_flop_count;
+        sum.wtsd_count += d.wtsd_count;
+        sum.wwsf_count += d.wwsf_count;
+        sum.won_sd_count += d.won_sd_count;
+        sum.net_bb_sum += d.net_bb_sum;
+        sum.ev_bb_sum += d.ev_bb_sum;
+    }
+    if sum.hands <= 0 {
+        return None;
+    }
+    let u = |v: i64| v.max(0) as u64;
+    let rec = PlayerSummaryRecord {
+        hands: u(sum.hands),
+        vpip_opps: u(sum.vpip_opps),
+        vpip_count: u(sum.vpip_count),
+        pfr_count: u(sum.pfr_count),
+        three_bet_opps: u(sum.three_bet_opps),
+        three_bet_count: u(sum.three_bet_count),
+        saw_flop_count: u(sum.saw_flop_count),
+        wtsd_count: u(sum.wtsd_count),
+        wwsf_count: u(sum.wwsf_count),
+        won_sd_count: u(sum.won_sd_count),
+        net_bb_sum: sum.net_bb_sum,
+        ev_bb_sum: sum.ev_bb_sum,
+        ..Default::default()
+    };
+    Some(HudSeatStats {
+        hands: rec.hands,
+        vpip: rec.vpip_pct(),
+        pfr: rec.pfr_pct(),
+        three_bet: rec.three_bet_pct(),
+        wtsd: rec.wtsd_pct(),
+        wwsf: rec.wwsf_pct(),
+        wsd: rec.won_sd_pct(),
+        bb_per_100: rec.bb_per_100(),
+    })
+}
+
+/// Winamax incognito tables name every opponent `Incognito N` after their seat number, so the
+/// name never identifies a player across sittings: only the current sitting can have stats.
 pub fn is_anonymous_name(name: &str) -> bool {
     name.strip_prefix("Incognito ")
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
@@ -354,6 +538,8 @@ pub struct HudSeatDto {
     pub player_id: Option<u64>,
     /// `None` = no sample in the active database (rendered `--`, never `0`).
     pub stats: Option<HudSeatStats>,
+    /// `stats` cover only the current sitting at this seat (incognito tables).
+    pub sitting_stats: bool,
 }
 
 #[derive(Debug, Serialize)]
@@ -423,6 +609,10 @@ pub async fn hud_table(
             return Ok(HudTableResponse::not_found(&table_name, "no complete hand in file yet"));
         };
 
+        let incognito = live.seats.iter().any(|s| {
+            live.hero_name.as_deref() != Some(s.name.as_str()) && is_anonymous_name(&s.name)
+        });
+        let incognito_hands = if incognito { incognito_hands(&path).ok() } else { None };
         let db_arc = state_cl.active_db().ok().map(|(_, db)| db);
         let db_guard = db_arc.as_ref().and_then(|d| d.read().ok());
         let mut seats = Vec::with_capacity(live.seats.len());
@@ -453,6 +643,12 @@ pub async fn hud_table(
                         });
                     (pid, stats)
                 }
+                (_, true) => (
+                    None,
+                    incognito_hands
+                        .as_deref()
+                        .and_then(|h| incognito_sitting_stats(h, s.seat_no)),
+                ),
                 _ => (None, None),
             };
             seats.push(HudSeatDto {
@@ -465,6 +661,7 @@ pub async fn hud_table(
                 anonymous,
                 player_id,
                 stats,
+                sitting_stats: anonymous,
             });
         }
         Ok(HudTableResponse {
@@ -490,6 +687,36 @@ pub async fn hud_table(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn ih(ts: i64, seats: &[(u8, bool)]) -> IncognitoHand {
+        let d = PlayerSummaryDelta { hands: 1, vpip_opps: 1, vpip_count: 1, ..Default::default() };
+        IncognitoHand { timestamp_utc: ts, seats: seats.iter().map(|&(s, a)| (s, a, d)).collect() }
+    }
+
+    #[test]
+    fn winamax_header_timestamp() {
+        let h = "Winamax Poker - CashGame - HandId: #1-2-3 - Holdem no limit (0.10€/0.25€) - 2026/12/05 20:07:02 UTC";
+        assert_eq!(hand_timestamp_utc(h), Some(1_796_501_222));
+    }
+
+    #[test]
+    fn incognito_sitting_stops_at_empty_seat_long_break_or_named_player() {
+        let hands = vec![
+            ih(0, &[(1, true), (2, true)]),
+            ih(10, &[(2, true)]),                // seat 1 empty: whoever sits there later is new
+            ih(20, &[(1, true), (2, true)]),
+            ih(30, &[(1, true), (2, true)]),
+            ih(30 + INCOGNITO_MAX_GAP_SECS + 1, &[(1, true), (2, true), (3, false)]),
+            ih(40 + INCOGNITO_MAX_GAP_SECS, &[(1, true), (2, true), (3, false)]),
+        ];
+        // Seat 1: the last two hands only (long break before them).
+        assert_eq!(incognito_sitting_stats(&hands, 1).unwrap().hands, 2);
+        assert_eq!(incognito_sitting_stats(&hands, 2).unwrap().hands, 2);
+        // A named (non-incognito) seat never gets sitting stats; an absent seat has none.
+        assert!(incognito_sitting_stats(&hands, 3).is_none());
+        assert!(incognito_sitting_stats(&hands, 4).is_none());
+        assert_eq!(incognito_sitting_stats(&hands, 1).unwrap().vpip, Some(100.0));
+    }
 
     const TWO_HANDS: &str = "Winamax Poker - CashGame - HandId: #1-1-1 - Holdem no limit (0.10€/0.25€) - 2026/12/04 17:17:47 UTC\r\n\
 Table: 'Holdem NL20 SH Real 02' 6-max (real money) Seat #3 is the button\r\n\

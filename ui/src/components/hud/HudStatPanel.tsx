@@ -1,4 +1,5 @@
-import type { HudSeatStats } from '../../api/client';
+import { Fish, Flame, Mountain, Rat, Shield, Turtle, Zap, type LucideIcon } from 'lucide-react';
+import type { HudArchetype, HudSeatStats } from '../../api/client';
 
 /**
  * Contents of one HUD panel (Winamax-like capsule): "VPIP / PFR / 3B  hands", plus a second line
@@ -33,6 +34,25 @@ function bbTone(v: number | null | undefined): string {
   return v >= 0 ? 't-pos' : 't-neg';
 }
 
+/** Opponent archetypes (agreed rules live on the server): icon and names. */
+export const ARCHETYPES: Record<HudArchetype, { icon: LucideIcon; ru: string; en: string }> = {
+  maniac: { icon: Flame, ru: 'Маньяк', en: 'Maniac' },
+  station: { icon: Fish, ru: 'Колл-станция', en: 'Calling station' },
+  loose_passive: { icon: Turtle, ru: 'Лузово-пассивный', en: 'Loose passive' },
+  lag: { icon: Zap, ru: 'LAG', en: 'LAG' },
+  tag: { icon: Shield, ru: 'TAG / рег', en: 'TAG / reg' },
+  nit: { icon: Mountain, ru: 'Нит', en: 'Nit' },
+  tight_passive: { icon: Rat, ru: 'Тайт-пассивный', en: 'Tight passive' },
+};
+
+/** `"
+Маньяк / Maniac"` for panel tooltips, or `""` without an archetype. */
+export function archetypeTitle(stats: HudSeatStats | null | undefined): string {
+  const a = stats?.archetype ? ARCHETYPES[stats.archetype] : undefined;
+  return a ? `
+${a.ru} / ${a.en}` : '';
+}
+
 export function fmtHudPct(v: number | null | undefined): string {
   return v === null || v === undefined || !Number.isFinite(v) ? '--' : String(Math.round(v));
 }
@@ -63,9 +83,12 @@ export function HudStatPanelBody({
     );
   }
   const st = stats;
+  const arch = st.archetype ? ARCHETYPES[st.archetype] : undefined;
+  const ArchIcon = arch?.icon;
   return (
     <>
       <span className="hud-row">
+        {ArchIcon ? <ArchIcon className="hud-arch" aria-label={arch?.en} strokeWidth={2.4} /> : null}
         <span className={hudTone('vpip', st.vpip)}>{fmtHudPct(st.vpip)}</span>
         <span className="hud-sep">/</span>
         <span className={hudTone('pfr', st.pfr)}>{fmtHudPct(st.pfr)}</span>

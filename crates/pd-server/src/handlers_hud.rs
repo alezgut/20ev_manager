@@ -483,16 +483,7 @@ fn incognito_sitting_stats(hands: &[IncognitoHand], seat_no: u8) -> Option<HudSe
         ev_bb_sum: sum.ev_bb_sum,
         ..Default::default()
     };
-    Some(HudSeatStats {
-        hands: rec.hands,
-        vpip: rec.vpip_pct(),
-        pfr: rec.pfr_pct(),
-        three_bet: rec.three_bet_pct(),
-        wtsd: rec.wtsd_pct(),
-        wwsf: rec.wwsf_pct(),
-        wsd: rec.won_sd_pct(),
-        bb_per_100: rec.bb_per_100(),
-    })
+    Some(HudSeatStats::from_summary(&rec))
 }
 
 /// Winamax incognito tables name every opponent `Incognito N` after their seat number, so the
@@ -525,6 +516,58 @@ pub struct HudSeatStats {
     pub wwsf: Option<f64>,
     pub wsd: Option<f64>,
     pub bb_per_100: Option<f64>,
+    /// Opponent type from VPIP/PFR/3Bet (`maniac`, `station`, `loose_passive`, `lag`, `tag`,
+    /// `nit`, `tight_passive`); `None` below `ARCHETYPE_MIN_HANDS` or when no rule fits.
+    pub archetype: Option<&'static str>,
+}
+
+/// Fewest hands before an archetype is shown.
+pub const ARCHETYPE_MIN_HANDS: u64 = 100;
+
+/// Opponent archetype, rules checked in order (agreed with the user for 6/5-max NL20-30):
+/// maniac VPIP>=45 & PFR>=30; station VPIP>=40 & VPIP-PFR>=20; loose_passive VPIP>=30 &
+/// VPIP-PFR>=12; lag VPIP 28..45 & PFR>=22 & 3Bet>=8; tag VPIP 18..28 & PFR>=14 & VPIP-PFR<=8;
+/// nit VPIP<16; tight_passive VPIP<24 & PFR/VPIP<0.5.
+pub fn classify_archetype(hands: u64, vpip: Option<f64>, pfr: Option<f64>, three_bet: Option<f64>) -> Option<&'static str> {
+    if hands < ARCHETYPE_MIN_HANDS {
+        return None;
+    }
+    let (v, p) = (vpip?, pfr?);
+    let gap = v - p;
+    if v >= 45.0 && p >= 30.0 {
+        Some("maniac")
+    } else if v >= 40.0 && gap >= 20.0 {
+        Some("station")
+    } else if v >= 30.0 && gap >= 12.0 {
+        Some("loose_passive")
+    } else if (28.0..45.0).contains(&v) && p >= 22.0 && three_bet.is_some_and(|t| t >= 8.0) {
+        Some("lag")
+    } else if (18.0..=28.0).contains(&v) && p >= 14.0 && gap <= 8.0 {
+        Some("tag")
+    } else if v < 16.0 {
+        Some("nit")
+    } else if v < 24.0 && v > 0.0 && p / v < 0.5 {
+        Some("tight_passive")
+    } else {
+        None
+    }
+}
+
+impl HudSeatStats {
+    pub fn from_summary(sum: &PlayerSummaryRecord) -> Self {
+        let (vpip, pfr, three_bet) = (sum.vpip_pct(), sum.pfr_pct(), sum.three_bet_pct());
+        HudSeatStats {
+            hands: sum.hands,
+            vpip,
+            pfr,
+            three_bet,
+            wtsd: sum.wtsd_pct(),
+            wwsf: sum.wwsf_pct(),
+            wsd: sum.won_sd_pct(),
+            bb_per_100: sum.bb_per_100(),
+            archetype: classify_archetype(sum.hands, vpip, pfr, three_bet),
+        }
+    }
 }
 
 #[derive(Debug, Serialize)]
@@ -631,16 +674,7 @@ pub async fn hud_table(
                     let stats = pid
                         .and_then(|p| db.get_player_summary(p).ok().flatten())
                         .filter(|sum| sum.hands > 0)
-                        .map(|sum| HudSeatStats {
-                            hands: sum.hands,
-                            vpip: sum.vpip_pct(),
-                            pfr: sum.pfr_pct(),
-                            three_bet: sum.three_bet_pct(),
-                            wtsd: sum.wtsd_pct(),
-                            wwsf: sum.wwsf_pct(),
-                            wsd: sum.won_sd_pct(),
-                            bb_per_100: sum.bb_per_100(),
-                        });
+                        .map(|sum| HudSeatStats::from_summary(&sum));
                     (pid, stats)
                 }
                 (_, true) => (
@@ -691,6 +725,20 @@ mod tests {
     fn ih(ts: i64, seats: &[(u8, bool)]) -> IncognitoHand {
         let d = PlayerSummaryDelta { hands: 1, vpip_opps: 1, vpip_count: 1, ..Default::default() };
         IncognitoHand { timestamp_utc: ts, seats: seats.iter().map(|&(s, a)| (s, a, d)).collect() }
+    }
+
+    #[test]
+    fn archetypes_follow_the_agreed_rules() {
+        let c = |v: f64, p: f64, t: f64| classify_archetype(200, Some(v), Some(p), Some(t));
+        assert_eq!(c(50.0, 35.0, 15.0), Some("maniac"));
+        assert_eq!(c(48.0, 10.0, 3.0), Some("station"));
+        assert_eq!(c(34.0, 18.0, 5.0), Some("loose_passive"));
+        assert_eq!(c(32.0, 26.0, 10.0), Some("lag"));
+        assert_eq!(c(32.0, 26.0, 5.0), None);
+        assert_eq!(c(23.0, 19.0, 7.0), Some("tag"));
+        assert_eq!(c(13.0, 10.0, 3.0), Some("nit"));
+        assert_eq!(c(20.0, 8.0, 2.0), Some("tight_passive"));
+        assert_eq!(classify_archetype(99, Some(50.0), Some(35.0), Some(15.0)), None);
     }
 
     #[test]
@@ -837,16 +885,7 @@ pub async fn hud_players(
                     .ok()
                     .flatten()
                     .filter(|sum| sum.hands > 0)
-                    .map(|sum| HudSeatStats {
-                        hands: sum.hands,
-                        vpip: sum.vpip_pct(),
-                        pfr: sum.pfr_pct(),
-                        three_bet: sum.three_bet_pct(),
-                        wtsd: sum.wtsd_pct(),
-                        wwsf: sum.wwsf_pct(),
-                        wsd: sum.won_sd_pct(),
-                        bb_per_100: sum.bb_per_100(),
-                    }),
+                    .map(|sum| HudSeatStats::from_summary(&sum)),
             })
             .collect();
         Ok(HudPlayersResponse { players })

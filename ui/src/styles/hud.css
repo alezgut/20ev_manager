@@ -111,3 +111,13 @@
 .hud-panel.is-sitting {
   box-shadow: inset 0 0 0 1px #a07a2c;
 }
+
+/* Opponent archetype icon at the start of the capsule (monochrome, follows the text colour). */
+.hud-arch {
+  width: 0.95em;
+  height: 0.95em;
+  flex: none;
+  align-self: center;
+  margin-right: 0.15em;
+  color: #d8d8d8;
+}

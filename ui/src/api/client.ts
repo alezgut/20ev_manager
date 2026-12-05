@@ -1429,7 +1429,18 @@ export interface HudSeatStats {
   wwsf: number | null;
   wsd: number | null;
   bb_per_100: number | null;
+  /** Opponent type (from 100 hands): see `classify_archetype` on the server. */
+  archetype?: HudArchetype | null;
 }
+
+export type HudArchetype =
+  | 'maniac'
+  | 'station'
+  | 'loose_passive'
+  | 'lag'
+  | 'tag'
+  | 'nit'
+  | 'tight_passive';
 
 export interface HudSeat {
   seat_no: number;

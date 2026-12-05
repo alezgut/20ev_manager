@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { api } from '../../api/client';
 import type { PointerEvent as ReactPointerEvent } from 'react';
 import type { HudConfig, HudSeat, HudTableResponse } from '../../api/client';
-import { HudStatPanelBody } from './HudStatPanel';
+import { HudStatPanelBody, archetypeTitle } from './HudStatPanel';
 
 /**
  * Transparent table overlay rendered inside a native, frameless, click-through window that the
@@ -380,7 +380,7 @@ export function HudOverlay() {
               data-hud-hit=""
               className={`hud-panel${seat.is_hero ? ' is-hero' : ''}${seat.sitting_stats ? ' is-sitting' : ''}`}
               style={{ left: `${pos.x * 100}%`, top: `${pos.y * 100}%` }}
-              title={`${seat.name}${seat.sitting_stats ? ' (incognito: this sitting only)' : ''}\nVPIP / PFR / 3Bet / hands\nWTSD / WWSF / W$SD / bb100\nClick: popup · drag: move · right-click: reset position`}
+              title={`${seat.name}${seat.sitting_stats ? ' (incognito: this sitting only)' : ''}${archetypeTitle(st)}\nVPIP / PFR / 3Bet / hands\nWTSD / WWSF / W$SD / bb100\nClick: popup · drag: move · right-click: reset position`}
               onMouseEnter={() => expandHover(seat.seat_no)}
               onMouseLeave={() => collapseHover(seat.seat_no)}
               onPointerDown={(e) => onPointerDown(e, idx, pos)}

@@ -28,6 +28,7 @@
   white-space: nowrap;
   cursor: pointer;
   user-select: none;
+  touch-action: none;
 }
 
 .hud-panel:hover {

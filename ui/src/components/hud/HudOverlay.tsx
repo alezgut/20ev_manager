@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../../api/client';
+import type { PointerEvent as ReactPointerEvent } from 'react';
 import type { HudConfig, HudSeat, HudTableResponse } from '../../api/client';
 
 /**
@@ -24,8 +25,47 @@ const SLOTS_6MAX: Slot[] = [
   { x: 0.836, y: 0.691 },
 ];
 
-/** Vertical offset from the nickname centre to the panel centre (Winamax's own stat line). */
-const PANEL_DY = 0.068;
+/**
+ * Default offset from the nickname centre to the panel centre. Winamax draws the stack right
+ * under the nickname and its own stat line under that, so opponents' panels go below both; the
+ * hero's panel sits to the right of the nameplate (below it are the hero's cards/action buttons).
+ * Users can drag any panel; the dragged position is stored per table size and slot.
+ */
+const PANEL_OFFSET_HERO: Slot = { x: 0.17, y: 0.035 };
+const PANEL_OFFSET_OTHER: Slot = { x: 0, y: 0.11 };
+
+const POS_KEY_PREFIX = 'hud.panelPos.v1.';
+
+function posKey(tableMax: number, slot: number): string {
+  return `${POS_KEY_PREFIX}${tableMax}.${slot}`;
+}
+
+function loadSavedPos(tableMax: number, slot: number): Slot | null {
+  try {
+    const raw = window.localStorage.getItem(posKey(tableMax, slot));
+    if (!raw) return null;
+    const v = JSON.parse(raw) as Partial<Slot>;
+    if (typeof v.x === 'number' && typeof v.y === 'number' && Number.isFinite(v.x) && Number.isFinite(v.y)) {
+      return { x: clamp01(v.x), y: clamp01(v.y) };
+    }
+  } catch {
+    /* ignore malformed entries */
+  }
+  return null;
+}
+
+function clamp01(v: number): number {
+  return Math.min(0.98, Math.max(0.02, v));
+}
+
+/**
+ * Seats are taken from the last hand written to the table's history file. Right after sitting
+ * down (or when the hero waits to be dealt in) that hand can be old and show other people, so
+ * opponents are shown only when the hand is recent: written after this overlay opened, or less
+ * than FRESH_SECS old (app restarted mid-session), and never older than STALE_SECS.
+ */
+const FRESH_SECS = 120;
+const STALE_SECS = 600;
 
 /** Generic clockwise ellipse layout (hero bottom-centre) for table sizes not measured yet. */
 function ellipseSlots(n: number): Slot[] {
@@ -89,6 +129,17 @@ export function HudOverlay() {
   const rootRef = useRef<HTMLDivElement | null>(null);
   const lastRegion = useRef<string>('');
   const popupIdRef = useRef<number | null>(null);
+  const mountedAt = useRef<number>(Date.now());
+  const [posVersion, setPosVersion] = useState(0);
+  const [drag, setDrag] = useState<{ slot: number; x: number; y: number } | null>(null);
+  const dragRef = useRef<{
+    slot: number;
+    startX: number;
+    startY: number;
+    originX: number;
+    originY: number;
+    moved: boolean;
+  } | null>(null);
 
   useEffect(() => {
     document.documentElement.style.background = 'transparent';
@@ -168,6 +219,15 @@ export function HudOverlay() {
     return () => window.removeEventListener('resize', onResize);
   }, [reportRegion]);
 
+  // Other overlays (other tables) share localStorage: re-read positions when one changes.
+  useEffect(() => {
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === null || e.key.startsWith(POS_KEY_PREFIX)) setPosVersion((v) => v + 1);
+    };
+    window.addEventListener('storage', onStorage);
+    return () => window.removeEventListener('storage', onStorage);
+  }, []);
+
   const openPopup = useCallback(
     async (seat: HudSeat) => {
       if (seat.player_id === null) return;
@@ -197,7 +257,88 @@ export function HudOverlay() {
 
   const scale = cfg?.scale ?? 1;
   const opacity = cfg?.opacity ?? 0.92;
+  const tableMax = data ? Math.max(2, data.table_max || 6) : 6;
   const slots = data ? slotsFor(data.table_max) : [];
+
+  const fresh = (() => {
+    if (!data?.found) return false;
+    const age = data.file_age_secs;
+    if (age === null || age === undefined) return false;
+    if (age > STALE_SECS) return false;
+    if (age <= FRESH_SECS) return true;
+    const writtenAt = Date.now() - age * 1000;
+    return writtenAt >= mountedAt.current - 5000;
+  })();
+
+  const panelPos = (slot: number, isHero: boolean): Slot => {
+    void posVersion;
+    if (drag && drag.slot === slot) return { x: drag.x, y: drag.y };
+    const saved = loadSavedPos(tableMax, slot);
+    if (saved) return saved;
+    const base = slots[slot];
+    const off = isHero ? PANEL_OFFSET_HERO : PANEL_OFFSET_OTHER;
+    return { x: clamp01(base.x + off.x), y: clamp01(base.y + off.y) };
+  };
+
+  const onPointerDown = (e: ReactPointerEvent<HTMLDivElement>, slot: number, pos: Slot) => {
+    if (e.button !== 0) return;
+    e.currentTarget.setPointerCapture(e.pointerId);
+    dragRef.current = {
+      slot,
+      startX: e.clientX,
+      startY: e.clientY,
+      originX: pos.x,
+      originY: pos.y,
+      moved: false,
+    };
+  };
+
+  const onPointerMove = (e: ReactPointerEvent<HTMLDivElement>) => {
+    const d = dragRef.current;
+    if (!d) return;
+    const dx = e.clientX - d.startX;
+    const dy = e.clientY - d.startY;
+    if (!d.moved && Math.hypot(dx, dy) < 4) return;
+    d.moved = true;
+    const w = Math.max(1, window.innerWidth);
+    const h = Math.max(1, window.innerHeight);
+    setDrag({ slot: d.slot, x: clamp01(d.originX + dx / w), y: clamp01(d.originY + dy / h) });
+  };
+
+  const onPointerUp = (e: ReactPointerEvent<HTMLDivElement>, seat: HudSeat) => {
+    const d = dragRef.current;
+    dragRef.current = null;
+    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    }
+    if (!d) return;
+    if (!d.moved) {
+      void openPopup(seat);
+      return;
+    }
+    const w = Math.max(1, window.innerWidth);
+    const h = Math.max(1, window.innerHeight);
+    const final = {
+      x: clamp01(d.originX + (e.clientX - d.startX) / w),
+      y: clamp01(d.originY + (e.clientY - d.startY) / h),
+    };
+    try {
+      window.localStorage.setItem(posKey(tableMax, d.slot), JSON.stringify(final));
+    } catch {
+      /* storage full or disabled: the position just won't persist */
+    }
+    setDrag(null);
+    setPosVersion((v) => v + 1);
+  };
+
+  const resetPos = (slot: number) => {
+    try {
+      window.localStorage.removeItem(posKey(tableMax, slot));
+    } catch {
+      /* ignore */
+    }
+    setPosVersion((v) => v + 1);
+  };
 
   return (
     <div
@@ -208,8 +349,10 @@ export function HudOverlay() {
       {data?.found &&
         data.seats.map((seat) => {
           if (seat.anonymous) return null;
-          const slot = slots[slotIndex(seat, data)];
-          if (!slot) return null;
+          if (!seat.is_hero && !fresh) return null;
+          const idx = slotIndex(seat, data);
+          if (!slots[idx]) return null;
+          const pos = panelPos(idx, seat.is_hero);
           const st = seat.stats;
           const expanded = hoverSeat === seat.seat_no && st !== null;
           return (
@@ -217,11 +360,21 @@ export function HudOverlay() {
               key={`${seat.seat_no}:${seat.name}`}
               data-hud-hit=""
               className={`hud-panel tone-${vpipTone(st?.vpip)}${seat.is_hero ? ' is-hero' : ''}`}
-              style={{ left: `${slot.x * 100}%`, top: `${(slot.y + PANEL_DY) * 100}%` }}
-              title={seat.name}
+              style={{ left: `${pos.x * 100}%`, top: `${pos.y * 100}%` }}
+              title={`${seat.name}\nClick: popup · drag: move · right-click: reset position`}
               onMouseEnter={() => setHoverSeat(seat.seat_no)}
               onMouseLeave={() => setHoverSeat((s) => (s === seat.seat_no ? null : s))}
-              onClick={() => void openPopup(seat)}
+              onPointerDown={(e) => onPointerDown(e, idx, pos)}
+              onPointerMove={onPointerMove}
+              onPointerUp={(e) => onPointerUp(e, seat)}
+              onPointerCancel={() => {
+                dragRef.current = null;
+                setDrag(null);
+              }}
+              onContextMenu={(e) => {
+                e.preventDefault();
+                resetPos(idx);
+              }}
             >
               {st ? (
                 <>

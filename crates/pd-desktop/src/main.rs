@@ -526,7 +526,7 @@ fn build_hud_webview(
         .with_url(&url)
         .with_initialization_script(token_init_script)
         .with_transparent(true)
-        .with_background_color((0, 0, 0, 0))
+        .with_background_color((0x0e, 0x10, 0x12, 0xff))
         .with_focused(false)
         .with_hotkeys_zoom(false)
         .with_devtools(devtools_enabled)

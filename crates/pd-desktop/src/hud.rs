@@ -68,17 +68,17 @@ mod imp {
     use std::ffi::c_void;
     use std::mem::size_of;
     use windows_sys::core::BOOL;
-    use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
+    use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
     use windows_sys::Win32::Graphics::Dwm::{
         DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
     };
     use windows_sys::Win32::Graphics::Gdi::{
-        CombineRgn, CreateRectRgn, DeleteObject, SetWindowRgn, RGN_DIFF, RGN_OR,
+        ClientToScreen, CombineRgn, CreateRectRgn, DeleteObject, SetWindowRgn, RGN_DIFF, RGN_OR,
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetClassNameW, GetWindowLongPtrW, GetWindowThreadProcessId,
+        EnumWindows, GetClassNameW, GetClientRect, GetWindowLongPtrW, GetWindowThreadProcessId,
         HWND_TOPMOST, GetWindowRect, GetWindowTextW, IsIconic,
         IsWindow, IsWindowVisible, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_HWNDPARENT,
         GWL_EXSTYLE, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE,
@@ -247,8 +247,29 @@ mod imp {
         origin: (i32, i32),
     }
 
+    /// Invisible frame insets `(left, top, right, bottom)` of the overlay: window rect minus
+    /// client rect. Window regions are in window coordinates, while the WebView (and the table
+    /// alignment) live in client coordinates.
+    fn frame_insets(h: HWND) -> (i32, i32, i32, i32) {
+        unsafe {
+            let mut wr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            let mut cr = RECT { left: 0, top: 0, right: 0, bottom: 0 };
+            if GetWindowRect(h, &mut wr) == 0 || GetClientRect(h, &mut cr) == 0 {
+                return (0, 0, 0, 0);
+            }
+            let mut origin = POINT { x: 0, y: 0 };
+            ClientToScreen(h, &mut origin);
+            let l = (origin.x - wr.left).max(0);
+            let t = (origin.y - wr.top).max(0);
+            let r = (wr.right - (origin.x + cr.right)).max(0);
+            let b = (wr.bottom - (origin.y + cr.bottom)).max(0);
+            (l, t, r, b)
+        }
+    }
+
     fn apply_region(overlay: isize, st: &RegionState) {
         let h = overlay as HWND;
+        let (fl, ft, _, _) = frame_insets(h);
         unsafe {
             let dpi = GetDpiForWindow(h);
             let scale = if dpi == 0 { 1.0 } else { f64::from(dpi) / 96.0 };
@@ -257,10 +278,10 @@ mod imp {
                 return;
             }
             for r in &st.panels {
-                let l = (r[0] * scale).floor() as i32 - 1;
-                let t = (r[1] * scale).floor() as i32 - 1;
-                let rr = ((r[0] + r[2]) * scale).ceil() as i32 + 1;
-                let b = ((r[1] + r[3]) * scale).ceil() as i32 + 1;
+                let l = fl + (r[0] * scale).floor() as i32;
+                let t = ft + (r[1] * scale).floor() as i32;
+                let rr = fl + ((r[0] + r[2]) * scale).ceil() as i32;
+                let b = ft + ((r[1] + r[3]) * scale).ceil() as i32;
                 let part = CreateRectRgn(l, t, rr, b);
                 if !part.is_null() {
                     CombineRgn(rgn, rgn, part, RGN_OR);
@@ -268,8 +289,8 @@ mod imp {
                 }
             }
             for o in &st.occluders {
-                let l = o[0] - st.origin.0;
-                let t = o[1] - st.origin.1;
+                let l = fl + o[0] - st.origin.0;
+                let t = ft + o[1] - st.origin.1;
                 let part = CreateRectRgn(l, t, l + o[2], t + o[3]);
                 if !part.is_null() {
                     CombineRgn(rgn, rgn, part, RGN_DIFF);
@@ -311,23 +332,26 @@ mod imp {
         let h = overlay as HWND;
         unsafe {
             if t.visible {
+                // Size the window so that its CLIENT area (the WebView) covers the table exactly.
+                let (fl, ft, fr, fb) = frame_insets(h);
+                let (x, y, w, hh) = (t.x - fl, t.y - ft, t.w + fl + fr, t.h + ft + fb);
                 let ok = SetWindowPos(
                     h,
                     HWND_TOPMOST,
-                    t.x,
-                    t.y,
-                    t.w,
-                    t.h,
+                    x,
+                    y,
+                    w,
+                    hh,
                     SWP_NOACTIVATE | SWP_NOOWNERZORDER,
                 );
                 if ok == 0 {
                     SetWindowPos(
                         h,
                         std::ptr::null_mut(),
-                        t.x,
-                        t.y,
-                        t.w,
-                        t.h,
+                        x,
+                        y,
+                        w,
+                        hh,
                         SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
                     );
                 }

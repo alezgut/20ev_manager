@@ -750,6 +750,13 @@ export const api = {
       signal,
     }),
 
+  hudPlayerDetail: (playerId: number, signal?: AbortSignal) =>
+    requestJson<HudPlayerDetail>('/api/hud/player-detail', {
+      method: 'POST',
+      body: JSON.stringify({ player_id: playerId }),
+      signal,
+    }),
+
   pinDetachedWindow: (windowId: number, alwaysOnTop: boolean) =>
     requestJson<{ ok: boolean }>(`/api/windows/${windowId}/pin`, {
       method: 'POST',
@@ -1431,6 +1438,22 @@ export interface HudSeatStats {
   bb_per_100: number | null;
   /** Opponent type (from 100 hands): see `classify_archetype` on the server. */
   archetype?: HudArchetype | null;
+}
+
+/** One frequency stat of the HUD hover card; `pct` is null without opportunities. */
+export interface HudDetailStat {
+  pct: number | null;
+  opps: number;
+}
+
+/** Extra stats for the HUD hover card (`POST /api/hud/player-detail`). */
+export interface HudPlayerDetail {
+  player_id: number;
+  fold_to_3bet: HudDetailStat;
+  cbet: HudDetailStat;
+  fold_to_cbet: HudDetailStat;
+  steal: HudDetailStat;
+  check_raise: HudDetailStat;
 }
 
 export type HudArchetype =

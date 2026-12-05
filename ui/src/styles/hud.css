@@ -1,6 +1,6 @@
 /* Live table HUD overlay (transparent native window glued to a poker table).
    Panels mimic the look of the room's own stat line: dark rounded capsule, bold numbers with
-   spaced slashes, sample size last. Hover adds a second line (WTSD / WWSF / W$SD bb/100). */
+   spaced slashes, sample size last. Hover opens a card with the key stats and a WTSD/W$SD bar. */
 .hud-root {
   position: fixed;
   inset: 0;
@@ -121,3 +121,105 @@
   margin-right: 0.15em;
   color: #d8d8d8;
 }
+
+/* Hover card: hangs off the capsule (own clip rectangle on the live overlay), so the capsule
+   itself never moves. Fixed size whatever the values, so the clip region never has to grow
+   after the stats arrive. */
+.hud-card {
+  position: absolute;
+  z-index: 20;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45em;
+  width: 19em;
+  box-sizing: border-box;
+  padding: 0.55em 0.7em 0.5em;
+  border-radius: 0.6em;
+  background: #17181b;
+  border: 1px solid #2c2e33;
+  color: #ffffff;
+  font-size: 0.8em;
+  font-weight: 600;
+  line-height: 1.15;
+  white-space: nowrap;
+  cursor: pointer;
+}
+.hud-card.is-below { top: calc(100% + 0.15em); }
+.hud-card.is-above { bottom: calc(100% + 0.15em); }
+.hud-card.is-center { left: 50%; transform: translateX(-50%); }
+.hud-card.is-left { left: 0; }
+.hud-card.is-right { right: 0; }
+
+.hud-card-head {
+  display: flex;
+  align-items: center;
+  gap: 0.35em;
+  padding-bottom: 0.4em;
+  border-bottom: 1px solid #2a2c31;
+}
+.hud-card-arch { color: #d8d8d8; font-weight: 700; }
+.hud-card-meta { margin-left: auto; display: flex; align-items: baseline; gap: 0.2em; }
+.hud-card-meta small { color: #8b8f98; font-weight: 500; font-size: 0.8em; }
+.hud-card-hands { margin-left: 0.6em; color: #8b8f98; font-weight: 500; }
+
+.hud-card-grid {
+  display: grid;
+  grid-template-columns: repeat(4, 1fr);
+  padding-bottom: 0.45em;
+  border-bottom: 1px solid #2a2c31;
+}
+.hud-card-cell {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.15em;
+  min-width: 0;
+}
+.hud-card-cell + .hud-card-cell { border-left: 1px solid #2a2c31; }
+.hud-card-val { font-size: 1.45em; font-weight: 700; font-variant-numeric: tabular-nums; }
+.hud-card-val small { font-size: 0.6em; font-weight: 600; margin-left: 0.05em; opacity: 0.8; }
+.hud-card-lbl { font-size: 0.72em; font-weight: 500; color: #8b8f98; }
+.hud-card-cell.is-thin .hud-card-val { opacity: 0.45; }
+
+/* WTSD / W$SD bar */
+.hud-sd { display: flex; align-items: flex-end; gap: 0.45em; padding-top: 0.1em; }
+.hud-sd-lbl { font-size: 0.75em; font-weight: 700; padding-bottom: 0.05em; }
+.hud-sd-track-wrap { position: relative; flex: 1; height: 1.55em; }
+.hud-sd-track {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0.15em;
+  height: 0.42em;
+  border-radius: 0.21em;
+  background: #2a2c31;
+  overflow: hidden;
+}
+.hud-sd-fill { position: absolute; left: 0; top: 0; bottom: 0; border-radius: 0.21em; }
+.hud-sd-val {
+  position: absolute;
+  top: 0;
+  transform: translateX(-50%);
+  font-size: 0.85em;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.is-wtsd { color: #ff9a3c; }
+.is-wsd { color: #3d9bff; }
+.hud-sd-fill.is-wtsd { background: #ff9a3c; }
+.hud-sd-fill.is-wsd { background: #3d9bff; }
+
+.hud-card-foot {
+  display: flex;
+  align-items: baseline;
+  gap: 0.3em;
+  font-size: 0.75em;
+  color: #8b8f98;
+  font-weight: 500;
+}
+.hud-card-foot b { font-weight: 700; }
+.hud-card-hint { margin-left: auto; }
+
+/* Replayer: the card overlays neighbouring seats, the dealer button and bet chips. */
+.hud-panel.hud-inline .hud-card { font-size: 11px; z-index: 30; }
+.tbl-seat:has(.hud-inline:hover) { z-index: 40; }

@@ -1,9 +1,11 @@
+import { useEffect, useState } from 'react';
 import { Fish, Flame, Mountain, Rat, Shield, Turtle, Zap, type LucideIcon } from 'lucide-react';
-import type { HudArchetype, HudSeatStats } from '../../api/client';
+import { api } from '../../api/client';
+import type { HudArchetype, HudDetailStat, HudPlayerDetail, HudSeatStats } from '../../api/client';
 
 /**
- * Contents of one HUD panel (Winamax-like capsule): "VPIP / PFR / 3B  hands", plus a second line
- * "WTSD / WWSF / W$SD  bb/100" when expanded. Shared by the live table overlay and the replayer,
+ * Contents of one HUD panel (Winamax-like capsule): "VPIP / PFR / 3B  hands", plus a hover card
+ * (type, bb/100, 8 key stats, WTSD/W$SD bar) when expanded. Shared by the live table overlay and the replayer,
  * so the look can be tuned on stored hands.
  */
 
@@ -18,7 +20,16 @@ const BANDS: Record<string, [number, number, number]> = {
   wtsd: [22, 28, 34],
   wwsf: [40, 46, 52],
   wsd: [45, 51, 57],
+  fold_to_3bet: [40, 55, 70],
+  cbet: [45, 60, 75],
+  fold_to_cbet: [35, 48, 60],
+  steal: [25, 38, 50],
+  check_raise: [5, 9, 14],
 };
+
+/** Below this many opportunities a hover-card value is dimmed (too small a sample to trust). */
+const MIN_OPPS = 10;
+
 
 export function hudTone(stat: string, v: number | null | undefined): string {
   const b = BANDS[stat];
@@ -63,13 +74,179 @@ export function fmtHudHands(n: number): string {
   return String(n);
 }
 
+/** Where the hover card opens relative to the capsule (chosen from the panel's table position). */
+export type HudCardPlacement = { vertical: 'below' | 'above'; align: 'center' | 'left' | 'right' };
+
+export function hudCardPlacement(x: number, y: number): HudCardPlacement {
+  return {
+    vertical: y > 0.55 ? 'above' : 'below',
+    align: x < 0.3 ? 'left' : x > 0.7 ? 'right' : 'center',
+  };
+}
+
+/**
+ * Hover-card stats: fetched once per player and kept for 30 s (the server caches as long), so
+ * moving the mouse over panels again does not rescan the database.
+ */
+const detailCache = new Map<number, { at: number; data: HudPlayerDetail }>();
+const DETAIL_TTL_MS = 30_000;
+
+function useHudDetail(playerId: number | null | undefined, active: boolean): HudPlayerDetail | null {
+  const cached = playerId != null ? detailCache.get(playerId) : undefined;
+  const [data, setData] = useState<HudPlayerDetail | null>(cached?.data ?? null);
+  useEffect(() => {
+    if (!active || playerId == null) return undefined;
+    const c = detailCache.get(playerId);
+    if (c) setData(c.data);
+    else setData(null);
+    if (c && Date.now() - c.at < DETAIL_TTL_MS) return undefined;
+    const ac = new AbortController();
+    api
+      .hudPlayerDetail(playerId, ac.signal)
+      .then((d) => {
+        detailCache.set(playerId, { at: Date.now(), data: d });
+        setData(d);
+      })
+      .catch(() => undefined);
+    return () => ac.abort();
+  }, [playerId, active]);
+  return playerId != null && data?.player_id === playerId ? data : null;
+}
+
+function CardCell({
+  label,
+  stat,
+  value,
+  opps,
+}: {
+  label: string;
+  stat: string;
+  value: number | null | undefined;
+  opps?: number;
+}) {
+  const thin = opps !== undefined && opps < MIN_OPPS;
+  return (
+    <span className={`hud-card-cell${thin ? ' is-thin' : ''}`} title={opps !== undefined ? `${label}: ${opps} opp.` : label}>
+      <span className={`hud-card-val ${hudTone(stat, value)}`}>
+        {fmtHudPct(value)}
+        {value !== null && value !== undefined && Number.isFinite(value) ? <small>%</small> : null}
+      </span>
+      <span className="hud-card-lbl">{label}</span>
+    </span>
+  );
+}
+
+function pctOf(s: HudDetailStat | undefined): number | null {
+  return s ? s.pct : null;
+}
+
+/** WTSD (orange) and W$SD (blue) on one track, values sitting above the end of each fill. */
+function ShowdownBar({ wtsd, wsd }: { wtsd: number | null; wsd: number | null }) {
+  const w = (v: number | null) => (v === null || !Number.isFinite(v) ? 0 : Math.max(0, Math.min(100, v)));
+  const a = w(wtsd);
+  const b = w(wsd);
+  // The shorter fill is drawn on top so both stay visible.
+  const fills = [
+    { cls: 'is-wtsd', v: a },
+    { cls: 'is-wsd', v: b },
+  ].sort((x, y) => y.v - x.v);
+  // Close values would overlap: the smaller label then ends at its fill, the larger starts at its own.
+  const close = Math.abs(a - b) < 14;
+  const tag = (v: number, other: number, first: boolean) => ({
+    left: `clamp(0.9em, ${v}%, calc(100% - 0.9em))`,
+    transform: close ? (v < other || (v === other && first) ? 'translateX(-100%)' : 'translateX(0)') : undefined,
+  });
+  return (
+    <span className="hud-sd" title="WTSD: went to showdown after seeing the flop · W$SD: won at showdown">
+      <span className="hud-sd-lbl is-wtsd">WTSD</span>
+      <span className="hud-sd-track-wrap">
+        <span className="hud-sd-val is-wtsd" style={tag(a, b, true)}>
+          {fmtHudPct(wtsd)}
+        </span>
+        <span className="hud-sd-val is-wsd" style={tag(b, a, false)}>
+          {fmtHudPct(wsd)}
+        </span>
+        <span className="hud-sd-track">
+          {fills.map((f) => (
+            <span key={f.cls} className={`hud-sd-fill ${f.cls}`} style={{ width: `${f.v}%` }} />
+          ))}
+        </span>
+      </span>
+      <span className="hud-sd-lbl is-wsd">W$SD</span>
+    </span>
+  );
+}
+
+function HudCard({
+  stats,
+  detail,
+  placement,
+  note,
+}: {
+  stats: HudSeatStats;
+  detail: HudPlayerDetail | null;
+  placement: HudCardPlacement;
+  note?: string;
+}) {
+  const arch = stats.archetype ? ARCHETYPES[stats.archetype] : undefined;
+  const ArchIcon = arch?.icon;
+  return (
+    // data-hud-*: on the live overlay the card is its own clip rectangle (see HudOverlay).
+    <span
+      className={`hud-card is-${placement.vertical} is-${placement.align}`}
+      data-hud-hit=""
+      data-hud-more=""
+    >
+      <span className="hud-card-head">
+        {ArchIcon ? <ArchIcon className="hud-arch" strokeWidth={2.4} /> : null}
+        <span className="hud-card-arch">{arch ? arch.ru : 'Без типа'}</span>
+        <span className="hud-card-meta">
+          <span className={bbTone(stats.bb_per_100)}>
+            {stats.bb_per_100 === null || !Number.isFinite(stats.bb_per_100)
+              ? '--'
+              : `${stats.bb_per_100 > 0 ? '+' : ''}${stats.bb_per_100.toFixed(1)}`}
+          </span>
+          <small> bb/100</small>
+          <span className="hud-card-hands">{fmtHudHands(stats.hands)} рук</span>
+        </span>
+      </span>
+      <span className="hud-card-grid">
+        <CardCell label="VPIP" stat="vpip" value={stats.vpip} />
+        <CardCell label="PFR" stat="pfr" value={stats.pfr} />
+        <CardCell label="3-Bet" stat="three_bet" value={stats.three_bet} />
+        <CardCell label="Fold to 3B" stat="fold_to_3bet" value={pctOf(detail?.fold_to_3bet)} opps={detail?.fold_to_3bet.opps} />
+      </span>
+      <span className="hud-card-grid">
+        <CardCell label="C-Bet" stat="cbet" value={pctOf(detail?.cbet)} opps={detail?.cbet.opps} />
+        <CardCell label="Fold to CB" stat="fold_to_cbet" value={pctOf(detail?.fold_to_cbet)} opps={detail?.fold_to_cbet.opps} />
+        <CardCell label="Steal" stat="steal" value={pctOf(detail?.steal)} opps={detail?.steal.opps} />
+        <CardCell label="Check/Raise" stat="check_raise" value={pctOf(detail?.check_raise)} opps={detail?.check_raise.opps} />
+      </span>
+      <ShowdownBar wtsd={stats.wtsd} wsd={stats.wsd} />
+      <span className="hud-card-foot">
+        WWSF <b className={hudTone('wwsf', stats.wwsf)}>{fmtHudPct(stats.wwsf)}</b>
+        <span className="hud-card-hint">{note ?? 'клик — попап'}</span>
+      </span>
+    </span>
+  );
+}
+
 export function HudStatPanelBody({
   stats,
   expanded,
+  playerId,
+  placement = { vertical: 'below', align: 'center' },
+  note,
 }: {
   stats: HudSeatStats | null | undefined;
   expanded: boolean;
+  /** Database player id; without it (incognito seat) the card shows only the summary stats. */
+  playerId?: number | null;
+  placement?: HudCardPlacement;
+  /** Small grey text in the card footer (hints, incognito marker). */
+  note?: string;
 }) {
+  const detail = useHudDetail(playerId, expanded && !!stats);
   if (!stats) {
     return (
       <span className="hud-row">
@@ -96,21 +273,7 @@ export function HudStatPanelBody({
         <span className={hudTone('three_bet', st.three_bet)}>{fmtHudPct(st.three_bet)}</span>
         <span className="hud-n">{fmtHudHands(st.hands)}</span>
       </span>
-      {expanded && (
-        // data-hud-*: on the live overlay the hover line is its own clip rectangle (see HudOverlay).
-        <span className="hud-row hud-row2" data-hud-hit="" data-hud-more="">
-          <span className={hudTone('wtsd', st.wtsd)}>{fmtHudPct(st.wtsd)}</span>
-          <span className="hud-sep">/</span>
-          <span className={hudTone('wwsf', st.wwsf)}>{fmtHudPct(st.wwsf)}</span>
-          <span className="hud-sep">/</span>
-          <span className={hudTone('wsd', st.wsd)}>{fmtHudPct(st.wsd)}</span>
-          <span className={`hud-n ${bbTone(st.bb_per_100)}`}>
-            {st.bb_per_100 === null || !Number.isFinite(st.bb_per_100)
-              ? '--'
-              : `${st.bb_per_100.toFixed(1)}bb`}
-          </span>
-        </span>
-      )}
+      {expanded && <HudCard stats={st} detail={detail} placement={placement} note={note} />}
     </>
   );
 }

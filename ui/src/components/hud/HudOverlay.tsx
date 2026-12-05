@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { api } from '../../api/client';
 import type { PointerEvent as ReactPointerEvent } from 'react';
 import type { HudConfig, HudSeat, HudTableResponse } from '../../api/client';
-import { HudStatPanelBody, archetypeTitle } from './HudStatPanel';
+import { HudStatPanelBody, hudCardPlacement } from './HudStatPanel';
 
 /**
  * Transparent table overlay rendered inside a native, frameless, click-through window that the
@@ -380,7 +380,6 @@ export function HudOverlay() {
               data-hud-hit=""
               className={`hud-panel${seat.is_hero ? ' is-hero' : ''}${seat.sitting_stats ? ' is-sitting' : ''}`}
               style={{ left: `${pos.x * 100}%`, top: `${pos.y * 100}%` }}
-              title={`${seat.name}${seat.sitting_stats ? ' (incognito: this sitting only)' : ''}${archetypeTitle(st)}\nVPIP / PFR / 3Bet / hands\nWTSD / WWSF / W$SD / bb100\nClick: popup · drag: move · right-click: reset position`}
               onMouseEnter={() => expandHover(seat.seat_no)}
               onMouseLeave={() => collapseHover(seat.seat_no)}
               onPointerDown={(e) => onPointerDown(e, idx, pos)}
@@ -395,7 +394,17 @@ export function HudOverlay() {
                 resetPos(idx);
               }}
             >
-              <HudStatPanelBody stats={st} expanded={hoverSeat === seat.seat_no} />
+              <HudStatPanelBody
+                stats={st}
+                expanded={hoverSeat === seat.seat_no && !drag}
+                playerId={seat.player_id}
+                placement={hudCardPlacement(pos.x, pos.y)}
+                note={
+                  seat.sitting_stats
+                    ? 'инкогнито: только эта сессия'
+                    : 'клик — попап · ПКМ — сброс места'
+                }
+              />
             </div>
           );
         })}

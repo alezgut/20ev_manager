@@ -894,3 +894,93 @@ pub async fn hud_players(
     .map_err(|e| ApiError::internal(format!("hud players task: {e}")))??;
     Ok(Json(resp))
 }
+
+// ---------------------------------------------------------------------------------------------
+// Hover card: a few more stats per player, computed on demand from the stat engine (the
+// O(1) summary table only holds VPIP/PFR/3Bet/WTSD/WWSF/W$SD). Results are cached briefly so a
+// player hovered on several tables (or again a few seconds later) costs one scan.
+// ---------------------------------------------------------------------------------------------
+
+/// Stat ids from the built-in canonical pack shown on the hover card, in response field order.
+const HUD_DETAIL_STATS: [&str; 5] =
+    ["FOLD_TO_3BET", "CBET_FLOP", "FOLD_TO_CBET_FLOP", "STEAL", "CHECK_RAISE_FLOP"];
+
+const HUD_DETAIL_TTL_SECS: u64 = 30;
+
+#[derive(Debug, Deserialize)]
+pub struct HudDetailRequest {
+    pub player_id: u64,
+}
+
+/// One frequency stat: `pct` is `None` without opportunities (rendered as `--`).
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct HudDetailStat {
+    pub pct: Option<f64>,
+    pub opps: u64,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct HudDetailResponse {
+    pub player_id: u64,
+    pub fold_to_3bet: HudDetailStat,
+    pub cbet: HudDetailStat,
+    pub fold_to_cbet: HudDetailStat,
+    pub steal: HudDetailStat,
+    pub check_raise: HudDetailStat,
+}
+
+fn hud_detail_cache() -> &'static Mutex<HashMap<u64, (std::time::Instant, HudDetailResponse)>> {
+    static C: OnceLock<Mutex<HashMap<u64, (std::time::Instant, HudDetailResponse)>>> =
+        OnceLock::new();
+    C.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub async fn hud_player_detail(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<HudDetailRequest>,
+) -> ApiResult<Json<HudDetailResponse>> {
+    let pid = req.player_id;
+    if let Ok(cache) = hud_detail_cache().lock() {
+        if let Some((at, resp)) = cache.get(&pid) {
+            if at.elapsed().as_secs() < HUD_DETAIL_TTL_SECS {
+                return Ok(Json(resp.clone()));
+            }
+        }
+    }
+    let (_, db) = state.active_db()?;
+    let registry = state.default_registry.clone();
+    let resp = tokio::task::spawn_blocking(move || -> ApiResult<HudDetailResponse> {
+        let db = db
+            .read()
+            .map_err(|_| ApiError::internal("database lock poisoned"))?;
+        let res = pd_stats::StatEngine::compute(
+            &db,
+            &registry,
+            &pd_stats::Subject::player(pid),
+            &pd_stats::QueryFilter::default(),
+            &HUD_DETAIL_STATS,
+        )?;
+        let get = |id: &str| {
+            res.get(id)
+                .map(|r| HudDetailStat { pct: r.pct, opps: r.opps })
+                .unwrap_or_default()
+        };
+        Ok(HudDetailResponse {
+            player_id: pid,
+            fold_to_3bet: get(HUD_DETAIL_STATS[0]),
+            cbet: get(HUD_DETAIL_STATS[1]),
+            fold_to_cbet: get(HUD_DETAIL_STATS[2]),
+            steal: get(HUD_DETAIL_STATS[3]),
+            check_raise: get(HUD_DETAIL_STATS[4]),
+        })
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("hud detail task: {e}")))??;
+    if let Ok(mut cache) = hud_detail_cache().lock() {
+        if cache.len() > 512 {
+            cache.retain(|_, (at, _)| at.elapsed().as_secs() < HUD_DETAIL_TTL_SECS);
+        }
+        cache.insert(pid, (std::time::Instant::now(), resp.clone()));
+    }
+    Ok(Json(resp))
+}

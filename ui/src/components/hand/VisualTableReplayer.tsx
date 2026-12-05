@@ -32,7 +32,7 @@ import { registerEscapeHandler } from '../../utils/escapeStack';
 import { getUiPref, setUiPref, subscribeUiPrefs } from '../../utils/uiPrefs';
 import { api } from '../../api/client';
 import type { HudSeatStats } from '../../api/client';
-import { HudStatPanelBody, archetypeTitle } from '../hud/HudStatPanel';
+import { HudStatPanelBody, hudCardPlacement } from '../hud/HudStatPanel';
 import {
   buildReplayNavStops,
   findNavStopIndex,
@@ -847,13 +847,14 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
                   {showHud && hudStats.has(s.player_id) ? (
                     <div
                       className="hud-panel hud-inline"
-                      title={`${displayNick}${archetypeTitle(hudStats.get(s.player_id))}\nVPIP / PFR / 3Bet / hands\nWTSD / WWSF / W$SD / bb100`}
                       onMouseEnter={() => setHudHover(s.seat_no)}
                       onMouseLeave={() => setHudHover((h) => (h === s.seat_no ? null : h))}
                     >
                       <HudStatPanelBody
                         stats={hudStats.get(s.player_id)}
                         expanded={hudHover === s.seat_no}
+                        playerId={s.player_id}
+                        placement={hudCardPlacement(pos.x / 100, pos.y / 100)}
                       />
                     </div>
                   ) : null}

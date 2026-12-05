@@ -217,7 +217,7 @@ export function HudOverlay() {
     root.querySelectorAll<HTMLElement>('[data-hud-hit]').forEach((el) => {
       const r = el.getBoundingClientRect();
       if (r.width > 0 && r.height > 0) {
-        rects.push([Math.floor(r.left), Math.floor(r.top), Math.ceil(r.width), Math.ceil(r.height)]);
+        rects.push([r.left, r.top, r.width, r.height].map((v) => Math.round(v * 100) / 100));
       }
     });
     const msg = JSON.stringify({ type: 'hud_region', rects });

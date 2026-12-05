@@ -19,7 +19,8 @@
   align-items: center;
   padding: 0.08em 0.6em 0.1em;
   border-radius: 0.6em;
-  background: rgba(0, 0, 0, calc(var(--hud-opacity, 0.92) * 0.75));
+  /* Opaque: the native window is clipped to the panel, it cannot blend with the table. */
+  background: #111214;
   color: #ffffff;
   font-weight: 700;
   line-height: 1.2;
@@ -52,7 +53,7 @@
 }
 
 .hud-panel:hover {
-  background: rgba(0, 0, 0, 0.9);
+  background: #1c1d20;
 }
 
 .t-na {

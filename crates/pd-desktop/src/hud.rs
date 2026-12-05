@@ -73,7 +73,7 @@ mod imp {
         DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
     };
     use windows_sys::Win32::Graphics::Gdi::{
-        ClientToScreen, CombineRgn, CreateRectRgn, DeleteObject, SetWindowRgn, RGN_DIFF, RGN_OR,
+        ClientToScreen, CombineRgn, CreateRectRgn, CreateRoundRectRgn, DeleteObject, SetWindowRgn, RGN_DIFF, RGN_OR,
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
@@ -278,11 +278,19 @@ mod imp {
                 return;
             }
             for r in &st.panels {
-                let l = fl + (r[0] * scale).floor() as i32;
-                let t = ft + (r[1] * scale).floor() as i32;
-                let rr = fl + ((r[0] + r[2]) * scale).ceil() as i32;
-                let b = ft + ((r[1] + r[3]) * scale).ceil() as i32;
-                let part = CreateRectRgn(l, t, rr, b);
+                // Round inwards so no anti-aliased edge pixel (drawn over the WebView's own
+                // background, not over the table) is shown, and clip the corners to the panel's
+                // rounded shape.
+                let l = fl + (r[0] * scale).ceil() as i32;
+                let t = ft + (r[1] * scale).ceil() as i32;
+                let rr = fl + ((r[0] + r[2]) * scale).floor() as i32;
+                let b = ft + ((r[1] + r[3]) * scale).floor() as i32;
+                if rr <= l || b <= t {
+                    continue;
+                }
+                let corner = ((b - t) * 4 / 5).max(2);
+                // CreateRoundRectRgn excludes the right/bottom edge, hence the +1.
+                let part = CreateRoundRectRgn(l, t, rr + 1, b + 1, corner, corner);
                 if !part.is_null() {
                     CombineRgn(rgn, rgn, part, RGN_OR);
                     DeleteObject(part);

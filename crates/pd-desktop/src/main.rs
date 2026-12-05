@@ -549,7 +549,7 @@ fn build_hud_webview(
     })
 }
 
-/// Background thread: polls table windows every 200 ms while the HUD is enabled and posts a
+/// Background thread: polls table windows every 120 ms while the HUD is enabled and posts a
 /// `HudSync` snapshot to the event loop whenever the set of tables or any rectangle changes.
 fn spawn_hud_tracker(proxy: EventLoopProxy<DesktopCommand>, state: Arc<AppState>) {
     let _ = std::thread::Builder::new()
@@ -578,7 +578,7 @@ fn spawn_hud_tracker(proxy: EventLoopProxy<DesktopCommand>, state: Arc<AppState>
                     }
                     last = Some(tables);
                 }
-                std::thread::sleep(Duration::from_millis(if enabled { 200 } else { 1000 }));
+                std::thread::sleep(Duration::from_millis(if enabled { 120 } else { 1000 }));
             }
         });
 }
@@ -1126,6 +1126,7 @@ fn run() -> Result<()> {
                 for h in gone {
                     if let Some(entry) = hud_overlays.borrow_mut().remove(&h) {
                         hud::hide_overlay(window_hwnd_raw(&entry.window));
+                        hud::forget_overlay(window_hwnd_raw(&entry.window));
                         deferred_queues.borrow_mut().hud_closing.push(entry);
                         need_flush = true;
                     }

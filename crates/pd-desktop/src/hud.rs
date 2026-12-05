@@ -21,9 +21,9 @@ pub struct HudTableWindow {
     pub h: i32,
     /// `false` while minimized / hidden.
     pub visible: bool,
-    /// Z-order rank among visible top-level windows of other processes (0 = topmost). A change
-    /// means the table was raised/lowered and its overlay must be re-stacked right above it.
-    pub z: u32,
+    /// Screen rectangles `[x, y, w, h]` (physical px) of windows stacked above this table that
+    /// overlap it (other tables, browsers, our own popups...). HUD panels are clipped by them.
+    pub occluders: Vec<[i32; 4]>,
 }
 
 /// Extracts the table name from a Winamax table window title, or `None` for non-table windows.
@@ -69,18 +69,20 @@ mod imp {
     use std::mem::size_of;
     use windows_sys::core::BOOL;
     use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
-    use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
+    use windows_sys::Win32::Graphics::Dwm::{
+        DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
+    };
     use windows_sys::Win32::Graphics::Gdi::{
-        CombineRgn, CreateRectRgn, DeleteObject, SetWindowRgn, RGN_OR,
+        CombineRgn, CreateRectRgn, DeleteObject, SetWindowRgn, RGN_DIFF, RGN_OR,
     };
     use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetClassNameW, GetWindow, GetWindowLongPtrW, GetWindowThreadProcessId,
-        GW_HWNDPREV, HWND_TOP, GetWindowRect, GetWindowTextW, IsIconic,
+        EnumWindows, GetClassNameW, GetWindowLongPtrW, GetWindowThreadProcessId,
+        HWND_TOPMOST, GetWindowRect, GetWindowTextW, IsIconic,
         IsWindow, IsWindowVisible, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_HWNDPARENT,
         GWL_EXSTYLE, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE,
-        WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+        WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
     };
 
     fn wide_to_string(buf: &[u16]) -> String {
@@ -88,42 +90,19 @@ mod imp {
         String::from_utf16_lossy(&buf[..end])
     }
 
+    struct RawWin {
+        hwnd: HWND,
+        rect: [i32; 4],
+        table_name: Option<String>,
+        minimized: bool,
+    }
+
     struct EnumCtx {
-        out: Vec<HudTableWindow>,
-        z: u32,
+        wins: Vec<RawWin>,
         own_pid: u32,
     }
 
-    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        // SAFETY: `lparam` is the `&mut EnumCtx` passed by `enumerate_tables`.
-        let ctx = unsafe { &mut *(lparam as *mut EnumCtx) };
-        if unsafe { IsWindowVisible(hwnd) } == 0 {
-            return 1;
-        }
-        let mut pid = 0u32;
-        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
-        if pid == ctx.own_pid {
-            // our own overlays/popups never count in the z-rank of tables
-            return 1;
-        }
-        let z = ctx.z;
-        ctx.z += 1;
-        let out = &mut ctx.out;
-        let mut class_buf = [0u16; 64];
-        let n = unsafe { GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32) };
-        if n <= 0 || wide_to_string(&class_buf) != "Chrome_WidgetWin_1" {
-            return 1;
-        }
-        let mut title_buf = [0u16; 256];
-        let tn = unsafe { GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32) };
-        if tn <= 0 {
-            return 1;
-        }
-        let title = wide_to_string(&title_buf);
-        let Some(table) = super::winamax_table_name_from_title(&title) else {
-            return 1;
-        };
-        let minimized = unsafe { IsIconic(hwnd) } != 0;
+    fn window_rect_phys(hwnd: HWND) -> RECT {
         let mut r = RECT { left: 0, top: 0, right: 0, bottom: 0 };
         // DWM extended frame bounds are always in physical pixels (the Winamax process is not
         // DPI-aware, so its own GetWindowRect coordinates are virtualized).
@@ -138,29 +117,103 @@ mod imp {
         if hr != 0 {
             unsafe { GetWindowRect(hwnd, &mut r) };
         }
-        out.push(HudTableWindow {
-            hwnd: hwnd as isize,
-            table_name: table.to_string(),
-            x: r.left,
-            y: r.top,
-            w: (r.right - r.left).max(0),
-            h: (r.bottom - r.top).max(0),
-            visible: !minimized && r.right - r.left > 50 && r.bottom - r.top > 50,
-            z,
-        });
+        r
+    }
+
+    fn is_cloaked(hwnd: HWND) -> bool {
+        let mut cloaked: u32 = 0;
+        let hr = unsafe {
+            DwmGetWindowAttribute(
+                hwnd,
+                DWMWA_CLOAKED as u32,
+                (&raw mut cloaked).cast::<c_void>(),
+                size_of::<u32>() as u32,
+            )
+        };
+        hr == 0 && cloaked != 0
+    }
+
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        // SAFETY: `lparam` is the `&mut EnumCtx` passed by `enumerate_tables`.
+        let ctx = unsafe { &mut *(lparam as *mut EnumCtx) };
+        if unsafe { IsWindowVisible(hwnd) } == 0 || is_cloaked(hwnd) {
+            return 1;
+        }
+        let ex = unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) } as u32;
+        if ex & WS_EX_TRANSPARENT != 0 {
+            return 1; // click-through decorations (game overlays, shell effects) never occlude
+        }
+        let mut title_buf = [0u16; 256];
+        let tn = unsafe { GetWindowTextW(hwnd, title_buf.as_mut_ptr(), title_buf.len() as i32) };
+        let title = if tn > 0 { wide_to_string(&title_buf) } else { String::new() };
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        if pid == ctx.own_pid && title.starts_with("HUD \u{b7} ") {
+            return 1; // our own overlays
+        }
+        let mut table_name = None;
+        if pid != ctx.own_pid {
+            let mut class_buf = [0u16; 64];
+            let n = unsafe { GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32) };
+            if n > 0 && wide_to_string(&class_buf) == "Chrome_WidgetWin_1" {
+                table_name = super::winamax_table_name_from_title(&title).map(str::to_string);
+            }
+        }
+        let minimized = unsafe { IsIconic(hwnd) } != 0;
+        let r = window_rect_phys(hwnd);
+        let rect = [r.left, r.top, (r.right - r.left).max(0), (r.bottom - r.top).max(0)];
+        if !minimized && rect[2] > 0 && rect[3] > 0 || table_name.is_some() {
+            ctx.wins.push(RawWin { hwnd, rect, table_name, minimized });
+        }
         1
+    }
+
+    fn intersect(a: [i32; 4], b: [i32; 4]) -> Option<[i32; 4]> {
+        let l = a[0].max(b[0]);
+        let t = a[1].max(b[1]);
+        let r = (a[0] + a[2]).min(b[0] + b[2]);
+        let btm = (a[1] + a[3]).min(b[1] + b[3]);
+        (r > l && btm > t).then_some([l, t, r - l, btm - t])
     }
 
     pub fn enumerate_tables() -> Vec<HudTableWindow> {
         let mut ctx = EnumCtx {
-            out: Vec::new(),
-            z: 0,
+            wins: Vec::new(),
             own_pid: unsafe { GetCurrentProcessId() },
         };
         unsafe {
             EnumWindows(Some(enum_proc), (&raw mut ctx) as LPARAM);
         }
-        let mut out = ctx.out;
+        // `EnumWindows` walks top-level windows from the top of the z-order down.
+        let mut out = Vec::new();
+        for (i, w) in ctx.wins.iter().enumerate() {
+            let Some(name) = &w.table_name else {
+                continue;
+            };
+            let rect = w.rect;
+            let visible = !w.minimized && rect[2] > 50 && rect[3] > 50;
+            let mut occluders = Vec::new();
+            if visible {
+                for above in &ctx.wins[..i] {
+                    if above.minimized {
+                        continue;
+                    }
+                    if let Some(x) = intersect(rect, above.rect) {
+                        occluders.push(x);
+                    }
+                }
+            }
+            out.push(HudTableWindow {
+                hwnd: w.hwnd as isize,
+                table_name: name.clone(),
+                x: rect[0],
+                y: rect[1],
+                w: rect[2],
+                h: rect[3],
+                visible,
+                occluders,
+            });
+        }
         out.sort_by_key(|t| t.hwnd);
         out
     }
@@ -181,8 +234,20 @@ mod imp {
         set_click_region(overlay, &[]);
     }
 
-    /// Limits the overlay's visible + clickable area to `rects_css` (CSS px of the WebView).
-    pub fn set_click_region(overlay: isize, rects_css: &[[f64; 4]]) {
+    thread_local! {
+        /// overlay hwnd -> (panel rects in CSS px, occluders in screen px, table origin)
+        static REGION_STATE: std::cell::RefCell<std::collections::HashMap<isize, RegionState>> =
+            std::cell::RefCell::new(std::collections::HashMap::new());
+    }
+
+    #[derive(Default, Clone)]
+    struct RegionState {
+        panels: Vec<[f64; 4]>,
+        occluders: Vec<[i32; 4]>,
+        origin: (i32, i32),
+    }
+
+    fn apply_region(overlay: isize, st: &RegionState) {
         let h = overlay as HWND;
         unsafe {
             let dpi = GetDpiForWindow(h);
@@ -191,7 +256,7 @@ mod imp {
             if rgn.is_null() {
                 return;
             }
-            for r in rects_css {
+            for r in &st.panels {
                 let l = (r[0] * scale).floor() as i32 - 1;
                 let t = (r[1] * scale).floor() as i32 - 1;
                 let rr = ((r[0] + r[2]) * scale).ceil() as i32 + 1;
@@ -202,6 +267,15 @@ mod imp {
                     DeleteObject(part);
                 }
             }
+            for o in &st.occluders {
+                let l = o[0] - st.origin.0;
+                let t = o[1] - st.origin.1;
+                let part = CreateRectRgn(l, t, l + o[2], t + o[3]);
+                if !part.is_null() {
+                    CombineRgn(rgn, rgn, part, RGN_DIFF);
+                    DeleteObject(part);
+                }
+            }
             // On success the system owns `rgn`; never delete it afterwards.
             if SetWindowRgn(h, rgn, 1) == 0 {
                 DeleteObject(rgn);
@@ -209,24 +283,62 @@ mod imp {
         }
     }
 
-    /// Moves/resizes the overlay onto the table rectangle (physical px) and stacks it directly
-    /// above the table, without activating it.
+    /// Limits the overlay's visible + clickable area to `rects_css` (CSS px of the WebView),
+    /// minus whatever currently covers the table.
+    pub fn set_click_region(overlay: isize, rects_css: &[[f64; 4]]) {
+        let st = REGION_STATE.with(|m| {
+            let mut m = m.borrow_mut();
+            let e = m.entry(overlay).or_default();
+            e.panels = rects_css.to_vec();
+            e.clone()
+        });
+        apply_region(overlay, &st);
+    }
+
+    pub fn forget_overlay(overlay: isize) {
+        REGION_STATE.with(|m| {
+            m.borrow_mut().remove(&overlay);
+        });
+    }
+
+    /// Moves/resizes the overlay onto the table rectangle (physical px) as a TOPMOST, never
+    /// activating window, and clips its panels by every window currently stacked above the table.
     ///
-    /// Owning a window of another process can silently fail (UIPI / protected Electron process),
-    /// so z-order is maintained explicitly: the overlay is inserted right below the window that is
-    /// currently directly above the table, i.e. between that window and the table.
+    /// Owning a window of the Winamax process, or inserting next to it in z-order, is silently
+    /// refused on the user's PC (UIPI), so overlays are topmost and occlusion is handled by the
+    /// window region instead.
     pub fn place_overlay(overlay: isize, t: &HudTableWindow) {
         let h = overlay as HWND;
         unsafe {
             if t.visible {
-                let table = t.hwnd as HWND;
-                let prev = GetWindow(table, GW_HWNDPREV);
-                let insert_after: HWND = if prev.is_null() { HWND_TOP } else { prev };
-                let mut flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER;
-                if prev == h {
-                    flags |= SWP_NOZORDER; // already right above the table
+                let ok = SetWindowPos(
+                    h,
+                    HWND_TOPMOST,
+                    t.x,
+                    t.y,
+                    t.w,
+                    t.h,
+                    SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                );
+                if ok == 0 {
+                    SetWindowPos(
+                        h,
+                        std::ptr::null_mut(),
+                        t.x,
+                        t.y,
+                        t.w,
+                        t.h,
+                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                    );
                 }
-                SetWindowPos(h, insert_after, t.x, t.y, t.w, t.h, flags);
+                let st = REGION_STATE.with(|m| {
+                    let mut m = m.borrow_mut();
+                    let e = m.entry(overlay).or_default();
+                    e.occluders = t.occluders.clone();
+                    e.origin = (t.x, t.y);
+                    e.clone()
+                });
+                apply_region(overlay, &st);
                 ShowWindow(h, SW_SHOWNOACTIVATE);
             } else {
                 ShowWindow(h, SW_HIDE);
@@ -252,6 +364,7 @@ mod imp {
     }
     pub fn configure_overlay(_overlay: isize, _table: isize) {}
     pub fn set_click_region(_overlay: isize, _rects_css: &[[f64; 4]]) {}
+    pub fn forget_overlay(_overlay: isize) {}
     pub fn place_overlay(_overlay: isize, _t: &HudTableWindow) {}
     pub fn hide_overlay(_overlay: isize) {}
 }

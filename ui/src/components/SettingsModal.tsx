@@ -189,7 +189,15 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       const st = await api.checkForUpdates();
       setUpdLocal(st);
       onUpdateStatusChanged?.(st);
-      if (st.status === 'not_configured') {
+      if (st.status === 'fork_disabled') {
+        onNotify(
+          'info',
+          tr(
+            'В форке обновления оригинала отключены: форк обновляется слиянием апстрима и пересборкой.',
+            'Upstream updates are disabled in this fork: it is updated by merging upstream and rebuilding.'
+          )
+        );
+      } else if (st.status === 'not_configured') {
         onNotify(
           'info',
           tr(
@@ -885,6 +893,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     {tr('Ошибка проверки', 'Check failed')}
                   </span>
                 )
+              ) : updDisplay?.status === 'fork_disabled' ? (
+                <span className="pd-badge" style={{ fontSize: 10.5 }}>
+                  {tr('Обновления отключены (форк)', 'Updates disabled (fork)')}
+                </span>
               ) : !updDisplay || !updDisplay.key_configured || updDisplay.status === 'not_configured' ? (
                 <span className="pd-badge" style={{ fontSize: 10.5 }}>
                   {tr('Ключ подписи не привязан', 'Signing key not configured')}

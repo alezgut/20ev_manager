@@ -32,6 +32,13 @@ pub const FALLBACK_MANIFEST_URL: &str =
     "https://github.com/Atatapupu/bulochka-h5/releases/latest/download/latest.json";
 pub const SETTING_AUTO_CHECK_UPDATES: &str = "auto_check_updates";
 
+/// Fork 20ev_manager: never check, download or launch the upstream installer. It installs the
+/// official build into its own folder (`%LOCALAPPDATA%\Programs\Hand2Note 5`) instead of
+/// updating this self-built fork, which is updated by merging upstream and rebuilding.
+pub const FORK_UPDATES_DISABLED: bool = true;
+const FORK_UPDATES_DISABLED_MSG: &str =
+    "Обновления отключены в форке 20ev_manager: установщик оригинала ставит официальную сборку в отдельную папку. Форк обновляется слиянием апстрима и пересборкой.";
+
 const SIGNED_ENVELOPE_FORMAT: &str = "h2n5-signed-update-v1";
 const MANIFEST_DOMAIN_SEPARATOR: &[u8] = b"h2n5-update-manifest-v1\n";
 const MIN_MSI_BYTES: u64 = 1_000_000;
@@ -348,7 +355,9 @@ fn read_auto_check_pref(state: &AppState) -> bool {
 
 fn build_status_dto(state: &AppState, st: &UpdaterState) -> UpdateStatusDto {
     let key_configured = !TRUSTED_UPDATE_PUBLIC_KEYS.is_empty();
-    let effective_status = if !key_configured {
+    let effective_status = if FORK_UPDATES_DISABLED {
+        "fork_disabled".to_string()
+    } else if !key_configured {
         "not_configured".to_string()
     } else if st.status.is_empty() {
         "idle".to_string()
@@ -458,6 +467,13 @@ pub async fn set_preferences(
 }
 
 pub async fn check_updates(State(state): State<Arc<AppState>>) -> ApiResult<Json<UpdateStatusDto>> {
+    if FORK_UPDATES_DISABLED {
+        let guard = state
+            .updater
+            .lock()
+            .map_err(|_| ApiError::internal("updater lock poisoned"))?;
+        return Ok(Json(build_status_dto(&state, &guard)));
+    }
     if TRUSTED_UPDATE_PUBLIC_KEYS.is_empty() {
         let mut guard = state
             .updater
@@ -549,6 +565,9 @@ pub async fn check_updates(State(state): State<Arc<AppState>>) -> ApiResult<Json
 pub async fn download_update(
     State(state): State<Arc<AppState>>,
 ) -> ApiResult<Json<UpdateStatusDto>> {
+    if FORK_UPDATES_DISABLED {
+        return Err(ApiError::bad_request(FORK_UPDATES_DISABLED_MSG));
+    }
     if TRUSTED_UPDATE_PUBLIC_KEYS.is_empty() {
         return Err(ApiError::bad_request(
             "Обновления отключены: в эту сборку ещё не вшит публичный ключ подписи.",
@@ -718,6 +737,9 @@ pub async fn download_update(
 pub async fn launch_installer(
     State(state): State<Arc<AppState>>,
 ) -> ApiResult<Json<UpdateStatusDto>> {
+    if FORK_UPDATES_DISABLED {
+        return Err(ApiError::bad_request(FORK_UPDATES_DISABLED_MSG));
+    }
     let (msi_path, manifest) = {
         let guard = state
             .updater

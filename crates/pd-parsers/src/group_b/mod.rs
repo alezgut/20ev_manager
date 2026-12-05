@@ -502,6 +502,81 @@ Seat 3: PlayerC won 1.73€
     }
 
     #[test]
+    fn unit_winamax_dead_sb_oop_first_call_printed_short() {
+        // Real 5-max hands (Nov 2026, names anonymized) where the first preflop call after a dead
+        // OOP SB is printed short by that SB. Verified against the next hand's stack (8.92 -> 10.88)
+        // and against `Total pot`.
+        // 1) Dead SB only: `calls 0.15€` facing the BB really costs 0.30€.
+        let sb_only = "\
+Winamax Poker - CashGame - HandId: #23218450-186-1795236804 - Holdem no limit (0.15€/0.30€) - 2026/11/21 04:53:24 UTC
+Table: 'Valencia 03' 5-max (real money) Seat #2 is the button
+Seat 1: PlayerA (8.92€)
+Seat 2: PlayerB (30.90€)
+Seat 3: PlayerC (30.90€)
+Seat 5: PlayerE (34.77€)
+*** ANTE/BLINDS ***
+PlayerC posts small blind 0.15€
+PlayerA posts small blind 0.15€ out of position
+PlayerE posts big blind 0.30€
+*** PRE-FLOP ***
+PlayerA calls 0.15€
+PlayerB raises 0.60€ to 0.90€
+PlayerC folds
+PlayerE folds
+PlayerA calls 0.60€
+*** FLOP *** [Jc Tc Qd]
+PlayerA bets 0.84€
+PlayerB calls 0.84€
+*** TURN *** [Jc Tc Qd][8s]
+PlayerA bets 1.43€
+PlayerB folds
+PlayerA collected 5.28€ from pot
+*** SUMMARY ***
+Total pot 5.51€ | Rake 0.23€
+Board: [Jc Tc Qd 8s]
+Seat 1: PlayerA won 5.28€
+";
+        let ch = winamax_cash_ok(sb_only);
+        let a = ch.players.iter().find(|p| p.player_name == "PlayerA").unwrap();
+        // 10.88 - 8.92
+        assert_eq!(a.rec.net_units, 196 * UNIT_SCALE / 100);
+
+        // 2) SB + BB out of position, checks, then `calls 0.30€` facing 0.75€ really costs 0.45€.
+        let sb_bb = "\
+Winamax Poker - CashGame - HandId: #23158020-492-1793965657 - Holdem no limit (0.15€/0.30€) - 2026/11/06 11:47:37 UTC
+Table: 'Valencia' 5-max (real money) Seat #1 is the button
+Seat 1: PlayerA (7.93€)
+Seat 2: PlayerB (53.70€)
+Seat 3: PlayerC (30€)
+Seat 4: PlayerD (25.70€)
+Seat 5: PlayerE (36.17€)
+*** ANTE/BLINDS ***
+PlayerB posts small blind 0.15€
+PlayerD posts small blind 0.15€ out of position
+PlayerC posts big blind 0.30€
+PlayerD posts big blind 0.30€ out of position
+*** PRE-FLOP ***
+PlayerD checks
+PlayerA raises 0.45€ to 0.75€
+PlayerB folds
+PlayerC folds
+PlayerD calls 0.30€
+*** FLOP *** [2c 3s Kh]
+PlayerD checks
+PlayerA bets 0.74€
+PlayerD folds
+PlayerA collected 2.72€ from pot
+*** SUMMARY ***
+Total pot 2.84€ | Rake 0.12€
+Board: [2c 3s Kh]
+Seat 1: PlayerA (button) won 2.72€
+";
+        let ch = winamax_cash_ok(sb_bb);
+        let d = ch.players.iter().find(|p| p.player_name == "PlayerD").unwrap();
+        assert_eq!(d.rec.net_units, -90 * UNIT_SCALE / 100);
+    }
+
+    #[test]
     fn unit_chico_hu_allin_call_written_as_raise_normalized() {
         // Chico HU call-as-raise normalization pattern (#1581460932)
         let hh = "\

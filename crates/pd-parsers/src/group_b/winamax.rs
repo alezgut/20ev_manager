@@ -286,6 +286,9 @@ impl RoomParser for WinamaxParser {
         // Index in `events` of each seat's live `posts small blind` (to demote it to dead money
         // when the same seat also posts a big blind).
         let mut live_sb_event: Vec<Option<usize>> = vec![None; n];
+        // Dead `posts small blind X out of position` amount, held until the seat's first preflop
+        // call/raise: that call may be printed short by X (see the `calls` branch).
+        let mut oop_sb_unprinted: Vec<Units> = vec![0; n];
 
         for &raw_line in &lines[body_start..] {
             let line = raw_line.trim();
@@ -508,6 +511,7 @@ impl RoomParser for WinamaxParser {
                         let mut ev = RawEvent::simple(sno, Street::Preflop, ActionKind::PostDead, amt);
                         ev.is_allin_marked = is_allin;
                         events.push(ev);
+                        oop_sb_unprinted[idx] = add;
                     }
                 } else if let Some(amt) = parse_units(after.split_whitespace().next().unwrap_or("")) {
                     let add = amt.max(0).min(stacks[idx]);
@@ -572,7 +576,22 @@ impl RoomParser for WinamaxParser {
                 seat_had_activity[idx] = true;
                 events.push(RawEvent::simple(sno, current_street, ActionKind::Check, 0));
             } else if let Some(after) = clean.strip_prefix("calls ") {
-                if let Some(amt) = parse_units(after.split_whitespace().next().unwrap_or("")) {
+                if let Some(printed) = parse_units(after.split_whitespace().next().unwrap_or("")) {
+                    // Some Winamax histories (seen on 5-max tables, Nov 2026) print the first call
+                    // after a dead OOP SB as if that SB were live: exactly `need - sb`. Others print
+                    // the full `need`. Only the exact `need - sb` shape (not all-in) gets the SB back.
+                    let pending = if current_street == Street::Preflop {
+                        std::mem::take(&mut oop_sb_unprinted[idx])
+                    } else {
+                        0
+                    };
+                    let need = (max_bet - street_put[idx]).max(0);
+                    let hidden = if pending > 0 && !is_allin && printed + pending == need {
+                        pending
+                    } else {
+                        0
+                    };
+                    let amt = printed + hidden;
                     let add = amt.max(0).min(stacks[idx]);
                     stacks[idx] -= add;
                     put[idx] += add;
@@ -603,6 +622,10 @@ impl RoomParser for WinamaxParser {
                     events.push(ev);
                 }
             } else if let Some(after) = clean.strip_prefix("raises ") {
+                if current_street == Street::Preflop {
+                    // `raises ... to Y` is absolute: the dead SB never matters for it.
+                    oop_sb_unprinted[idx] = 0;
+                }
                 if let Some(to_pos) = after.find(" to ") {
                     if let Some(to_amt) = parse_units(after[to_pos + 4..].split_whitespace().next().unwrap_or("")) {
                         let desired_add = (to_amt - street_put[idx]).max(0).min(stacks[idx]);

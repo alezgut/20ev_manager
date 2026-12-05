@@ -721,6 +721,13 @@ export const api = {
       signal,
     }),
 
+  hudPlayers: (playerIds: number[], signal?: AbortSignal) =>
+    requestJson<{ players: { player_id: number; stats: HudSeatStats | null }[] }>('/api/hud/players', {
+      method: 'POST',
+      body: JSON.stringify({ player_ids: playerIds }),
+      signal,
+    }),
+
   pinDetachedWindow: (windowId: number, alwaysOnTop: boolean) =>
     requestJson<{ ok: boolean }>(`/api/windows/${windowId}/pin`, {
       method: 'POST',

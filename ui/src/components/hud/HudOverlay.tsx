@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { api } from '../../api/client';
 import type { PointerEvent as ReactPointerEvent } from 'react';
 import type { HudConfig, HudSeat, HudTableResponse } from '../../api/client';
+import { HudStatPanelBody } from './HudStatPanel';
 
 /**
  * Transparent table overlay rendered inside a native, frameless, click-through window that the
@@ -93,44 +94,6 @@ function slotIndex(seat: HudSeat, data: HudTableResponse): number {
   // the rotation is unknown: seat 1 is placed bottom-centre.
   const anchor = data.hero_seat ?? 1;
   return (((seat.seat_no - anchor) % n) + n) % n;
-}
-
-function fmtPct(v: number | null | undefined): string {
-  return v === null || v === undefined || !Number.isFinite(v) ? '--' : String(Math.round(v));
-}
-
-function fmtHands(n: number): string {
-  if (n >= 100_000) return `${Math.round(n / 1000)}K`;
-  if (n >= 1000) return `${(n / 1000).toFixed(1)}K`;
-  return String(n);
-}
-
-/**
- * Colour bands per stat (blue = low, green = normal, yellow = high, red = very high), in the
- * spirit of common cash HUD colour schemes. Thresholds are a starting point for 6-max NL, not
- * taken from any specific HUD.
- */
-const BANDS: Record<string, [number, number, number]> = {
-  vpip: [16, 26, 36],
-  pfr: [12, 20, 28],
-  three_bet: [4, 8, 12],
-  wtsd: [22, 28, 34],
-  wwsf: [40, 46, 52],
-  wsd: [45, 51, 57],
-};
-
-function tone(stat: string, v: number | null | undefined): string {
-  const b = BANDS[stat];
-  if (!b || v === null || v === undefined || !Number.isFinite(v)) return 't-na';
-  if (v < b[0]) return 't-low';
-  if (v < b[1]) return 't-mid';
-  if (v < b[2]) return 't-high';
-  return 't-max';
-}
-
-function bbTone(v: number | null | undefined): string {
-  if (v === null || v === undefined || !Number.isFinite(v)) return 't-na';
-  return v >= 0 ? 't-pos' : 't-neg';
 }
 
 declare global {
@@ -396,41 +359,7 @@ export function HudOverlay() {
                 resetPos(idx);
               }}
             >
-              {st ? (
-                <>
-                  <span className="hud-row">
-                    <span className={tone('vpip', st.vpip)}>{fmtPct(st.vpip)}</span>
-                    <span className="hud-sep">/</span>
-                    <span className={tone('pfr', st.pfr)}>{fmtPct(st.pfr)}</span>
-                    <span className="hud-sep">/</span>
-                    <span className={tone('three_bet', st.three_bet)}>{fmtPct(st.three_bet)}</span>
-                    <span className="hud-n">{fmtHands(st.hands)}</span>
-                  </span>
-                  {hoverSeat === seat.seat_no && (
-                    <span className="hud-row hud-row2">
-                      <span className={tone('wtsd', st.wtsd)}>{fmtPct(st.wtsd)}</span>
-                      <span className="hud-sep">/</span>
-                      <span className={tone('wwsf', st.wwsf)}>{fmtPct(st.wwsf)}</span>
-                      <span className="hud-sep">/</span>
-                      <span className={tone('wsd', st.wsd)}>{fmtPct(st.wsd)}</span>
-                      <span className={`hud-n ${bbTone(st.bb_per_100)}`}>
-                        {st.bb_per_100 === null || !Number.isFinite(st.bb_per_100)
-                          ? '--'
-                          : `${st.bb_per_100.toFixed(1)}bb`}
-                      </span>
-                    </span>
-                  )}
-                </>
-              ) : (
-                <span className="hud-row">
-                  <span className="t-na">-</span>
-                  <span className="hud-sep">/</span>
-                  <span className="t-na">-</span>
-                  <span className="hud-sep">/</span>
-                  <span className="t-na">-</span>
-                  <span className="hud-n">0</span>
-                </span>
-              )}
+              <HudStatPanelBody stats={st} expanded={hoverSeat === seat.seat_no} />
             </div>
           );
         })}

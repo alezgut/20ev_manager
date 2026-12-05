@@ -30,6 +30,9 @@ import {
 import { CardRow, CardTile } from '../CardTile';
 import { registerEscapeHandler } from '../../utils/escapeStack';
 import { getUiPref, setUiPref, subscribeUiPrefs } from '../../utils/uiPrefs';
+import { api } from '../../api/client';
+import type { HudSeatStats } from '../../api/client';
+import { HudStatPanelBody } from '../hud/HudStatPanel';
 import {
   buildReplayNavStops,
   findNavStopIndex,
@@ -201,6 +204,30 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
       if (typeof pref === 'boolean') setRevealAllKnownState(pref);
     });
   }, []);
+  // HUD panels under each plate (same look as the live table overlay), current DB stats.
+  const [showHud, setShowHudState] = useState<boolean>(() =>
+    Boolean(getUiPref<boolean>('replayer_show_hud', true))
+  );
+  const toggleHud = () => {
+    setShowHudState((prev) => {
+      setUiPref('replayer_show_hud', !prev);
+      return !prev;
+    });
+  };
+  const [hudStats, setHudStats] = useState<Map<number, HudSeatStats | null>>(() => new Map());
+  const [hudHover, setHudHover] = useState<number | null>(null);
+  const hudPlayerKey = hand.seats.map((s) => s.player_id).join(',');
+  React.useEffect(() => {
+    if (!showHud) return undefined;
+    const ids = hand.seats.map((s) => s.player_id).filter((id) => Number.isFinite(id) && id > 0);
+    if (ids.length === 0) return undefined;
+    const ac = new AbortController();
+    api
+      .hudPlayers(ids, ac.signal)
+      .then((r) => setHudStats(new Map(r.players.map((p) => [p.player_id, p.stats]))))
+      .catch(() => undefined);
+    return () => ac.abort();
+  }, [hudPlayerKey, showHud]);
   const [playing, setPlaying] = useState(false);
   const [hotkeysOpen, setHotkeysOpen] = useState(false);
   const hotkeysRef = useRef<HTMLDivElement | null>(null);
@@ -572,6 +599,16 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
 
           <button
             type="button"
+            className={`pd-btn sm ${showHud ? 'active' : 'ghost'}`}
+            aria-pressed={showHud}
+            onClick={toggleHud}
+            title={tr('Показать HUD-статы игроков (как на столе)', 'Show player HUD stats (as on the table)')}
+          >
+            HUD
+          </button>
+
+          <button
+            type="button"
             className={`pd-btn sm ${maskNames ? 'active' : 'ghost'}`}
             aria-pressed={maskNames}
             onClick={() => onMaskNamesChange(!maskNames)}
@@ -806,6 +843,20 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
                       ) : null}
                     </div>
                   </div>
+
+                  {showHud && hudStats.has(s.player_id) ? (
+                    <div
+                      className="hud-panel hud-inline"
+                      title={`${displayNick}\nVPIP / PFR / 3Bet / hands\nWTSD / WWSF / W$SD / bb100`}
+                      onMouseEnter={() => setHudHover(s.seat_no)}
+                      onMouseLeave={() => setHudHover((h) => (h === s.seat_no ? null : h))}
+                    >
+                      <HudStatPanelBody
+                        stats={hudStats.get(s.player_id)}
+                        expanded={hudHover === s.seat_no}
+                      />
+                    </div>
+                  ) : null}
 
                   {/* Fixed-height action caption beneath plate (non-duplicating) */}
                   <div className="tbl-seat-act">

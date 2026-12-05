@@ -683,6 +683,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(handlers_hud::get_hud_config).put(handlers_hud::put_hud_config),
         )
         .route("/hud/table", post(handlers_hud::hud_table))
+        .route("/hud/players", post(handlers_hud::hud_players))
         // Detached Floating Windows (native OS windows in pd-desktop: hands & popups)
         .route("/windows/hand", post(handlers_hands::open_hand_window))
         .route("/windows/popup", post(handlers_hands::open_popup_window))

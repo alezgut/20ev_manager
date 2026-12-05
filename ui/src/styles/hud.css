@@ -83,3 +83,14 @@
 .t-neg {
   color: #ff4f6a;
 }
+
+/* Same panel inside the hand replayer, in normal flow under the seat plate. */
+.hud-panel.hud-inline {
+  position: relative;
+  transform: none;
+  z-index: 3;
+  margin: 0.15em auto 0;
+  width: max-content;
+  font-family: 'Roboto', 'Segoe UI', system-ui, sans-serif;
+  font-size: 12px;
+}

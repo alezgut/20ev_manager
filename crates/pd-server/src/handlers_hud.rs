@@ -566,3 +566,65 @@ Hero.Nick folds\r\n";
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
+
+// ============================================================================
+// Stats for known players (`POST /api/hud/players`): used by the hand replayer to draw the same
+// HUD panels as the live table overlay, so the HUD can be tuned on stored hands.
+// ============================================================================
+
+#[derive(Debug, Deserialize)]
+pub struct HudPlayersRequest {
+    pub player_ids: Vec<u64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct HudPlayerStatsEntry {
+    pub player_id: u64,
+    pub stats: Option<HudSeatStats>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct HudPlayersResponse {
+    pub players: Vec<HudPlayerStatsEntry>,
+}
+
+pub async fn hud_players(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<HudPlayersRequest>,
+) -> ApiResult<Json<HudPlayersResponse>> {
+    if req.player_ids.len() > 32 {
+        return Err(ApiError::bad_request("at most 32 player_ids"));
+    }
+    let (_, db) = state.active_db()?;
+    let ids = req.player_ids;
+    let resp = tokio::task::spawn_blocking(move || -> ApiResult<HudPlayersResponse> {
+        let db = db
+            .read()
+            .map_err(|_| ApiError::internal("database lock poisoned"))?;
+        let players = ids
+            .into_iter()
+            .map(|pid| HudPlayerStatsEntry {
+                player_id: pid,
+                stats: db
+                    .get_player_summary(pid)
+                    .ok()
+                    .flatten()
+                    .filter(|sum| sum.hands > 0)
+                    .map(|sum| HudSeatStats {
+                        hands: sum.hands,
+                        vpip: sum.vpip_pct(),
+                        pfr: sum.pfr_pct(),
+                        three_bet: sum.three_bet_pct(),
+                        wtsd: sum.wtsd_pct(),
+                        wwsf: sum.wwsf_pct(),
+                        wsd: sum.won_sd_pct(),
+                        bb_per_100: sum.bb_per_100(),
+                    }),
+            })
+            .collect();
+        Ok(HudPlayersResponse { players })
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("hud players task: {e}")))??;
+    Ok(Json(resp))
+}

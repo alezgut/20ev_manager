@@ -21,6 +21,9 @@ pub struct HudTableWindow {
     pub h: i32,
     /// `false` while minimized / hidden.
     pub visible: bool,
+    /// Z-order rank among visible top-level windows of other processes (0 = topmost). A change
+    /// means the table was raised/lowered and its overlay must be re-stacked right above it.
+    pub z: u32,
 }
 
 /// Extracts the table name from a Winamax table window title, or `None` for non-table windows.
@@ -70,9 +73,11 @@ mod imp {
     use windows_sys::Win32::Graphics::Gdi::{
         CombineRgn, CreateRectRgn, DeleteObject, SetWindowRgn, RGN_OR,
     };
+    use windows_sys::Win32::System::Threading::GetCurrentProcessId;
     use windows_sys::Win32::UI::HiDpi::GetDpiForWindow;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        EnumWindows, GetClassNameW, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, IsIconic,
+        EnumWindows, GetClassNameW, GetWindow, GetWindowLongPtrW, GetWindowThreadProcessId,
+        GW_HWNDPREV, HWND_TOP, GetWindowRect, GetWindowTextW, IsIconic,
         IsWindow, IsWindowVisible, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_HWNDPARENT,
         GWL_EXSTYLE, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SW_HIDE, SW_SHOWNOACTIVATE,
         WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
@@ -83,15 +88,30 @@ mod imp {
         String::from_utf16_lossy(&buf[..end])
     }
 
+    struct EnumCtx {
+        out: Vec<HudTableWindow>,
+        z: u32,
+        own_pid: u32,
+    }
+
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        // SAFETY: `lparam` is the `&mut Vec<HudTableWindow>` passed by `enumerate_tables`.
-        let out = unsafe { &mut *(lparam as *mut Vec<HudTableWindow>) };
+        // SAFETY: `lparam` is the `&mut EnumCtx` passed by `enumerate_tables`.
+        let ctx = unsafe { &mut *(lparam as *mut EnumCtx) };
+        if unsafe { IsWindowVisible(hwnd) } == 0 {
+            return 1;
+        }
+        let mut pid = 0u32;
+        unsafe { GetWindowThreadProcessId(hwnd, &mut pid) };
+        if pid == ctx.own_pid {
+            // our own overlays/popups never count in the z-rank of tables
+            return 1;
+        }
+        let z = ctx.z;
+        ctx.z += 1;
+        let out = &mut ctx.out;
         let mut class_buf = [0u16; 64];
         let n = unsafe { GetClassNameW(hwnd, class_buf.as_mut_ptr(), class_buf.len() as i32) };
         if n <= 0 || wide_to_string(&class_buf) != "Chrome_WidgetWin_1" {
-            return 1;
-        }
-        if unsafe { IsWindowVisible(hwnd) } == 0 {
             return 1;
         }
         let mut title_buf = [0u16; 256];
@@ -126,15 +146,21 @@ mod imp {
             w: (r.right - r.left).max(0),
             h: (r.bottom - r.top).max(0),
             visible: !minimized && r.right - r.left > 50 && r.bottom - r.top > 50,
+            z,
         });
         1
     }
 
     pub fn enumerate_tables() -> Vec<HudTableWindow> {
-        let mut out: Vec<HudTableWindow> = Vec::new();
+        let mut ctx = EnumCtx {
+            out: Vec::new(),
+            z: 0,
+            own_pid: unsafe { GetCurrentProcessId() },
+        };
         unsafe {
-            EnumWindows(Some(enum_proc), (&raw mut out) as LPARAM);
+            EnumWindows(Some(enum_proc), (&raw mut ctx) as LPARAM);
         }
+        let mut out = ctx.out;
         out.sort_by_key(|t| t.hwnd);
         out
     }
@@ -183,20 +209,24 @@ mod imp {
         }
     }
 
-    /// Moves/resizes the overlay onto the table rectangle (physical px) without activating it.
+    /// Moves/resizes the overlay onto the table rectangle (physical px) and stacks it directly
+    /// above the table, without activating it.
+    ///
+    /// Owning a window of another process can silently fail (UIPI / protected Electron process),
+    /// so z-order is maintained explicitly: the overlay is inserted right below the window that is
+    /// currently directly above the table, i.e. between that window and the table.
     pub fn place_overlay(overlay: isize, t: &HudTableWindow) {
         let h = overlay as HWND;
         unsafe {
             if t.visible {
-                SetWindowPos(
-                    h,
-                    std::ptr::null_mut(),
-                    t.x,
-                    t.y,
-                    t.w,
-                    t.h,
-                    SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
-                );
+                let table = t.hwnd as HWND;
+                let prev = GetWindow(table, GW_HWNDPREV);
+                let insert_after: HWND = if prev.is_null() { HWND_TOP } else { prev };
+                let mut flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+                if prev == h {
+                    flags |= SWP_NOZORDER; // already right above the table
+                }
+                SetWindowPos(h, insert_after, t.x, t.y, t.w, t.h, flags);
                 ShowWindow(h, SW_SHOWNOACTIVATE);
             } else {
                 ShowWindow(h, SW_HIDE);

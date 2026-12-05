@@ -4,6 +4,8 @@
 
 import { getActiveUiLang } from '../i18n';
 import type {
+  SessionHandsResponse,
+  SessionsResponse,
   AddStatToPopupRequest,
   AddStatToPopupResponse,
   AliasDto,
@@ -421,6 +423,26 @@ export const api = {
     },
     signal?: AbortSignal
   ) => requestJson<PlayersResponse>(`/api/players${buildQuery(opts ?? {})}`, { signal }),
+
+  getSessions: (
+    payload: { subject: SubjectSpec; filter?: FilterSpec | null; gap_minutes?: number },
+    signal?: AbortSignal
+  ) =>
+    requestJson<SessionsResponse>('/api/sessions', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      signal,
+    }),
+
+  getSessionHands: (
+    payload: { subject: SubjectSpec; filter?: FilterSpec | null; from_utc: number; to_utc: number },
+    signal?: AbortSignal
+  ) =>
+    requestJson<SessionHandsResponse>('/api/sessions/hands', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      signal,
+    }),
 
   getPlayerGraph: (
     payload: { subject: SubjectSpec; filter?: FilterSpec | null; max_points?: number },

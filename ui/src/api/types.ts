@@ -2559,3 +2559,62 @@ export interface PopupCatalogUpdateRequest {
   tags: string[];
   author_name: string;
 }
+
+// ---------------------------------------------------------------------------
+// Playing sessions (`POST /api/sessions`, `POST /api/sessions/hands`)
+// ---------------------------------------------------------------------------
+export type SessionHandMark = 'big_win' | 'big_loss' | 'allin_lucky' | 'allin_unlucky';
+
+export interface SessionHandDto {
+  hand_uid: number;
+  timestamp_utc: number;
+  bb_cash: number;
+  table_max: number;
+  position: string;
+  hole_cards: string;
+  net_bb: number;
+  ev_bb: number;
+  net_cash: number;
+  ev_cash: number;
+  vpip: boolean;
+  pfr: boolean;
+  went_to_sd: boolean;
+  had_allin: boolean;
+  marks: SessionHandMark[];
+}
+
+export interface SessionDto {
+  start_utc: number;
+  end_utc: number;
+  duration_min: number;
+  hands: number;
+  stakes: number[];
+  table_sizes: number[];
+  net_cash: number;
+  ev_cash: number;
+  net_bb: number;
+  ev_bb: number;
+  rake_cash: number;
+  bb_per_100: number | null;
+  ev_bb_per_100: number | null;
+  vpip_pct: number | null;
+  pfr_pct: number | null;
+  wtsd_pct: number | null;
+  allin_hands: number;
+  marked: SessionHandDto[];
+}
+
+export interface SessionsResponse {
+  subject_label: string;
+  currency_symbol: string;
+  gap_minutes: number;
+  total_hands: number;
+  eval_ms: number;
+  sessions: SessionDto[];
+}
+
+export interface SessionHandsResponse {
+  subject_label: string;
+  currency_symbol: string;
+  hands: SessionHandDto[];
+}

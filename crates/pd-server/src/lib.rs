@@ -12,6 +12,7 @@ pub mod handlers_players;
 pub mod handlers_popup_catalog;
 pub mod handlers_popups;
 pub mod handlers_research;
+pub mod handlers_sessions;
 pub mod handlers_stats;
 pub mod importer;
 pub mod state;
@@ -471,6 +472,9 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // Players, Aliases, Cohorts & Player Results Graph
         .route("/players", get(handlers_players::list_players))
         .route("/players/graph", post(handlers_players::player_graph))
+        // Playing sessions of one player/alias with auto-marked hands
+        .route("/sessions", post(handlers_sessions::list_sessions))
+        .route("/sessions/hands", post(handlers_sessions::session_hands))
         .route(
             "/aliases",
             get(handlers_players::list_aliases).post(handlers_players::upsert_alias),

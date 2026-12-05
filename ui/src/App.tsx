@@ -3,6 +3,7 @@ import {
   Database,
   Filter,
   FlaskConical,
+  History,
   LayoutGrid,
   RotateCcw,
   Settings,
@@ -47,6 +48,7 @@ import { DatabaseView } from './views/DatabaseView';
 import { detachPopupToWindow } from './components/popups/DetachedPopupWindow';
 import { PopupsView } from './views/PopupsView';
 import { ResearchView } from './views/ResearchView';
+import { SessionsView } from './views/SessionsView';
 import { fileBasename, fmtInt, formatLabel, gameTypeLabel, roomLabel } from './utils/format';
 import {
   type DateRangeSpec,
@@ -61,7 +63,7 @@ import {
   subscribeUiPrefs,
 } from './utils/uiPrefs';
 
-type NavTab = 'popups' | 'research' | 'database';
+type NavTab = 'popups' | 'research' | 'sessions' | 'database';
 
 const H2N_CONFIG_KEY = 'h2n5:config-path';
 const LAST_SUBJECT_BY_DB_KEY = 'h2n5:last-subject-by-db';
@@ -1721,6 +1723,15 @@ export const App: React.FC = () => {
           <button
             type="button"
             className="pd-nav-tab"
+            aria-current={nav === 'sessions' ? 'page' : undefined}
+            onClick={() => setNav('sessions')}
+          >
+            <History size={15} />
+            {tr('Сессии', 'Sessions')}
+          </button>
+          <button
+            type="button"
+            className="pd-nav-tab"
             aria-current={nav === 'database' ? 'page' : undefined}
             onClick={() => setNav('database')}
             title={
@@ -2254,6 +2265,30 @@ export const App: React.FC = () => {
               onPresetsChanged={() => setPresetsRev((r) => r + 1)}
               onSubjectsChanged={refreshSubjects}
               onNotify={notify}
+            />
+          </ErrorBoundary>
+        </div>
+
+        <div
+          className="pd-view-slot"
+          style={{
+            display: nav === 'sessions' ? 'flex' : 'none',
+            flex: 1,
+            minWidth: 0,
+            minHeight: 0,
+            width: '100%',
+            height: '100%',
+          }}
+        >
+          <ErrorBoundary scopeLabel={tr('Сессии', 'Sessions')} resetKey={activeDbPath ?? 'none'}>
+            <SessionsView
+              visible={nav === 'sessions'}
+              dbLoaded={dbLoaded}
+              dbKey={dbKey}
+              subject={subjectInfo.spec}
+              subjectLabel={subjectInfo.spec.kind === 'all' ? tr('Вся база', 'All Hands') : subjectInfo.label}
+              filter={activeFilter}
+              onOpenHand={openHand}
             />
           </ErrorBoundary>
         </div>

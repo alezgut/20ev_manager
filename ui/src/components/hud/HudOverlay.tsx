@@ -26,13 +26,13 @@ const SLOTS_6MAX: Slot[] = [
 ];
 
 /**
- * Default offset from the nickname centre to the panel centre. Winamax draws the stack right
- * under the nickname and its own stat line under that, so opponents' panels go below both; the
- * hero's panel sits to the right of the nameplate (below it are the hero's cards/action buttons).
+ * Default offset from the nickname centre to the panel centre: right under the stack, where
+ * Winamax's own stat line sits when its built-in stats are enabled (users are expected to turn
+ * those off). Measured on the user's 6-max client at 150% scaling.
  * Users can drag any panel; the dragged position is stored per table size and slot.
  */
-const PANEL_OFFSET_HERO: Slot = { x: 0.17, y: 0.035 };
-const PANEL_OFFSET_OTHER: Slot = { x: 0, y: 0.11 };
+const PANEL_OFFSET_HERO: Slot = { x: 0, y: 0.078 };
+const PANEL_OFFSET_OTHER: Slot = { x: 0, y: 0.078 };
 
 const POS_KEY_PREFIX = 'hud.panelPos.v1.';
 

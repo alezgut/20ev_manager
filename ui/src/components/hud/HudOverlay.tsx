@@ -173,11 +173,19 @@ export function HudOverlay() {
     };
   }, [tableName]);
 
-  const reportRegion = useCallback(() => {
+  /**
+   * Sends the visible/clickable rectangles to the native side, which clips the window to them.
+   * Any transparent pixel inside that region renders light (the window is not layered), so the
+   * region must never be larger than what is painted: it grows only after the new content has
+   * been presented (two frames later), and it shrinks before content is removed (see
+   * `collapseHover`). `skipMore` leaves out the hover line.
+   */
+  const reportRegion = useCallback((skipMore = false) => {
     const root = rootRef.current;
     if (!root || !window.ipc) return;
     const rects: number[][] = [];
     root.querySelectorAll<HTMLElement>('[data-hud-hit]').forEach((el) => {
+      if (skipMore && el.hasAttribute('data-hud-more')) return;
       const r = el.getBoundingClientRect();
       if (r.width > 0 && r.height > 0) {
         rects.push([r.left, r.top, r.width, r.height].map((v) => Math.round(v * 100) / 100));
@@ -190,9 +198,37 @@ export function HudOverlay() {
     }
   }, []);
 
+  const regionRaf = useRef<number | null>(null);
   useLayoutEffect(() => {
-    reportRegion();
+    if (regionRaf.current !== null) cancelAnimationFrame(regionRaf.current);
+    regionRaf.current = requestAnimationFrame(() => {
+      regionRaf.current = requestAnimationFrame(() => {
+        regionRaf.current = null;
+        reportRegion();
+      });
+    });
   });
+
+  const collapseTimer = useRef<number | undefined>(undefined);
+  const expandHover = useCallback((seatNo: number) => {
+    window.clearTimeout(collapseTimer.current);
+    setHoverSeat(seatNo);
+    // Re-entering before the collapse finished leaves state unchanged (no re-render): restore
+    // the hover line's clip rectangle explicitly, after it has been painted.
+    requestAnimationFrame(() => requestAnimationFrame(() => reportRegion()));
+  }, [reportRegion]);
+  const collapseHover = useCallback(
+    (seatNo: number) => {
+      window.clearTimeout(collapseTimer.current);
+      // Clip the hover line away first, drop it from the DOM a few frames later.
+      reportRegion(true);
+      collapseTimer.current = window.setTimeout(
+        () => setHoverSeat((h) => (h === seatNo ? null : h)),
+        80
+      );
+    },
+    [reportRegion]
+  );
 
   useEffect(() => {
     const onResize = () => {
@@ -345,8 +381,8 @@ export function HudOverlay() {
               className={`hud-panel${seat.is_hero ? ' is-hero' : ''}`}
               style={{ left: `${pos.x * 100}%`, top: `${pos.y * 100}%` }}
               title={`${seat.name}\nVPIP / PFR / 3Bet / hands\nWTSD / WWSF / W$SD / bb100\nClick: popup · drag: move · right-click: reset position`}
-              onMouseEnter={() => setHoverSeat(seat.seat_no)}
-              onMouseLeave={() => setHoverSeat((h) => (h === seat.seat_no ? null : h))}
+              onMouseEnter={() => expandHover(seat.seat_no)}
+              onMouseLeave={() => collapseHover(seat.seat_no)}
               onPointerDown={(e) => onPointerDown(e, idx, pos)}
               onPointerMove={onPointerMove}
               onPointerUp={(e) => onPointerUp(e, seat)}

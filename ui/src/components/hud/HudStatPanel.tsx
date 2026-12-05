@@ -74,7 +74,8 @@ export function HudStatPanelBody({
         <span className="hud-n">{fmtHudHands(st.hands)}</span>
       </span>
       {expanded && (
-        <span className="hud-row hud-row2">
+        // data-hud-*: on the live overlay the hover line is its own clip rectangle (see HudOverlay).
+        <span className="hud-row hud-row2" data-hud-hit="" data-hud-more="">
           <span className={hudTone('wtsd', st.wtsd)}>{fmtHudPct(st.wtsd)}</span>
           <span className="hud-sep">/</span>
           <span className={hudTone('wwsf', st.wwsf)}>{fmtHudPct(st.wwsf)}</span>

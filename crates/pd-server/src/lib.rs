@@ -7,6 +7,7 @@ pub mod handlers_auto_import;
 pub mod handlers_bulochka;
 pub mod handlers_db;
 pub mod handlers_hands;
+pub mod handlers_hud;
 pub mod handlers_players;
 pub mod handlers_popup_catalog;
 pub mod handlers_popups;
@@ -676,6 +677,12 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             "/bulochka/study-hands/{eval_key}/ask",
             post(handlers_bulochka::ask_study_hand),
         )
+        // Live table HUD (Winamax): seating from the live hand-history file + O(1) player summaries
+        .route(
+            "/hud/config",
+            get(handlers_hud::get_hud_config).put(handlers_hud::put_hud_config),
+        )
+        .route("/hud/table", post(handlers_hud::hud_table))
         // Detached Floating Windows (native OS windows in pd-desktop: hands & popups)
         .route("/windows/hand", post(handlers_hands::open_hand_window))
         .route("/windows/popup", post(handlers_hands::open_popup_window))

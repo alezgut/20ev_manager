@@ -1,0 +1,70 @@
+/* Live table HUD overlay (transparent native window glued to a poker table). */
+.hud-root {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  background: transparent;
+  font-family: 'Archivo', system-ui, sans-serif;
+  font-size: calc(clamp(9px, 1.5vw, 22px) * var(--hud-scale, 1));
+}
+
+.hud-panel {
+  position: absolute;
+  transform: translate(-50%, -50%);
+  pointer-events: auto;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: center;
+  gap: 0.35em;
+  max-width: 28vw;
+  padding: 0.12em 0.45em;
+  border-radius: 0.4em;
+  background: rgba(14, 16, 18, var(--hud-opacity, 0.92));
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  color: #efebe4;
+  font-weight: 700;
+  line-height: 1.25;
+  white-space: nowrap;
+  cursor: pointer;
+  user-select: none;
+}
+
+.hud-panel:hover {
+  border-color: #e8b873;
+}
+
+.hud-panel.is-hero {
+  opacity: 0.8;
+}
+
+.hud-hands {
+  color: #a7a29a;
+  font-weight: 600;
+  font-size: 0.85em;
+}
+
+.hud-extra {
+  flex-basis: 100%;
+  text-align: center;
+  color: #cfcac2;
+  font-weight: 500;
+  font-size: 0.8em;
+  white-space: normal;
+}
+
+.hud-empty {
+  color: #8b8780;
+}
+
+.hud-panel.tone-tight .hud-main {
+  color: #6cc4ff;
+}
+
+.hud-panel.tone-balanced .hud-main {
+  color: #7ee08a;
+}
+
+.hud-panel.tone-loose .hud-main {
+  color: #ff7a7a;
+}

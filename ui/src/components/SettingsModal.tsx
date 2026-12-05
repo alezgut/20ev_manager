@@ -28,6 +28,7 @@ import type {
 } from '../api/types';
 import { useI18n } from '../i18n';
 import { useTheme, type UiTheme } from '../theme';
+import { HudSettingsSection } from './hud/HudSettingsSection';
 import { cleanPath, cleanText, fileBasename, fmtBytes, fmtInt } from '../utils/format';
 import { getUiPref, setUiPref } from '../utils/uiPrefs';
 import { Modal } from './Modal';
@@ -853,6 +854,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
             </div>
           </div>
         </section>
+        <HudSettingsSection onNotify={onNotify} />
 
         {/* 1a. Verified Signed Updates & Security */}
         <section className="sb-street-card" style={{ gap: 10 }}>

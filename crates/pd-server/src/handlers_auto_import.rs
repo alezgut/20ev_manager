@@ -1263,6 +1263,17 @@ pub async fn discover_room_folders(
         }
 
         if let Some(ref ad) = app_data {
+            // Current Electron Winamax client: %APPDATA%\winamax\documents\accounts\*\history
+            let wina = ad.join("winamax").join("documents").join("accounts");
+            if let Ok(rd) = std::fs::read_dir(&wina) {
+                for ent in rd.flatten() {
+                    let hist = ent.path().join("history");
+                    if hist.is_dir() {
+                        let acc = ent.file_name().to_string_lossy().to_string();
+                        push_if_dir(hist, &format!("Winamax ({acc})"), "winamax", false);
+                    }
+                }
+            }
             push_if_dir(ad.join("888poker").join("HandHistory"), "888poker (AppData)", "888poker", false);
             push_if_dir(ad.join("GGPoker").join("HandHistory"), "GGPoker (AppData)", "ggpoker", true);
         }

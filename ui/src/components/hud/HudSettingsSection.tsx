@@ -1,0 +1,108 @@
+import { useEffect, useState } from 'react';
+import { api } from '../../api/client';
+import type { HudConfig } from '../../api/client';
+import type { PopupSummaryDto } from '../../api/types';
+import { useI18n } from '../../i18n';
+
+/** Settings card for the live Winamax table HUD (overlay over table windows in the desktop app). */
+export function HudSettingsSection({
+  onNotify,
+}: {
+  onNotify: (tone: 'info' | 'good' | 'bad', msg: string) => void;
+}) {
+  const { tr } = useI18n();
+  const [cfg, setCfg] = useState<HudConfig | null>(null);
+  const [popups, setPopups] = useState<PopupSummaryDto[]>([]);
+  const [saving, setSaving] = useState(false);
+
+  useEffect(() => {
+    let alive = true;
+    api
+      .hudConfig()
+      .then((c) => alive && setCfg(c))
+      .catch(() => undefined);
+    api
+      .listPopups()
+      .then((r) => alive && setPopups(r.popups))
+      .catch(() => undefined);
+    return () => {
+      alive = false;
+    };
+  }, []);
+
+  const save = async (patch: Partial<HudConfig>) => {
+    if (!cfg) return;
+    const next = { ...cfg, ...patch };
+    setCfg(next);
+    setSaving(true);
+    try {
+      setCfg(await api.saveHudConfig(next));
+    } catch (err) {
+      onNotify('bad', err instanceof Error ? err.message : tr('Не удалось сохранить HUD', 'Failed to save HUD'));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  if (!cfg) return null;
+  return (
+    <section className="sb-street-card" style={{ gap: 10 }}>
+      <b style={{ fontSize: 13.5 }}>{tr('HUD на столах (Winamax)', 'Table HUD (Winamax)')}</b>
+      <label style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+        <input
+          type="checkbox"
+          checked={cfg.enabled}
+          disabled={saving}
+          onChange={(e) => void save({ enabled: e.target.checked })}
+        />
+        {tr('Показывать HUD поверх открытых столов', 'Show HUD over open tables')}
+      </label>
+      <div style={{ fontSize: 12, opacity: 0.75 }}>
+        {tr(
+          'Рассадка берётся из файла рук стола, статы — из активной базы. Для свежих статов включите автоимпорт папки Winamax. На инкогнито-столах статы недоступны. Встроенный HUD Winamax рисует статы в том же месте — его можно отключить в настройках клиента.',
+          'Seating comes from the table hand-history file, stats from the active database. Enable auto-import of the Winamax folder for fresh stats. Incognito tables have no stats. Winamax built-in HUD draws in the same spot; you can turn it off in the client.'
+        )}
+      </div>
+      <label style={{ display: 'grid', gap: 4 }}>
+        {tr('Попап по клику на панель', 'Popup opened on panel click')}
+        <select
+          value={cfg.popup_id ?? ''}
+          onChange={(e) => void save({ popup_id: e.target.value ? Number(e.target.value) : null })}
+        >
+          <option value="">{tr('Первый попап в списке', 'First popup in the list')}</option>
+          {popups.map((p) => (
+            <option key={p.popup_id} value={p.popup_id}>
+              {p.name}
+            </option>
+          ))}
+        </select>
+      </label>
+      <label style={{ display: 'grid', gap: 4 }}>
+        {tr('Размер шрифта', 'Font size')}: {cfg.scale.toFixed(2)}
+        <input
+          type="range"
+          min={0.6}
+          max={2}
+          step={0.05}
+          value={cfg.scale}
+          onChange={(e) => setCfg({ ...cfg, scale: Number(e.target.value) })}
+          onMouseUp={() => void save({})}
+          onKeyUp={() => void save({})}
+        />
+      </label>
+      <label style={{ display: 'grid', gap: 4 }}>
+        {tr('Непрозрачность фона', 'Background opacity')}: {Math.round(cfg.opacity * 100)}%
+        <input
+          type="range"
+          min={0.3}
+          max={1}
+          step={0.02}
+          value={cfg.opacity}
+          onChange={(e) => setCfg({ ...cfg, opacity: Number(e.target.value) })}
+          onMouseUp={() => void save({})}
+          onKeyUp={() => void save({})}
+        />
+      </label>
+    </section>
+  );
+}

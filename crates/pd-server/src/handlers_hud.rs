@@ -1,0 +1,568 @@
+//! Live table HUD: reads the newest hand of a running Winamax table straight from the room's
+//! hand-history file (seating is available ~1–3 s after each hand ends, before any import), then
+//! resolves every seated nickname against the active database and returns O(1) per-player summary
+//! stats (`meta.sqlite::player_summary`) for the desktop overlay.
+//!
+//! No statistic is ever imputed: a player without a sample returns `None` (rendered as `--`).
+
+use crate::error::{ApiError, ApiResult};
+use crate::state::AppState;
+use axum::extract::State;
+use axum::Json;
+use pd_model::Room;
+use serde::{Deserialize, Serialize};
+use std::io::{Read, Seek, SeekFrom};
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+/// Settings key for the persisted HUD configuration JSON (`HudConfig`).
+pub const SETTING_HUD_CONFIG: &str = "hud_config_json";
+
+/// Tail window read from the end of a live hand-history file. A single Winamax cash hand is
+/// ~1–3 KB, so 64 KB always contains the last complete hand.
+const TAIL_BYTES: u64 = 64 * 1024;
+
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct HudConfig {
+    /// Master switch for table overlays in the desktop app.
+    pub enabled: bool,
+    /// Extra hand-history folders to search (in addition to auto-detected Winamax folders).
+    pub hh_dirs: Vec<String>,
+    /// Popup opened when a HUD panel is clicked (`None` = first popup in the list).
+    pub popup_id: Option<i64>,
+    /// Panel opacity `0.3..=1.0`.
+    pub opacity: f64,
+    /// Font scale `0.6..=2.0`.
+    pub scale: f64,
+}
+
+impl Default for HudConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            hh_dirs: Vec::new(),
+            popup_id: None,
+            opacity: 0.92,
+            scale: 1.0,
+        }
+    }
+}
+
+impl HudConfig {
+    fn sanitized(mut self) -> Self {
+        self.opacity = if self.opacity.is_finite() { self.opacity.clamp(0.3, 1.0) } else { 0.92 };
+        self.scale = if self.scale.is_finite() { self.scale.clamp(0.6, 2.0) } else { 1.0 };
+        self.hh_dirs = self
+            .hh_dirs
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s.len() < 1024)
+            .take(16)
+            .collect();
+        self.popup_id = self.popup_id.filter(|&p| p > 0);
+        self
+    }
+}
+
+pub fn load_hud_config(state: &AppState) -> HudConfig {
+    let raw = state
+        .global_config
+        .lock()
+        .ok()
+        .and_then(|cfg| cfg.get_setting(SETTING_HUD_CONFIG).ok().flatten());
+    raw.and_then(|r| serde_json::from_str::<HudConfig>(&r).ok())
+        .unwrap_or_default()
+        .sanitized()
+}
+
+pub async fn get_hud_config(State(state): State<Arc<AppState>>) -> ApiResult<Json<HudConfig>> {
+    Ok(Json(load_hud_config(&state)))
+}
+
+pub async fn put_hud_config(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<HudConfig>,
+) -> ApiResult<Json<HudConfig>> {
+    let cfg_val = req.sanitized();
+    let raw = serde_json::to_string(&cfg_val)
+        .map_err(|e| ApiError::internal(format!("serialize hud config: {e}")))?;
+    {
+        let mut cfg = state
+            .global_config
+            .lock()
+            .map_err(|_| ApiError::internal("config lock poisoned"))?;
+        cfg.set_setting(SETTING_HUD_CONFIG, &raw)?;
+    }
+    Ok(Json(cfg_val))
+}
+
+// ============================================================================
+// Hand-history location
+// ============================================================================
+
+/// Auto-detected Winamax hand-history folders: `%APPDATA%\winamax\documents\accounts\*\history`
+/// (current Electron client) and `Documents\Winamax Poker\accounts\*\history` (legacy client).
+pub fn winamax_history_dirs() -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    if let Some(ad) = std::env::var_os("APPDATA") {
+        roots.push(PathBuf::from(ad).join("winamax").join("documents").join("accounts"));
+    }
+    if let Some(up) = std::env::var_os("USERPROFILE") {
+        roots.push(PathBuf::from(up).join("Documents").join("Winamax Poker").join("accounts"));
+    }
+    let mut out = Vec::new();
+    for root in roots {
+        if let Ok(rd) = std::fs::read_dir(&root) {
+            for ent in rd.flatten() {
+                let hist = ent.path().join("history");
+                if hist.is_dir() {
+                    out.push(hist);
+                }
+            }
+        }
+    }
+    out
+}
+
+/// Finds the newest hand-history file of `table_name` across `dirs`.
+///
+/// Winamax names live files `YYYYMMDD_<table name>_real_holdem_no-limit.txt` (one per table per
+/// day), so the table name sits between the first `_` and the trailing `_real_` / `_play_` part.
+pub fn find_table_file(dirs: &[PathBuf], table_name: &str) -> Option<PathBuf> {
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for dir in dirs {
+        let Ok(rd) = std::fs::read_dir(dir) else {
+            continue;
+        };
+        for ent in rd.flatten() {
+            let name = ent.file_name().to_string_lossy().to_string();
+            if !file_name_matches_table(&name, table_name) {
+                continue;
+            }
+            let Ok(meta) = ent.metadata() else {
+                continue;
+            };
+            if !meta.is_file() {
+                continue;
+            }
+            let mtime = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            if best.as_ref().is_none_or(|(t, _)| mtime > *t) {
+                best = Some((mtime, ent.path()));
+            }
+        }
+    }
+    best.map(|(_, p)| p)
+}
+
+fn file_name_matches_table(file_name: &str, table_name: &str) -> bool {
+    let Some(stem) = file_name.strip_suffix(".txt") else {
+        return false;
+    };
+    if stem.ends_with("_summary") {
+        return false;
+    }
+    let Some((date, rest)) = stem.split_once('_') else {
+        return false;
+    };
+    if date.len() != 8 || !date.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    for marker in ["_real_", "_play_"] {
+        if let Some(pos) = rest.rfind(marker) {
+            return &rest[..pos] == table_name;
+        }
+    }
+    false
+}
+
+/// Reads the last complete hand from the tail of a hand-history file.
+pub fn read_last_hand(path: &Path) -> std::io::Result<Option<String>> {
+    let mut f = std::fs::File::open(path)?;
+    let len = f.metadata()?.len();
+    let start = len.saturating_sub(TAIL_BYTES);
+    f.seek(SeekFrom::Start(start))?;
+    let mut buf = Vec::with_capacity((len - start) as usize);
+    f.read_to_end(&mut buf)?;
+    let text = String::from_utf8_lossy(&buf);
+    Ok(last_hand_from_text(&text).map(str::to_string))
+}
+
+fn last_hand_from_text(text: &str) -> Option<&str> {
+    let pos = text.rfind("Winamax Poker - ")?;
+    let hand = text[pos..].trim();
+    if hand.is_empty() { None } else { Some(hand) }
+}
+
+// ============================================================================
+// Minimal Winamax header parser (seating only — no accounting, never quarantines)
+// ============================================================================
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LiveSeat {
+    pub seat_no: u8,
+    pub name: String,
+    pub stack_units: i64,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LiveTableState {
+    pub hand_id: String,
+    pub table_name: String,
+    pub table_max: u8,
+    pub button_seat: u8,
+    pub bb_units: i64,
+    pub hero_name: Option<String>,
+    pub seats: Vec<LiveSeat>,
+    pub header: String,
+}
+
+pub fn parse_live_winamax_hand(hand: &str) -> Option<LiveTableState> {
+    let mut lines = hand.lines().map(|l| l.trim_end_matches('\r'));
+    let header = lines.next()?.trim().to_string();
+    if !header.starts_with("Winamax Poker - ") {
+        return None;
+    }
+    let hand_id = header
+        .split("HandId: #")
+        .nth(1)
+        .and_then(|s| s.split_whitespace().next())
+        .unwrap_or("")
+        .to_string();
+    let bb_units = header
+        .rfind('(')
+        .and_then(|open| {
+            let inner = &header[open + 1..];
+            let close = inner.find(')')?;
+            let (_, bb) = inner[..close].split_once('/')?;
+            pd_model::parse_units(bb.trim())
+        })
+        .unwrap_or(0);
+
+    let mut table_name = String::new();
+    let mut table_max = 0u8;
+    let mut button_seat = 0u8;
+    let mut seats = Vec::new();
+    let mut hero_name = None;
+    for line in lines {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("Table: ").or_else(|| line.strip_prefix("Table ")) {
+            // Table: 'Holdem NL20 SH Real 02' 6-max (real money) Seat #3 is the button
+            if let Some(q1) = rest.find('\'') {
+                if let Some(q2) = rest.rfind('\'') {
+                    if q2 > q1 {
+                        table_name = rest[q1 + 1..q2].to_string();
+                        let after = &rest[q2 + 1..];
+                        table_max = after
+                            .split_whitespace()
+                            .find_map(|t| t.strip_suffix("-max").and_then(|n| n.parse().ok()))
+                            .unwrap_or(0);
+                        button_seat = after
+                            .split("Seat #")
+                            .nth(1)
+                            .and_then(|s| s.split_whitespace().next())
+                            .and_then(|n| n.parse().ok())
+                            .unwrap_or(0);
+                    }
+                }
+            }
+        } else if let Some(rest) = line.strip_prefix("Seat ") {
+            let Some((no, tail)) = rest.split_once(": ") else {
+                continue;
+            };
+            let Ok(seat_no) = no.trim().parse::<u8>() else {
+                continue;
+            };
+            let Some(open) = tail.rfind(" (") else {
+                continue;
+            };
+            let name = tail[..open].to_string();
+            let stack_tok = tail[open + 2..].trim_end_matches(')');
+            let stack_tok = stack_tok.split(',').next().unwrap_or("").trim();
+            let stack_units = pd_model::parse_units(stack_tok).unwrap_or(0);
+            seats.push(LiveSeat { seat_no, name, stack_units });
+        } else if let Some(rest) = line.strip_prefix("Dealt to ") {
+            if let Some(open) = rest.rfind(" [") {
+                hero_name = Some(rest[..open].to_string());
+            }
+        } else if line.starts_with("*** ") {
+            // Seating section is over once the first street marker appears (keep scanning for
+            // `Dealt to`, which follows `*** ANTE/BLINDS ***`).
+            if line.starts_with("*** PRE-FLOP") {
+                break;
+            }
+        }
+    }
+    if seats.is_empty() {
+        return None;
+    }
+    if table_max == 0 {
+        table_max = seats.iter().map(|s| s.seat_no).max().unwrap_or(6).max(2);
+    }
+    Some(LiveTableState {
+        hand_id,
+        table_name,
+        table_max,
+        button_seat,
+        bb_units,
+        hero_name,
+        seats,
+        header,
+    })
+}
+
+/// Winamax incognito tables rename every opponent `Incognito N` per hand, so no stats can ever
+/// belong to a real player there.
+pub fn is_anonymous_name(name: &str) -> bool {
+    name.strip_prefix("Incognito ")
+        .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+// ============================================================================
+// API
+// ============================================================================
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct HudTableRequest {
+    /// Table name as in the `Table: '...'` line (window title without the `Winamax ` prefix).
+    pub table_name: String,
+    #[serde(default)]
+    pub room: Option<String>,
+}
+
+#[derive(Debug, Serialize, Default)]
+pub struct HudSeatStats {
+    pub hands: u64,
+    pub vpip: Option<f64>,
+    pub pfr: Option<f64>,
+    pub three_bet: Option<f64>,
+    pub wtsd: Option<f64>,
+    pub wwsf: Option<f64>,
+    pub wsd: Option<f64>,
+    pub bb_per_100: Option<f64>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct HudSeatDto {
+    pub seat_no: u8,
+    pub name: String,
+    pub stack_bb: Option<f64>,
+    pub is_hero: bool,
+    pub is_button: bool,
+    pub anonymous: bool,
+    pub player_id: Option<u64>,
+    /// `None` = no sample in the active database (rendered `--`, never `0`).
+    pub stats: Option<HudSeatStats>,
+}
+
+#[derive(Debug, Serialize)]
+pub struct HudTableResponse {
+    pub found: bool,
+    pub reason: Option<String>,
+    pub room: String,
+    pub table_name: String,
+    pub hand_id: Option<String>,
+    pub table_max: u8,
+    pub button_seat: u8,
+    pub hero_seat: Option<u8>,
+    pub anonymous_table: bool,
+    pub file_name: Option<String>,
+    pub file_age_secs: Option<u64>,
+    pub seats: Vec<HudSeatDto>,
+}
+
+impl HudTableResponse {
+    fn not_found(table_name: &str, reason: impl Into<String>) -> Self {
+        Self {
+            found: false,
+            reason: Some(reason.into()),
+            room: "winamax".into(),
+            table_name: table_name.to_string(),
+            hand_id: None,
+            table_max: 0,
+            button_seat: 0,
+            hero_seat: None,
+            anonymous_table: false,
+            file_name: None,
+            file_age_secs: None,
+            seats: Vec::new(),
+        }
+    }
+}
+
+pub async fn hud_table(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<HudTableRequest>,
+) -> ApiResult<Json<HudTableResponse>> {
+    let table_name = req.table_name.trim().to_string();
+    if table_name.is_empty() || table_name.len() > 200 {
+        return Err(ApiError::bad_request("table_name must be 1..200 chars"));
+    }
+    if let Some(r) = req.room.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if !r.eq_ignore_ascii_case("winamax") {
+            return Err(ApiError::bad_request("only room 'winamax' is supported by the live HUD"));
+        }
+    }
+    let cfg = load_hud_config(&state);
+    let state_cl = state.clone();
+    let resp = tokio::task::spawn_blocking(move || -> ApiResult<HudTableResponse> {
+        let mut dirs: Vec<PathBuf> = cfg.hh_dirs.iter().map(PathBuf::from).collect();
+        dirs.extend(winamax_history_dirs());
+        let Some(path) = find_table_file(&dirs, &table_name) else {
+            return Ok(HudTableResponse::not_found(&table_name, "hand history file not found"));
+        };
+        let file_age_secs = std::fs::metadata(&path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|t| t.elapsed().ok())
+            .map(|d| d.as_secs());
+        let hand = read_last_hand(&path)
+            .map_err(|e| ApiError::internal(format!("read hand history: {e}")))?;
+        let Some(live) = hand.as_deref().and_then(parse_live_winamax_hand) else {
+            return Ok(HudTableResponse::not_found(&table_name, "no complete hand in file yet"));
+        };
+
+        let db_arc = state_cl.active_db().ok().map(|(_, db)| db);
+        let db_guard = db_arc.as_ref().and_then(|d| d.read().ok());
+        let mut seats = Vec::with_capacity(live.seats.len());
+        let mut hero_seat = None;
+        let mut anonymous_seen = false;
+        for s in &live.seats {
+            let is_hero = live.hero_name.as_deref() == Some(s.name.as_str());
+            if is_hero {
+                hero_seat = Some(s.seat_no);
+            }
+            let anonymous = !is_hero && is_anonymous_name(&s.name);
+            anonymous_seen |= anonymous;
+            let (player_id, stats) = match (&db_guard, anonymous) {
+                (Some(db), false) => {
+                    let pid = db.resolve_player_id(Room::Winamax, &s.name).ok().flatten();
+                    let stats = pid
+                        .and_then(|p| db.get_player_summary(p).ok().flatten())
+                        .filter(|sum| sum.hands > 0)
+                        .map(|sum| HudSeatStats {
+                            hands: sum.hands,
+                            vpip: sum.vpip_pct(),
+                            pfr: sum.pfr_pct(),
+                            three_bet: sum.three_bet_pct(),
+                            wtsd: sum.wtsd_pct(),
+                            wwsf: sum.wwsf_pct(),
+                            wsd: sum.won_sd_pct(),
+                            bb_per_100: sum.bb_per_100(),
+                        });
+                    (pid, stats)
+                }
+                _ => (None, None),
+            };
+            seats.push(HudSeatDto {
+                seat_no: s.seat_no,
+                name: s.name.clone(),
+                stack_bb: (live.bb_units > 0)
+                    .then(|| s.stack_units as f64 / live.bb_units as f64),
+                is_hero,
+                is_button: s.seat_no == live.button_seat,
+                anonymous,
+                player_id,
+                stats,
+            });
+        }
+        Ok(HudTableResponse {
+            found: true,
+            reason: None,
+            room: "winamax".into(),
+            table_name: if live.table_name.is_empty() { table_name } else { live.table_name },
+            hand_id: Some(live.hand_id),
+            table_max: live.table_max,
+            button_seat: live.button_seat,
+            hero_seat,
+            anonymous_table: anonymous_seen,
+            file_name: path.file_name().map(|n| n.to_string_lossy().to_string()),
+            file_age_secs,
+            seats,
+        })
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+    Ok(Json(resp))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TWO_HANDS: &str = "Winamax Poker - CashGame - HandId: #1-1-1 - Holdem no limit (0.10€/0.25€) - 2026/12/04 17:17:47 UTC\r\n\
+Table: 'Holdem NL20 SH Real 02' 6-max (real money) Seat #3 is the button\r\n\
+Seat 1: PlayerA (32.58€)\r\n\
+Seat 2: PlayerB (27.27€)\r\n\
+*** ANTE/BLINDS ***\r\n\
+PlayerA posts small blind 0.10€\r\n\
+PlayerB posts big blind 0.25€\r\n\
+*** PRE-FLOP ***\r\n\
+PlayerA folds\r\n\
+*** SUMMARY ***\r\n\
+Total pot 0.35€ | No rake\r\n\
+\n\
+Winamax Poker - CashGame - HandId: #1-2-2 - Holdem no limit (0.10€/0.25€) - 2026/12/04 17:18:35 UTC\r\n\
+Table: 'Holdem NL20 SH Real 02' 6-max (real money) Seat #4 is the button\r\n\
+Seat 1: PlayerA (32.58€)\r\n\
+Seat 3: Incognito 3 (26.21€)\r\n\
+Seat 4: Hero.Nick (25€)\r\n\
+Seat 6: Some Name (25.25€)\r\n\
+*** ANTE/BLINDS ***\r\n\
+Some Name posts small blind 0.10€\r\n\
+PlayerA posts big blind 0.25€\r\n\
+Dealt to Hero.Nick [6s 3s]\r\n\
+*** PRE-FLOP ***\r\n\
+Hero.Nick folds\r\n";
+
+    #[test]
+    fn last_hand_and_seating_parse() {
+        let hand = last_hand_from_text(TWO_HANDS).expect("last hand");
+        assert!(hand.contains("#1-2-2"));
+        let live = parse_live_winamax_hand(hand).expect("parse");
+        assert_eq!(live.hand_id, "1-2-2");
+        assert_eq!(live.table_name, "Holdem NL20 SH Real 02");
+        assert_eq!(live.table_max, 6);
+        assert_eq!(live.button_seat, 4);
+        assert_eq!(live.bb_units, pd_model::parse_units("0.25").unwrap());
+        assert_eq!(live.hero_name.as_deref(), Some("Hero.Nick"));
+        let names: Vec<&str> = live.seats.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["PlayerA", "Incognito 3", "Hero.Nick", "Some Name"]);
+        assert_eq!(live.seats[3].seat_no, 6);
+        assert!(is_anonymous_name("Incognito 3"));
+        assert!(!is_anonymous_name("Incognito"));
+        assert!(!is_anonymous_name("IncognitoFan 3"));
+    }
+
+    #[test]
+    fn table_file_name_matching() {
+        let t = "Holdem NL20 SH Real 04";
+        assert!(file_name_matches_table("20261205_Holdem NL20 SH Real 04_real_holdem_no-limit.txt", t));
+        assert!(!file_name_matches_table("20261205_Holdem NL20 SH Real 041_real_holdem_no-limit.txt", t));
+        assert!(!file_name_matches_table("20261205_Holdem NL20 SH Real Incognito 04_real_holdem_no-limit.txt", t));
+        assert!(!file_name_matches_table("Holdem NL20 SH Real 04_real_holdem_no-limit.txt", t));
+        assert!(file_name_matches_table("20261205_Alcorcón 06_real_holdem_no-limit.txt", "Alcorcón 06"));
+        assert!(!file_name_matches_table(
+            "20261002_MAJOR MYSTERY(1177646833)_real_holdem_no-limit_summary.txt",
+            "MAJOR MYSTERY(1177646833)"
+        ));
+    }
+
+    #[test]
+    fn newest_matching_file_wins() {
+        let dir = std::env::temp_dir().join(format!("pd_hud_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let old = dir.join("20261204_Nevada_real_holdem_no-limit.txt");
+        let new = dir.join("20261205_Nevada_real_holdem_no-limit.txt");
+        std::fs::write(&old, TWO_HANDS).unwrap();
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&new, TWO_HANDS).unwrap();
+        let found = find_table_file(std::slice::from_ref(&dir), "Nevada").unwrap();
+        assert_eq!(found, new);
+        let hand = read_last_hand(&found).unwrap().unwrap();
+        assert!(hand.starts_with("Winamax Poker - CashGame - HandId: #1-2-2"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

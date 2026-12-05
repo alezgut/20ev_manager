@@ -708,6 +708,19 @@ export const api = {
       body: JSON.stringify(payload),
     }),
 
+  /* Live table HUD (Winamax) */
+  hudConfig: () => requestJson<HudConfig>('/api/hud/config'),
+
+  saveHudConfig: (cfg: HudConfig) =>
+    requestJson<HudConfig>('/api/hud/config', { method: 'PUT', body: JSON.stringify(cfg) }),
+
+  hudTable: (tableName: string, signal?: AbortSignal) =>
+    requestJson<HudTableResponse>('/api/hud/table', {
+      method: 'POST',
+      body: JSON.stringify({ table_name: tableName, room: 'winamax' }),
+      signal,
+    }),
+
   pinDetachedWindow: (windowId: number, alwaysOnTop: boolean) =>
     requestJson<{ ok: boolean }>(`/api/windows/${windowId}/pin`, {
       method: 'POST',
@@ -1369,3 +1382,48 @@ export const api = {
       { method: 'POST', body: JSON.stringify({}) }
     ),
 };
+
+export interface HudConfig {
+  enabled: boolean;
+  hh_dirs: string[];
+  popup_id: number | null;
+  opacity: number;
+  scale: number;
+}
+
+export interface HudSeatStats {
+  hands: number;
+  vpip: number | null;
+  pfr: number | null;
+  three_bet: number | null;
+  wtsd: number | null;
+  wwsf: number | null;
+  wsd: number | null;
+  bb_per_100: number | null;
+}
+
+export interface HudSeat {
+  seat_no: number;
+  name: string;
+  stack_bb: number | null;
+  is_hero: boolean;
+  is_button: boolean;
+  anonymous: boolean;
+  player_id: number | null;
+  stats: HudSeatStats | null;
+}
+
+export interface HudTableResponse {
+  found: boolean;
+  reason: string | null;
+  room: string;
+  table_name: string;
+  hand_id: string | null;
+  table_max: number;
+  button_seat: number;
+  hero_seat: number | null;
+  anonymous_table: boolean;
+  file_name: string | null;
+  file_age_secs: number | null;
+  seats: HudSeat[];
+}

@@ -8,6 +8,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod config;
+mod hud;
 mod icon;
 mod win32;
 
@@ -39,7 +40,7 @@ use tokio::sync::oneshot;
 use wry::{NewWindowResponse, WebContext, WebView, WebViewBuilder};
 
 #[cfg(windows)]
-use tao::platform::windows::{EventLoopBuilderExtWindows, WindowExtWindows};
+use tao::platform::windows::{EventLoopBuilderExtWindows, WindowBuilderExtWindows, WindowExtWindows};
 #[cfg(windows)]
 use wry::WebViewBuilderExtWindows;
 
@@ -405,6 +406,10 @@ fn compute_centered_geometry(
 
 #[derive(Debug)]
 enum DesktopCommand {
+    /// Full snapshot of live poker table windows (empty when the HUD is disabled).
+    HudSync {
+        tables: Vec<hud::HudTableWindow>,
+    },
     OpenHandWindow {
         window_id: u64,
         req: OpenHandWindowRequest,
@@ -491,6 +496,91 @@ struct PendingDetachedOpen {
 struct DeferredQueues {
     opening: Vec<PendingDetachedOpen>,
     closing: Vec<DetachedWindowEntry>,
+    hud_opening: Vec<PendingHudOpen>,
+    hud_closing: Vec<HudOverlayEntry>,
+}
+
+/// One live HUD overlay glued to a table window (see `hud.rs`).
+struct HudOverlayEntry {
+    table: hud::HudTableWindow,
+    // `_webview` MUST be declared before `window` (WebView2 controller dropped before its HWND).
+    _webview: WebView,
+    window: Window,
+}
+
+struct PendingHudOpen {
+    table: hud::HudTableWindow,
+    url: String,
+    window: Window,
+}
+
+fn build_hud_webview(
+    ctx: &mut WebContext,
+    pending: PendingHudOpen,
+    devtools_enabled: bool,
+    token_init_script: &str,
+) -> Option<HudOverlayEntry> {
+    let PendingHudOpen { table, url, window } = pending;
+    let overlay_hwnd = window_hwnd_raw(&window);
+    let wvb = WebViewBuilder::new_with_web_context(ctx)
+        .with_url(&url)
+        .with_initialization_script(token_init_script)
+        .with_transparent(true)
+        .with_background_color((0, 0, 0, 0))
+        .with_focused(false)
+        .with_hotkeys_zoom(false)
+        .with_devtools(devtools_enabled)
+        .with_ipc_handler(move |req: wry::http::Request<String>| {
+            if let Some(rects) = hud::parse_region_message(req.body()) {
+                hud::set_click_region(overlay_hwnd, &rects);
+            }
+        })
+        .with_navigation_handler(|uri| !is_external_http_url(&uri))
+        .with_new_window_req_handler(|_uri, _features| NewWindowResponse::Deny);
+    let webview = wvb.build(&window).ok()?;
+    if win32::is_shutdown_requested() {
+        return None;
+    }
+    hud::place_overlay(overlay_hwnd, &table);
+    Some(HudOverlayEntry {
+        table,
+        _webview: webview,
+        window,
+    })
+}
+
+/// Background thread: polls table windows every 200 ms while the HUD is enabled and posts a
+/// `HudSync` snapshot to the event loop whenever the set of tables or any rectangle changes.
+fn spawn_hud_tracker(proxy: EventLoopProxy<DesktopCommand>, state: Arc<AppState>) {
+    let _ = std::thread::Builder::new()
+        .name("hud-tracker".into())
+        .spawn(move || {
+            let mut last: Option<Vec<hud::HudTableWindow>> = None;
+            let mut enabled = false;
+            let mut cfg_checked = Instant::now() - Duration::from_secs(10);
+            loop {
+                if win32::is_shutdown_requested() {
+                    break;
+                }
+                if cfg_checked.elapsed() >= Duration::from_secs(2) {
+                    enabled = pd_server::handlers_hud::load_hud_config(&state).enabled;
+                    cfg_checked = Instant::now();
+                }
+                let tables = if enabled { hud::enumerate_tables() } else { Vec::new() };
+                if last.as_ref() != Some(&tables) {
+                    if proxy
+                        .send_event(DesktopCommand::HudSync {
+                            tables: tables.clone(),
+                        })
+                        .is_err()
+                    {
+                        break;
+                    }
+                    last = Some(tables);
+                }
+                std::thread::sleep(Duration::from_millis(if enabled { 200 } else { 1000 }));
+            }
+        });
 }
 
 fn build_webview_token_init_script(bound_addr: SocketAddr, token: &str) -> String {
@@ -800,6 +890,7 @@ fn run() -> Result<()> {
         proxy: proxy.clone(),
         next_id: AtomicU64::new(1),
     }));
+    spawn_hud_tracker(proxy.clone(), server.state.clone());
     let server_guard = Rc::new(RefCell::new(Some(server)));
     let _server_cleanup = ServerCleanup(Rc::clone(&server_guard));
 
@@ -899,7 +990,10 @@ fn run() -> Result<()> {
     let deferred_queues = Rc::new(RefCell::new(DeferredQueues {
         opening: Vec::new(),
         closing: Vec::new(),
+        hud_opening: Vec::new(),
+        hud_closing: Vec::new(),
     }));
+    let hud_overlays = Rc::new(RefCell::new(HashMap::<isize, HudOverlayEntry>::new()));
     let mut cascade_idx: u32 = 0;
 
     let mut webview_slot = Some(webview);
@@ -916,12 +1010,42 @@ fn run() -> Result<()> {
         let inflight_rc = Rc::clone(&in_flight_open_id);
         let replay_proxy = proxy.clone();
         let detached_init_script = token_init_script.clone();
+        let hud_rc = Rc::clone(&hud_overlays);
         win32::set_deferred_ops_handler(Some(Rc::new(move || {
-            let to_close = {
+            let (to_close, hud_to_close) = {
                 let mut q = q_rc.borrow_mut();
-                std::mem::take(&mut q.closing)
+                (std::mem::take(&mut q.closing), std::mem::take(&mut q.hud_closing))
             };
             drop(to_close);
+            drop(hud_to_close);
+            loop {
+                if win32::is_shutdown_requested() {
+                    break;
+                }
+                let next_hud = {
+                    let mut q = q_rc.borrow_mut();
+                    if q.hud_opening.is_empty() {
+                        None
+                    } else {
+                        Some(q.hud_opening.remove(0))
+                    }
+                };
+                let Some(pending) = next_hud else {
+                    break;
+                };
+                let Some(mut ctx) = wc_rc.borrow_mut().take() else {
+                    q_rc.borrow_mut().hud_opening.insert(0, pending);
+                    break;
+                };
+                let table_hwnd = pending.table.hwnd;
+                let built = build_hud_webview(&mut ctx, pending, devtools_enabled, &detached_init_script);
+                *wc_rc.borrow_mut() = Some(ctx);
+                if let Some(entry) = built {
+                    // The table may have moved while the WebView was being created.
+                    let stale = hud_rc.borrow_mut().insert(table_hwnd, entry);
+                    drop(stale);
+                }
+            }
             loop {
                 if win32::is_shutdown_requested() {
                     break;
@@ -982,6 +1106,105 @@ fn run() -> Result<()> {
         *control_flow = ControlFlow::Wait;
 
         match event {
+            Event::UserEvent(DesktopCommand::HudSync { tables }) => {
+                if win32::is_shutdown_requested() {
+                    return;
+                }
+                let live: HashMap<isize, &hud::HudTableWindow> =
+                    tables.iter().map(|t| (t.hwnd, t)).collect();
+                // 1) Close overlays whose table disappeared (or whose title changed to another table)
+                let gone: Vec<isize> = hud_overlays
+                    .borrow()
+                    .iter()
+                    .filter(|(h, e)| {
+                        live.get(h)
+                            .is_none_or(|t| t.table_name != e.table.table_name)
+                    })
+                    .map(|(h, _)| *h)
+                    .collect();
+                let mut need_flush = false;
+                for h in gone {
+                    if let Some(entry) = hud_overlays.borrow_mut().remove(&h) {
+                        hud::hide_overlay(window_hwnd_raw(&entry.window));
+                        deferred_queues.borrow_mut().hud_closing.push(entry);
+                        need_flush = true;
+                    }
+                }
+                {
+                    let mut q = deferred_queues.borrow_mut();
+                    let before = q.hud_opening.len();
+                    q.hud_opening.retain(|p| {
+                        live.get(&p.table.hwnd)
+                            .is_some_and(|t| t.table_name == p.table.table_name)
+                    });
+                    if q.hud_opening.len() != before {
+                        need_flush = true;
+                    }
+                    // keep queued (not yet built) overlays in sync with the latest rectangle
+                    for p in q.hud_opening.iter_mut() {
+                        if let Some(t) = live.get(&p.table.hwnd) {
+                            p.table = (*t).clone();
+                        }
+                    }
+                }
+                // 2) Move existing overlays, create missing ones
+                for t in &tables {
+                    let exists = {
+                        let mut map = hud_overlays.borrow_mut();
+                        if let Some(entry) = map.get_mut(&t.hwnd) {
+                            if entry.table != *t {
+                                hud::place_overlay(window_hwnd_raw(&entry.window), t);
+                                entry.table = t.clone();
+                            }
+                            true
+                        } else {
+                            false
+                        }
+                    };
+                    let queued = deferred_queues
+                        .borrow()
+                        .hud_opening
+                        .iter()
+                        .any(|p| p.table.hwnd == t.hwnd);
+                    if exists || queued || !hud::is_window_alive(t.hwnd) {
+                        continue;
+                    }
+                    let wb = WindowBuilder::new()
+                        .with_title(format!("HUD · {}", t.table_name))
+                        .with_decorations(false)
+                        .with_transparent(true)
+                        .with_resizable(false)
+                        .with_focused(false)
+                        .with_visible(false)
+                        .with_inner_size(tao::dpi::PhysicalSize::new(t.w.max(1) as u32, t.h.max(1) as u32))
+                        .with_position(PhysicalPosition::new(t.x, t.y));
+                    #[cfg(windows)]
+                    let wb = wb.with_skip_taskbar(true);
+                    let Ok(ow) = wb.build(target) else {
+                        continue;
+                    };
+                    hud::configure_overlay(window_hwnd_raw(&ow), t.hwnd);
+                    let enc: String = t
+                        .table_name
+                        .bytes()
+                        .map(|b| match b {
+                            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                                (b as char).to_string()
+                            }
+                            _ => format!("%{b:02X}"),
+                        })
+                        .collect();
+                    deferred_queues.borrow_mut().hud_opening.push(PendingHudOpen {
+                        table: t.clone(),
+                        url: format!("{base_url}/?hud=1&table={enc}"),
+                        window: ow,
+                    });
+                    need_flush = true;
+                }
+                if need_flush {
+                    win32::post_deferred_ops(main_hwnd);
+                }
+            }
             Event::UserEvent(DesktopCommand::OpenHandWindow { window_id, req }) => {
                 if win32::is_shutdown_requested() {
                     return;
@@ -1308,6 +1531,12 @@ fn run() -> Result<()> {
     pending_window_cmds.borrow_mut().clear();
     app_id_to_wid.borrow_mut().clear();
     detached_windows.borrow_mut().clear();
+    {
+        let mut q = deferred_queues.borrow_mut();
+        q.hud_opening.clear();
+        q.hud_closing.clear();
+    }
+    hud_overlays.borrow_mut().clear();
     let _ = webview_slot.take();
     let _ = web_context_rc.borrow_mut().take();
     if let Some(srv) = server_guard.borrow_mut().take() {

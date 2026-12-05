@@ -105,11 +105,32 @@ function fmtHands(n: number): string {
   return String(n);
 }
 
-function vpipTone(v: number | null | undefined): string {
-  if (v === null || v === undefined) return 'neutral';
-  if (v < 18) return 'tight';
-  if (v > 32) return 'loose';
-  return 'balanced';
+/**
+ * Colour bands per stat (blue = low, green = normal, yellow = high, red = very high), in the
+ * spirit of common cash HUD colour schemes. Thresholds are a starting point for 6-max NL, not
+ * taken from any specific HUD.
+ */
+const BANDS: Record<string, [number, number, number]> = {
+  vpip: [16, 26, 36],
+  pfr: [12, 20, 28],
+  three_bet: [4, 8, 12],
+  wtsd: [22, 28, 34],
+  wwsf: [40, 46, 52],
+  wsd: [45, 51, 57],
+};
+
+function tone(stat: string, v: number | null | undefined): string {
+  const b = BANDS[stat];
+  if (!b || v === null || v === undefined || !Number.isFinite(v)) return 't-na';
+  if (v < b[0]) return 't-low';
+  if (v < b[1]) return 't-mid';
+  if (v < b[2]) return 't-high';
+  return 't-max';
+}
+
+function bbTone(v: number | null | undefined): string {
+  if (v === null || v === undefined || !Number.isFinite(v)) return 't-na';
+  return v >= 0 ? 't-pos' : 't-neg';
 }
 
 declare global {
@@ -354,16 +375,15 @@ export function HudOverlay() {
           if (!slots[idx]) return null;
           const pos = panelPos(idx, seat.is_hero);
           const st = seat.stats;
-          const expanded = hoverSeat === seat.seat_no && st !== null;
           return (
             <div
               key={`${seat.seat_no}:${seat.name}`}
               data-hud-hit=""
-              className={`hud-panel tone-${vpipTone(st?.vpip)}${seat.is_hero ? ' is-hero' : ''}`}
+              className={`hud-panel${seat.is_hero ? ' is-hero' : ''}`}
               style={{ left: `${pos.x * 100}%`, top: `${pos.y * 100}%` }}
-              title={`${seat.name}\nClick: popup · drag: move · right-click: reset position`}
+              title={`${seat.name}\nVPIP / PFR / 3Bet / hands\nWTSD / WWSF / W$SD / bb100\nClick: popup · drag: move · right-click: reset position`}
               onMouseEnter={() => setHoverSeat(seat.seat_no)}
-              onMouseLeave={() => setHoverSeat((s) => (s === seat.seat_no ? null : s))}
+              onMouseLeave={() => setHoverSeat((h) => (h === seat.seat_no ? null : h))}
               onPointerDown={(e) => onPointerDown(e, idx, pos)}
               onPointerMove={onPointerMove}
               onPointerUp={(e) => onPointerUp(e, seat)}
@@ -378,19 +398,38 @@ export function HudOverlay() {
             >
               {st ? (
                 <>
-                  <span className="hud-main">
-                    {fmtPct(st.vpip)}/{fmtPct(st.pfr)}/{fmtPct(st.three_bet)}
+                  <span className="hud-row">
+                    <span className={tone('vpip', st.vpip)}>{fmtPct(st.vpip)}</span>
+                    <span className="hud-sep">/</span>
+                    <span className={tone('pfr', st.pfr)}>{fmtPct(st.pfr)}</span>
+                    <span className="hud-sep">/</span>
+                    <span className={tone('three_bet', st.three_bet)}>{fmtPct(st.three_bet)}</span>
+                    <span className="hud-n">{fmtHands(st.hands)}</span>
                   </span>
-                  <span className="hud-hands">{fmtHands(st.hands)}</span>
-                  {expanded && (
-                    <span className="hud-extra">
-                      WTSD {fmtPct(st.wtsd)} · WWSF {fmtPct(st.wwsf)} · W$SD {fmtPct(st.wsd)} ·{' '}
-                      {st.bb_per_100 === null ? '--' : `${st.bb_per_100.toFixed(1)} bb/100`}
+                  {hoverSeat === seat.seat_no && (
+                    <span className="hud-row hud-row2">
+                      <span className={tone('wtsd', st.wtsd)}>{fmtPct(st.wtsd)}</span>
+                      <span className="hud-sep">/</span>
+                      <span className={tone('wwsf', st.wwsf)}>{fmtPct(st.wwsf)}</span>
+                      <span className="hud-sep">/</span>
+                      <span className={tone('wsd', st.wsd)}>{fmtPct(st.wsd)}</span>
+                      <span className={`hud-n ${bbTone(st.bb_per_100)}`}>
+                        {st.bb_per_100 === null || !Number.isFinite(st.bb_per_100)
+                          ? '--'
+                          : `${st.bb_per_100.toFixed(1)}bb`}
+                      </span>
                     </span>
                   )}
                 </>
               ) : (
-                <span className="hud-main hud-empty">--</span>
+                <span className="hud-row">
+                  <span className="t-na">-</span>
+                  <span className="hud-sep">/</span>
+                  <span className="t-na">-</span>
+                  <span className="hud-sep">/</span>
+                  <span className="t-na">-</span>
+                  <span className="hud-n">0</span>
+                </span>
               )}
             </div>
           );

@@ -1,11 +1,13 @@
-/* Live table HUD overlay (transparent native window glued to a poker table). */
+/* Live table HUD overlay (transparent native window glued to a poker table).
+   Panels mimic the look of the room's own stat line: dark rounded capsule, bold numbers with
+   spaced slashes, sample size last. Hover adds a second line (WTSD / WWSF / W$SD bb/100). */
 .hud-root {
   position: fixed;
   inset: 0;
   pointer-events: none;
   background: transparent;
-  font-family: 'Archivo', system-ui, sans-serif;
-  font-size: calc(clamp(9px, 1.5vw, 22px) * var(--hud-scale, 1));
+  font-family: 'Roboto', 'Segoe UI', system-ui, sans-serif;
+  font-size: calc(clamp(9px, 1.3vw, 20px) * var(--hud-scale, 1));
 }
 
 .hud-panel {
@@ -13,59 +15,70 @@
   transform: translate(-50%, -50%);
   pointer-events: auto;
   display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  justify-content: center;
-  gap: 0.35em;
-  max-width: 28vw;
-  padding: 0.12em 0.45em;
-  border-radius: 0.4em;
-  background: rgba(14, 16, 18, var(--hud-opacity, 0.92));
-  border: 1px solid rgba(255, 255, 255, 0.14);
-  color: #efebe4;
+  flex-direction: column;
+  align-items: center;
+  padding: 0.08em 0.6em 0.1em;
+  border-radius: 0.6em;
+  background: rgba(0, 0, 0, calc(var(--hud-opacity, 0.92) * 0.75));
+  color: #ffffff;
   font-weight: 700;
-  line-height: 1.25;
+  line-height: 1.2;
   white-space: nowrap;
+  font-variant-numeric: tabular-nums;
   cursor: pointer;
   user-select: none;
   touch-action: none;
 }
 
-.hud-panel:hover {
-  border-color: #e8b873;
+.hud-row {
+  display: flex;
+  align-items: baseline;
+  gap: 0.3em;
 }
 
-.hud-panel.is-hero {
-  opacity: 0.8;
-}
-
-.hud-hands {
-  color: #a7a29a;
-  font-weight: 600;
+.hud-row2 {
   font-size: 0.85em;
+  font-weight: 600;
 }
 
-.hud-extra {
-  flex-basis: 100%;
-  text-align: center;
-  color: #cfcac2;
-  font-weight: 500;
-  font-size: 0.8em;
-  white-space: normal;
+.hud-sep {
+  color: #ffffff;
+  font-weight: 600;
 }
 
-.hud-empty {
-  color: #8b8780;
+.hud-n {
+  margin-left: 0.45em;
+  color: #ffffff;
 }
 
-.hud-panel.tone-tight .hud-main {
-  color: #6cc4ff;
+.hud-panel:hover {
+  background: rgba(0, 0, 0, 0.9);
 }
 
-.hud-panel.tone-balanced .hud-main {
-  color: #7ee08a;
+.t-na {
+  color: #ffffff;
 }
 
-.hud-panel.tone-loose .hud-main {
-  color: #ff7a7a;
+.t-low {
+  color: #4fb3ff;
+}
+
+.t-mid {
+  color: #3fd34a;
+}
+
+.t-high {
+  color: #ffd23a;
+}
+
+.t-max {
+  color: #ff4f6a;
+}
+
+.t-pos {
+  color: #3fd34a;
+}
+
+.t-neg {
+  color: #ff4f6a;
 }

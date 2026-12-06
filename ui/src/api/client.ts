@@ -1447,6 +1447,8 @@ export interface HudConfig {
   scale: number;
   dynamic_enabled: boolean;
   dynamic_popup_id: number | null;
+  dynamic_min_hands: number;
+  dynamic_hide_folded: boolean;
 }
 
 /** One cell of a dynamic HUD table (hidden rows / columns already removed). */

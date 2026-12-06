@@ -1059,6 +1059,7 @@ pub async fn hud_dynamic(
     let Some(popup_id) = cfg.dynamic_popup_id else {
         return Ok(Json(DynTableResponse::inactive("no dynamic HUD selected")));
     };
+    let (min_hands, hide_folded) = (cfg.dynamic_min_hands, cfg.dynamic_hide_folded);
 
     // Hand in progress, previous hand, canonical hand: blocking work.
     let st = state.clone();
@@ -1073,7 +1074,7 @@ pub async fn hud_dynamic(
         Err(reason) => return Ok(Json(DynTableResponse::inactive(reason))),
     };
 
-    let seats = evaluate_seats(&state, &p).await;
+    let seats = evaluate_seats(&state, &p, min_hands, hide_folded).await;
     Ok(Json(DynTableResponse {
         active: true,
         reason: None,
@@ -1085,11 +1086,22 @@ pub async fn hud_dynamic(
 }
 
 /// Values + visible tables for every prepared seat (seats without stats are left out).
-async fn evaluate_seats(state: &Arc<AppState>, p: &Prepared) -> Vec<DynSeatDto> {
+async fn evaluate_seats(
+    state: &Arc<AppState>,
+    p: &Prepared,
+    min_hands: u64,
+    hide_folded: bool,
+) -> Vec<DynSeatDto> {
     let mut seats = Vec::new();
     for s in &p.seats {
+        if hide_folded && s.folded {
+            continue;
+        }
         let Some(pid) = s.player_id else { continue };
         let Some(values) = player_values(state, &p.model, pid).await else { continue };
+        if values.total_hands < min_hands {
+            continue;
+        }
         let ctx = SeatCtx {
             position: s.position,
             hero_position: p.hero_position,
@@ -1338,6 +1350,7 @@ pub async fn hud_dynamic_replay(
     let Some(popup_id) = cfg.dynamic_popup_id else {
         return Ok(Json(DynTableResponse::inactive("no dynamic HUD selected")));
     };
+    let (min_hands, hide_folded) = (cfg.dynamic_min_hands, cfg.dynamic_hide_folded);
     let st = state.clone();
     let prepared = tokio::task::spawn_blocking(move || -> ApiResult<Result<Prepared, String>> {
         let (_p, db_arc) = st.active_db()?;
@@ -1398,7 +1411,7 @@ pub async fn hud_dynamic_replay(
         Ok(p) => p,
         Err(reason) => return Ok(Json(DynTableResponse::inactive(reason))),
     };
-    let seats = evaluate_seats(&state, &p).await;
+    let seats = evaluate_seats(&state, &p, min_hands, hide_folded).await;
     Ok(Json(DynTableResponse {
         active: true,
         reason: None,

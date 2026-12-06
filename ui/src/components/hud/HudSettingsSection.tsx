@@ -109,6 +109,32 @@ export function HudSettingsSection({
           )}
         </span>
       </label>
+      <label style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+        {tr('Динамика только при выборке от', 'Dynamic HUD only with at least')}
+        <input
+          type="number"
+          min={0}
+          step={500}
+          style={{ width: 90 }}
+          defaultValue={cfg.dynamic_min_hands ?? 5000}
+          key={`minh-${cfg.dynamic_min_hands}`}
+          disabled={saving}
+          onBlur={(e) => {
+            const v = Math.max(0, Math.round(Number(e.target.value) || 0));
+            if (v !== cfg.dynamic_min_hands) void save({ dynamic_min_hands: v });
+          }}
+        />
+        {tr('рук на игрока', 'hands on the player')}
+      </label>
+      <label style={{ display: 'flex', gap: 8, alignItems: 'center' }}>
+        <input
+          type="checkbox"
+          checked={cfg.dynamic_hide_folded ?? true}
+          disabled={saving}
+          onChange={(e) => void save({ dynamic_hide_folded: e.target.checked })}
+        />
+        {tr('Скрывать динамику у сфолдивших игроков', 'Hide the dynamic HUD of folded players')}
+      </label>
       <label style={{ display: 'grid', gap: 4 }}>
         {tr('Размер шрифта', 'Font size')}: {cfg.scale.toFixed(2)}
         <input

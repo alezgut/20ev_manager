@@ -45,6 +45,11 @@ pub struct HudConfig {
     pub dynamic_enabled: bool,
     /// Popup id of that HUD (`None` = off).
     pub dynamic_popup_id: Option<i64>,
+    /// Dynamic HUD only for opponents with at least this many hands in the database.
+    pub dynamic_min_hands: u64,
+    /// Hide the dynamic HUD of players who have folded in the current hand (whatever the
+    /// imported HUD's own `hide_when_player_folded` says).
+    pub dynamic_hide_folded: bool,
 }
 
 impl Default for HudConfig {
@@ -57,6 +62,8 @@ impl Default for HudConfig {
             scale: 1.0,
             dynamic_enabled: false,
             dynamic_popup_id: None,
+            dynamic_min_hands: 5000,
+            dynamic_hide_folded: true,
         }
     }
 }
@@ -74,6 +81,7 @@ impl HudConfig {
             .collect();
         self.popup_id = self.popup_id.filter(|&p| p > 0);
         self.dynamic_popup_id = self.dynamic_popup_id.filter(|&p| p > 0);
+        self.dynamic_min_hands = self.dynamic_min_hands.min(10_000_000);
         self
     }
 }

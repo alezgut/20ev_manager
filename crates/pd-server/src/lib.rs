@@ -10,6 +10,7 @@ pub mod handlers_hands;
 pub mod handlers_hud;
 pub mod handlers_notes;
 pub mod fish_lines;
+pub mod gto_preflop;
 pub mod winamax_ipc;
 pub mod hud_live;
 pub mod handlers_players;
@@ -722,6 +723,17 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/hud/players", post(handlers_hud::hud_players))
         .route("/hud/player-detail", post(handlers_hud::hud_player_detail))
+        // GTO preflop templates (.fbrange2) and deviation reports
+        .route(
+            "/gto/templates",
+            get(gto_preflop::list_templates).post(gto_preflop::import_template),
+        )
+        .route("/gto/templates/active", post(gto_preflop::activate_template))
+        .route(
+            "/gto/templates/{id}",
+            get(gto_preflop::get_template).delete(gto_preflop::delete_template),
+        )
+        .route("/gto/report", post(gto_preflop::gto_report))
         .route("/hud/dynamic", post(hud_live::hud_dynamic))
         .route("/hud/dynamic-replay", post(hud_live::hud_dynamic_replay))
         // Detached Floating Windows (native OS windows in pd-desktop: hands & popups)

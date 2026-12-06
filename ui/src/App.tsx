@@ -4,6 +4,7 @@ import {
   Filter,
   FlaskConical,
   History,
+  Target,
   LayoutGrid,
   RotateCcw,
   Settings,
@@ -52,6 +53,7 @@ import { detachPopupToWindow } from './components/popups/DetachedPopupWindow';
 import { PopupsView } from './views/PopupsView';
 import { ResearchView } from './views/ResearchView';
 import { SessionsView } from './views/SessionsView';
+import { GtoView } from './views/GtoView';
 import {
   BUYIN_QUICK_PRESETS,
   fileBasename,
@@ -75,7 +77,7 @@ import {
   subscribeUiPrefs,
 } from './utils/uiPrefs';
 
-type NavTab = 'popups' | 'research' | 'sessions' | 'database';
+type NavTab = 'popups' | 'research' | 'sessions' | 'gto' | 'database';
 
 const H2N_CONFIG_KEY = 'h2n5:config-path';
 const LAST_SUBJECT_BY_DB_KEY = 'h2n5:last-subject-by-db';
@@ -2030,6 +2032,15 @@ export const App: React.FC = () => {
           <button
             type="button"
             className="pd-nav-tab"
+            aria-current={nav === 'gto' ? 'page' : undefined}
+            onClick={() => setNav('gto')}
+          >
+            <Target size={15} />
+            {tr('GTO префлоп', 'GTO preflop')}
+          </button>
+          <button
+            type="button"
+            className="pd-nav-tab"
             aria-current={nav === 'database' ? 'page' : undefined}
             onClick={() => setNav('database')}
             title={
@@ -2684,6 +2695,29 @@ export const App: React.FC = () => {
               subjectLabel={subjectInfo.spec.kind === 'all' ? tr('Вся база', 'All Hands') : subjectInfo.label}
               filter={activeFilter}
               onOpenHand={openHand}
+            />
+          </ErrorBoundary>
+        </div>
+
+        <div
+          className="pd-view-slot"
+          style={{
+            display: nav === 'gto' ? 'flex' : 'none',
+            flex: 1,
+            minWidth: 0,
+            minHeight: 0,
+            width: '100%',
+            height: '100%',
+          }}
+        >
+          <ErrorBoundary scopeLabel="GTO" resetKey={activeDbPath ?? 'none'}>
+            <GtoView
+              visible={nav === 'gto'}
+              dbLoaded={dbLoaded}
+              dbKey={dbKey}
+              subject={subjectInfo.spec}
+              subjectLabel={subjectInfo.spec.kind === 'all' ? tr('Вся база', 'All Hands') : subjectInfo.label}
+              filter={activeFilter}
             />
           </ErrorBoundary>
         </div>

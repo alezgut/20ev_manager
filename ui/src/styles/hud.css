@@ -357,3 +357,24 @@
 .hud-line-r { position: absolute; z-index: 6; display: inline-flex; padding: 0.15em 0.5em; border-radius: 0.5em;
   background: rgba(16, 18, 22, 0.92); border: 1px solid rgba(245, 158, 11, 0.55); font-size: 11px; font-weight: 600;
   color: #e9e4d8; white-space: nowrap; pointer-events: auto; }
+
+/* GTO preflop deviation (open / 3-bet vs open / vs 3-bet): player % / GTO %, colour = style */
+.hud-card-gto {
+  display: flex;
+  align-items: center;
+  gap: 0.35em;
+  padding-bottom: 0.45em;
+  border-bottom: 1px solid #2a2c31;
+}
+.hud-card-gto-label { font-size: 0.72em; font-weight: 700; color: #8b8f98; margin-right: 0.15em; }
+.hud-card-gto-chip {
+  display: inline-flex;
+  align-items: baseline;
+  gap: 0.2em;
+  padding: 0.05em 0.45em;
+  border: 1px solid;
+  border-radius: 0.5em;
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+}
+.hud-card-gto-chip small { font-size: 0.72em; font-weight: 600; opacity: 0.75; }

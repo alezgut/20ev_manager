@@ -1,7 +1,8 @@
 import React, { useEffect, useState } from 'react';
 import { Flame, Mountain, Phone, PhoneCall, Rat, Shield, StickyNote, Swords, Turtle, Zap, type LucideIcon } from 'lucide-react';
 import { api } from '../../api/client';
-import type { HudArchetype, HudDetailStat, HudLineHint, HudPlayerDetail, HudSeatStats, PlayerNote } from '../../api/client';
+import type { GtoGroupSummary, HudArchetype, HudDetailStat, HudLineHint, HudPlayerDetail, HudSeatStats, PlayerNote } from '../../api/client';
+import { GTO_GROUP_RU, GTO_GROUP_SHORT, GTO_STYLE } from '../../utils/gtoStyle';
 import { NOTE_COLORS, noteColorCss, noteKey, savePlayerNote, usePlayerNotes } from './playerNotes';
 
 /**
@@ -429,12 +430,37 @@ function HudCard({
         <CardCell label="Steal" stat="steal" value={pctOf(detail?.steal)} opps={detail?.steal.opps} />
         <CardCell label="Check/Raise" stat="check_raise" value={pctOf(detail?.check_raise)} opps={detail?.check_raise.opps} />
       </span>
+      {detail?.gto && detail.gto.length > 0 ? <GtoCardRow groups={detail.gto} /> : null}
       <ShowdownBar wtsd={stats.wtsd} wsd={stats.wsd} />
       {name ? <CardNote name={name} pnote={pnote} /> : null}
       <span className="hud-card-foot">
         WWSF <b className={hudTone('wwsf', stats.wwsf)}>{fmtHudPct(stats.wwsf)}</b>
         <span className="hud-card-hint">{note ?? 'клик — попап'}</span>
       </span>
+    </span>
+  );
+}
+
+/** Preflop against the GTO template: opens, 3-bets vs an open, play vs a 3-bet; colour = style. */
+function GtoCardRow({ groups }: { groups: GtoGroupSummary[] }) {
+  return (
+    <span className="hud-card-gto">
+      <span className="hud-card-gto-label">GTO</span>
+      {groups.map((g) => {
+        const st = GTO_STYLE[g.style];
+        return (
+          <span
+            key={g.group}
+            className="hud-card-gto-chip"
+            style={{ borderColor: st.color, color: st.color }}
+            title={`${GTO_GROUP_RU[g.group]}: рейз ${g.raise_pct.toFixed(0)}% (GTO ${g.gto_raise_pct.toFixed(0)}%), фолд ${g.fold_pct.toFixed(0)}% (GTO ${g.gto_fold_pct.toFixed(0)}%), ${g.n} решений — ${st.ru}`}
+          >
+            <small>{GTO_GROUP_SHORT[g.group]}</small>
+            {g.raise_pct.toFixed(0)}
+            <small>/{g.gto_raise_pct.toFixed(0)}</small>
+          </span>
+        );
+      })}
     </span>
   );
 }

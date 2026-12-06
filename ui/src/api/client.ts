@@ -822,6 +822,27 @@ export const api = {
       signal,
     }),
 
+  gtoTemplates: () => requestJson<GtoTemplatesResponse>('/api/gto/templates'),
+  gtoImportTemplate: (fileName: string, dataB64: string) =>
+    requestJson<GtoTemplatesResponse>('/api/gto/templates', {
+      method: 'POST',
+      body: JSON.stringify({ file_name: fileName, data_b64: dataB64 }),
+    }),
+  gtoActivateTemplate: (id: string) =>
+    requestJson<GtoTemplatesResponse>('/api/gto/templates/active', {
+      method: 'POST',
+      body: JSON.stringify({ id }),
+    }),
+  gtoDeleteTemplate: (id: string) =>
+    requestJson<GtoTemplatesResponse>(`/api/gto/templates/${encodeURIComponent(id)}`, { method: 'DELETE' }),
+  gtoTemplate: (id: string) => requestJson<GtoTemplateData>(`/api/gto/templates/${encodeURIComponent(id)}`),
+  gtoReport: (subject: SubjectSpec, filter: FilterSpec | null, signal?: AbortSignal) =>
+    requestJson<GtoReport>('/api/gto/report', {
+      method: 'POST',
+      body: JSON.stringify({ subject, filter }),
+      signal,
+    }),
+
   hudPlayerDetail: (playerId: number, signal?: AbortSignal) =>
     requestJson<HudPlayerDetail>('/api/hud/player-detail', {
       method: 'POST',
@@ -1616,6 +1637,115 @@ export interface HudPlayerDetail {
   fold_to_cbet: HudDetailStat;
   steal: HudDetailStat;
   check_raise: HudDetailStat;
+  /** Preflop against the active GTO template (empty without one). */
+  gto?: GtoGroupSummary[];
+}
+
+/* GTO preflop templates (.fbrange2) and deviation reports */
+export type GtoStyle = 'nit' | 'passive' | 'gto' | 'aggro' | 'super_aggro' | 'low';
+export type GtoGroup = 'open' | 'vs_open' | 'vs_3bet' | 'other';
+
+export interface GtoGroupSummary {
+  group: GtoGroup;
+  n: number;
+  raise_pct: number;
+  gto_raise_pct: number;
+  fold_pct: number;
+  gto_fold_pct: number;
+  style: GtoStyle;
+}
+
+export interface GtoTemplateMeta {
+  id: string;
+  name: string;
+  source_file: string;
+  imported_at: number;
+  nodes: number;
+}
+
+export interface GtoTemplatesResponse {
+  active: string | null;
+  templates: GtoTemplateMeta[];
+}
+
+export interface GtoHandData {
+  w: number;
+  f: number[];
+  ev: number[];
+}
+
+export interface GtoNodeData {
+  key: string;
+  path: string;
+  name: string;
+  hero: string;
+  line: string;
+  actions: string[];
+  kinds: string[];
+  sizes: (number | null)[];
+  mix: number[];
+  reach: number;
+  hands: Record<string, GtoHandData>;
+}
+
+export interface GtoTemplateData {
+  id: string;
+  name: string;
+  source_file: string;
+  imported_at: number;
+  nodes: GtoNodeData[];
+}
+
+export interface GtoHandRow {
+  /** Count per template action, then `other`. */
+  cnt: number[];
+  ev_loss: number;
+}
+
+export interface GtoNodeReport {
+  key: string;
+  path: string;
+  name: string;
+  hero: string;
+  group: GtoGroup;
+  actions: string[];
+  kinds: string[];
+  gto_mix: number[];
+  gto_sizes: (number | null)[];
+  n: number;
+  /** % per template action, then `other`. */
+  player_mix: number[];
+  style: GtoStyle;
+  avg_size_bb: number | null;
+  known: number;
+  ev_loss: number;
+  hands: Record<string, GtoHandRow>;
+}
+
+export interface GtoLeakRow {
+  key: string;
+  spot: string;
+  hand: string;
+  n: number;
+  played: string;
+  gto_freq: number;
+  ev_loss: number;
+}
+
+export interface GtoReport {
+  template_id: string;
+  template_name: string;
+  subject_label: string;
+  hands_scanned: number;
+  hands_matched: number;
+  decisions: number;
+  off_template: number;
+  skipped: Record<string, number>;
+  ev_loss_total: number;
+  nodes: GtoNodeReport[];
+  groups: GtoGroupSummary[];
+  leaks: GtoLeakRow[];
+  eval_ms: number;
 }
 
 export type HudArchetype =

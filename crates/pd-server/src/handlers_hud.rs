@@ -1199,6 +1199,15 @@ pub struct HudDetailResponse {
     pub fold_to_cbet: HudDetailStat,
     pub steal: HudDetailStat,
     pub check_raise: HudDetailStat,
+    /// Preflop against the active GTO template: open / vs open / vs 3-bet (empty without one).
+    pub gto: Vec<crate::gto_preflop::GroupSummary>,
+}
+
+/// Drops cached hover cards (the GTO template changed).
+pub fn clear_hud_detail_cache() {
+    if let Ok(mut c) = hud_detail_cache().lock() {
+        c.clear();
+    }
 }
 
 fn hud_detail_cache() -> &'static Mutex<HashMap<u64, (std::time::Instant, HudDetailResponse)>> {
@@ -1221,6 +1230,7 @@ pub async fn hud_player_detail(
     }
     let (_, db) = state.active_db()?;
     let registry = state.default_registry.clone();
+    let gto_template = crate::gto_preflop::active_template(&state);
     let resp = tokio::task::spawn_blocking(move || -> ApiResult<HudDetailResponse> {
         let db = db
             .read()
@@ -1244,6 +1254,10 @@ pub async fn hud_player_detail(
             fold_to_cbet: get(HUD_DETAIL_STATS[2]),
             steal: get(HUD_DETAIL_STATS[3]),
             check_raise: get(HUD_DETAIL_STATS[4]),
+            gto: gto_template
+                .as_deref()
+                .map(|t| crate::gto_preflop::player_groups_cached(&db, t, pid))
+                .unwrap_or_default(),
         })
     })
     .await

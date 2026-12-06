@@ -157,6 +157,7 @@ fn currency_symbol(c: Currency) -> &'static str {
         Currency::Cny => "¥",
         Currency::Cad => "C$",
         Currency::Brl => "R$",
+        Currency::Rub => "₽",
         Currency::Chips | Currency::Other => "",
     }
 }

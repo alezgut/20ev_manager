@@ -18,6 +18,7 @@ import type {
   AutoImportFolderConfig,
   AutoImportScanNowResponse,
   AutoImportStatusResponse,
+  BackfillFormatsBuyinsResponse,
   BackfillTournamentsResponse,
   BatchDeleteAliasesResponse,
   BulochkaBadgeRecord,
@@ -81,6 +82,7 @@ import type {
   PotHandsSort,
   PotsReportRequest,
   PotsReportResponse,
+  PotTopHand,
   QuarantineResponse,
   ResearchCompareRequest,
   ResearchCompareResponse,
@@ -97,6 +99,10 @@ import type {
   StartStudySetRequest,
   StartStudySetResponse,
   StartVychitkaResponse,
+  StarredHandIdsResponse,
+  StarredHandUpsertResponse,
+  StarredHandsListResponse,
+  StarredHandsRawResponse,
   StatCatalogResponse,
   StatsInspectRequest,
   StatsInspectResponse,
@@ -207,6 +213,11 @@ export const api = {
 
   backfillTournaments: () =>
     requestJson<BackfillTournamentsResponse>('/api/databases/backfill-tournaments', {
+      method: 'POST',
+    }),
+
+  backfillFormatsBuyins: () =>
+    requestJson<BackfillFormatsBuyinsResponse>('/api/databases/backfill-formats-buyins', {
       method: 'POST',
     }),
 
@@ -674,6 +685,40 @@ export const api = {
       signal,
     }),
 
+  listStarredHandIds: (signal?: AbortSignal) =>
+    requestJson<StarredHandIdsResponse>('/api/hands/starred/ids', { signal }),
+
+  listStarredHands: (limit = 500, offset = 0, signal?: AbortSignal) =>
+    requestJson<StarredHandsListResponse>(
+      `/api/hands/starred${buildQuery({ limit, offset })}`,
+      { signal }
+    ),
+
+  upsertStarredHand: (
+    handUid: number,
+    payload: { target_player_id?: number | null; note?: string | null }
+  ) =>
+    requestJson<StarredHandUpsertResponse>(`/api/hands/${handUid}/star`, {
+      method: 'PUT',
+      body: JSON.stringify(payload),
+    }),
+
+  deleteStarredHand: (handUid: number) =>
+    requestJson<{ removed: boolean; total_starred: number }>(`/api/hands/${handUid}/star`, {
+      method: 'DELETE',
+    }),
+
+  clearStarredHands: () =>
+    requestJson<{ removed: number; total_starred: number }>('/api/hands/starred', {
+      method: 'DELETE',
+    }),
+
+  exportStarredHandsRaw: (handUids?: number[]) =>
+    requestJson<StarredHandsRawResponse>('/api/hands/starred/raw', {
+      method: 'POST',
+      body: JSON.stringify(handUids ? { hand_uids: handUids } : {}),
+    }),
+
   openHandWindow: (payload: {
     hand_uid: number;
     target_player_id?: number | null;
@@ -856,6 +901,24 @@ export const api = {
       signal,
     }),
 
+  queryPotsReportTournamentHands: (
+    payload: {
+      subject?: SubjectSpec;
+      room_id: number;
+      tournament_hash: string;
+      limit?: number;
+    },
+    signal?: AbortSignal
+  ) =>
+    requestJson<{ eval_ms: number; total: number; hands: PotTopHand[] }>(
+      '/api/research/pots-report/tournament-hands',
+      {
+        method: 'POST',
+        body: JSON.stringify(payload),
+        signal,
+      }
+    ),
+
   getResearchRun: (runId: number) => requestJson<ResearchRunDetail>(`/api/research/${runId}`),
 
   exportResearchRun: (runId: number) =>
@@ -990,8 +1053,12 @@ export const api = {
       signal,
     }),
 
-  getAntifraudPortrait: (playerId: number, signal?: AbortSignal) =>
-    requestJson<AntiFraudPortraitResponse>(`/api/antifraud/portrait/${playerId}`, { signal }),
+  getAntifraudPortrait: (playerId: number, filter?: FilterSpec | null, signal?: AbortSignal) =>
+    requestJson<AntiFraudPortraitResponse>(`/api/antifraud/portrait/${playerId}`, {
+      method: 'POST',
+      body: JSON.stringify({ filter: filter ?? {} }),
+      signal,
+    }),
 
   runSimilarity: (
     payload: {

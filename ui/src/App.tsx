@@ -7,6 +7,7 @@ import {
   LayoutGrid,
   RotateCcw,
   Settings,
+  Star,
   TrendingUp,
   UserCheck,
   X,
@@ -22,6 +23,7 @@ import type {
   FilterSpec,
   GameFormat,
   GameType,
+  HandBookmarkDto,
   HandListPager,
   HandPreviewItemDto,
   ImportJobStatus,
@@ -34,6 +36,7 @@ import type {
 import { registerEscapeHandler } from './utils/escapeStack';
 import { DateRangeControl } from './components/DateRangeControl';
 import { HandViewerModal } from './components/hand/HandViewerModal';
+import { StarredHandsModal } from './components/hand/StarredHandsModal';
 import { ToastStack, type ToastMessage } from './components/Modal';
 import { ErrorBoundary } from './components/ErrorBoundary';
 import { PdSelect } from './components/PdSelect';
@@ -49,7 +52,16 @@ import { detachPopupToWindow } from './components/popups/DetachedPopupWindow';
 import { PopupsView } from './views/PopupsView';
 import { ResearchView } from './views/ResearchView';
 import { SessionsView } from './views/SessionsView';
-import { fileBasename, fmtInt, formatLabel, gameTypeLabel, roomLabel } from './utils/format';
+import {
+  BUYIN_QUICK_PRESETS,
+  fileBasename,
+  fmtInt,
+  formatLabel,
+  gameTypeLabel,
+  isCashFormatKey,
+  parseBuyinUsdRange,
+  roomLabel,
+} from './utils/format';
 import {
   type DateRangeSpec,
   EMPTY_DATE_RANGE,
@@ -155,6 +167,9 @@ const FORMAT_OPTIONS: Array<{ id: GameFormat; label: string }> = [
   { id: 'sng', label: 'SNG' },
   { id: 'snap_zoom', label: 'Snap/Zoom' },
   { id: 'allin_or_fold', label: 'AoF' },
+  { id: 'satellite', label: 'Сателлит' },
+  { id: 'flipout', label: 'Flipout' },
+  { id: 'battle_royale', label: 'Battle Royale' },
 ];
 
 export const App: React.FC = () => {
@@ -164,6 +179,9 @@ export const App: React.FC = () => {
   const [agentGuidePath, setAgentGuidePath] = useState<string | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [graphOpen, setGraphOpen] = useState(false);
+  const [starredModalOpen, setStarredModalOpen] = useState(false);
+  const [starredMap, setStarredMap] = useState<Map<number, HandBookmarkDto>>(() => new Map());
+  const [starredRev, setStarredRev] = useState(0);
   const [popupsRev, setPopupsRev] = useState(0);
   const [sizingRev, setSizingRev] = useState(0);
   const [presetsRev, setPresetsRev] = useState(0);
@@ -309,6 +327,9 @@ export const App: React.FC = () => {
   });
   const [stackMinBb, setStackMinBb] = useState<string>('');
   const [stackMaxBb, setStackMaxBb] = useState<string>('');
+  const [buyinMinUsd, setBuyinMinUsd] = useState<string>('');
+  const [buyinMaxUsd, setBuyinMaxUsd] = useState<string>('');
+  const [onlyUnknownBuyin, setOnlyUnknownBuyin] = useState<boolean>(false);
   const [filtersOpen, setFiltersOpen] = useState(false);
 
   const setDateRange = useCallback((next: DateRangeSpec) => {
@@ -793,7 +814,7 @@ export const App: React.FC = () => {
       .then((h) => {
         if (h.version) {
           setAppVersion(h.version);
-          document.title = `Hand2Note 5 · v${h.version}`;
+          document.title = `Bulochka-h5 · v${h.version}`;
         }
         setAgentGuidePath(h.agent_guide_path ?? null);
         if (h.opening_db_path || h.opening_db_error) {
@@ -1097,6 +1118,12 @@ export const App: React.FC = () => {
           return 'Zoom';
         case 'allin_or_fold':
           return 'AoF';
+        case 'satellite':
+          return tr('Сателлит', 'Sat');
+        case 'flipout':
+          return 'Flipout';
+        case 'battle_royale':
+          return 'Battle Royale';
         default:
           return fmt.toUpperCase();
       }
@@ -1221,6 +1248,14 @@ export const App: React.FC = () => {
     }
   }, [activeDb?.path, dbGameTypes, dbGameFormats, hasMttSubtypes, mttFamilyTotalHands, gameFilter, formatFilter]);
 
+  const isCashOnlyScope = useMemo(
+    () =>
+      formatFilter === 'cash_6max' ||
+      isCashFormatKey(formatFilter) ||
+      (formatFilter === '' && dbGameFormats.length > 0 && dbGameFormats.every((gf) => isCashFormatKey(gf.game_format))),
+    [formatFilter, dbGameFormats]
+  );
+
   const activeFilter: FilterSpec | null = useMemo(() => {
     const f: FilterSpec = {
       game_types: [gameFilter],
@@ -1247,6 +1282,15 @@ export const App: React.FC = () => {
     if (allinMode !== 'strict') {
       f.allin_mode = allinMode;
     }
+    if (!isCashOnlyScope) {
+      if (onlyUnknownBuyin) {
+        f.only_unknown_buyin = true;
+      } else {
+        const { minCents, maxCents } = parseBuyinUsdRange(buyinMinUsd, buyinMaxUsd);
+        if (minCents != null) f.min_buyin_cents = minCents;
+        if (maxCents != null) f.max_buyin_cents = maxCents;
+      }
+    }
     const loStack = stackMinBb.trim() === '' ? null : Number(stackMinBb);
     const hiStack = stackMaxBb.trim() === '' ? null : Number(stackMaxBb);
     const loOk = loStack != null && Number.isFinite(loStack) && loStack >= 0;
@@ -1263,7 +1307,21 @@ export const App: React.FC = () => {
       ];
     }
     return f;
-  }, [roomFilter, gameFilter, formatFilter, mttFamilyFormats, dateRange, dateRangeStampMs, allinMode, stackMinBb, stackMaxBb]);
+  }, [
+    roomFilter,
+    gameFilter,
+    formatFilter,
+    mttFamilyFormats,
+    dateRange,
+    dateRangeStampMs,
+    allinMode,
+    isCashOnlyScope,
+    buyinMinUsd,
+    buyinMaxUsd,
+    onlyUnknownBuyin,
+    stackMinBb,
+    stackMaxBb,
+  ]);
 
   const activeFilterChips = useMemo(() => {
     const chips: Array<{ key: string; label: string; clear: () => void }> = [];
@@ -1296,6 +1354,34 @@ export const App: React.FC = () => {
         clear: () => setAllinMode('strict'),
       });
     }
+    if (!isCashOnlyScope) {
+      if (onlyUnknownBuyin) {
+        chips.push({
+          key: 'buyin',
+          label: tr('Бай-ин: неизвестен', 'Buy-in: unknown'),
+          clear: () => setOnlyUnknownBuyin(false),
+        });
+      } else {
+        const { minUsd, maxUsd } = parseBuyinUsdRange(buyinMinUsd, buyinMaxUsd);
+        if (minUsd != null || maxUsd != null) {
+          chips.push({
+            key: 'buyin',
+            label:
+              minUsd === 0 && maxUsd === 0
+                ? tr('Бай-ин: фрироллы ($0)', 'Buy-in: freerolls ($0)')
+                : minUsd != null && maxUsd != null
+                  ? tr(`Бай-ин $${minUsd}–$${maxUsd}`, `Buy-in $${minUsd}–$${maxUsd}`)
+                  : minUsd != null
+                    ? tr(`Бай-ин ≥ $${minUsd}`, `Buy-in ≥ $${minUsd}`)
+                    : tr(`Бай-ин ≤ $${maxUsd}`, `Buy-in ≤ $${maxUsd}`),
+            clear: () => {
+              setBuyinMinUsd('');
+              setBuyinMaxUsd('');
+            },
+          });
+        }
+      }
+    }
     const loStack = stackMinBb.trim() === '' ? null : Number(stackMinBb);
     const hiStack = stackMaxBb.trim() === '' ? null : Number(stackMaxBb);
     const loOk = loStack != null && Number.isFinite(loStack) && loStack >= 0;
@@ -1318,7 +1404,23 @@ export const App: React.FC = () => {
       });
     }
     return chips;
-  }, [roomFilter, formatFilter, dbGameFormats.length, dateRange, allinMode, stackMinBb, stackMaxBb, lang, tr, setDateRange, setAllinMode]);
+  }, [
+    roomFilter,
+    formatFilter,
+    dbGameFormats.length,
+    dateRange,
+    allinMode,
+    isCashOnlyScope,
+    buyinMinUsd,
+    buyinMaxUsd,
+    onlyUnknownBuyin,
+    stackMinBb,
+    stackMaxBb,
+    lang,
+    tr,
+    setDateRange,
+    setAllinMode,
+  ]);
 
   const resetAllFilters = () => {
     setRoomFilter('');
@@ -1328,6 +1430,9 @@ export const App: React.FC = () => {
     }
     setDateRange(EMPTY_DATE_RANGE);
     setAllinMode('strict');
+    setBuyinMinUsd('');
+    setBuyinMaxUsd('');
+    setOnlyUnknownBuyin(false);
     setStackMinBb('');
     setStackMaxBb('');
   };
@@ -1535,6 +1640,173 @@ export const App: React.FC = () => {
   const dbIdentity = activeDbPath ? normalizeDbKeyPath(activeDbPath) : 'none';
   const dbKey = `${activeDbPath ?? 'none'}:${activeDb?.db_snapshot_sig ?? '0'}`;
 
+  // Persist Starred Hands per active `.pddb` in `meta.sqlite::hand_bookmarks`
+  const refreshStarredIds = useCallback(async () => {
+    if (!activeDbPath) {
+      setStarredMap(new Map());
+      return;
+    }
+    try {
+      const res = await api.listStarredHandIds();
+      const m = new Map<number, HandBookmarkDto>();
+      for (const item of res.items) m.set(item.hand_uid, item);
+      setStarredMap(m);
+    } catch {
+      // Keep prior state on transient network hiccup
+    }
+  }, [activeDbPath]);
+
+  useEffect(() => {
+    setStarredMap(new Map());
+    void refreshStarredIds();
+  }, [refreshStarredIds, dbIdentity]);
+
+  const starredMapRef = useRef(starredMap);
+  starredMapRef.current = starredMap;
+
+  const handleToggleStar = useCallback(
+    async (handUid: number, targetPid?: number | null) => {
+      if (!activeDbPath) return;
+      const existing = starredMapRef.current.get(handUid);
+      const wasStarred = Boolean(existing);
+      if (wasStarred) {
+        setStarredMap((prev) => {
+          const next = new Map(prev);
+          next.delete(handUid);
+          return next;
+        });
+        try {
+          const res = await api.deleteStarredHand(handUid);
+          setStarredRev((r) => r + 1);
+          notify(
+            'info',
+            trRef.current(
+              `Раздача #${handUid} снята с избранного (осталось ${fmtInt(res.total_starred)})`,
+              `Removed hand #${handUid} from starred (${fmtInt(res.total_starred)} left)`
+            )
+          );
+        } catch (err: unknown) {
+          if (existing) {
+            setStarredMap((prev) => {
+              const next = new Map(prev);
+              next.set(handUid, existing);
+              return next;
+            });
+          }
+          notify(
+            'bad',
+            err instanceof Error
+              ? err.message
+              : trRef.current('Не удалось снять отметку с раздачи', 'Failed to remove star')
+          );
+        }
+        return;
+      }
+
+      const now = Math.floor(Date.now() / 1000);
+      const optimistic: HandBookmarkDto = {
+        hand_uid: handUid,
+        target_player_id: targetPid ?? null,
+        note: '',
+        created_at: now,
+        updated_at: now,
+      };
+      setStarredMap((prev) => {
+        const next = new Map(prev);
+        next.set(handUid, optimistic);
+        return next;
+      });
+      try {
+        const res = await api.upsertStarredHand(handUid, {
+          target_player_id: targetPid ?? null,
+        });
+        setStarredMap((prev) => {
+          const next = new Map(prev);
+          next.set(handUid, res.bookmark);
+          return next;
+        });
+        setStarredRev((r) => r + 1);
+        notify(
+          'good',
+          trRef.current(
+            `Раздача #${handUid} сохранена в ★ Избранные (${fmtInt(res.total_starred)})`,
+            `Saved hand #${handUid} to ★ Starred (${fmtInt(res.total_starred)})`
+          )
+        );
+      } catch (err: unknown) {
+        setStarredMap((prev) => {
+          const next = new Map(prev);
+          next.delete(handUid);
+          return next;
+        });
+        notify(
+          'bad',
+          err instanceof Error
+            ? err.message
+            : trRef.current('Не удалось сохранить раздачу в избранное', 'Failed to save starred hand')
+        );
+      }
+    },
+    [activeDbPath, notify]
+  );
+
+  const handleUpdateStarNote = useCallback(
+    async (handUid: number, note: string) => {
+      if (!activeDbPath) return;
+      const existing = starredMapRef.current.get(handUid);
+      try {
+        const res = await api.upsertStarredHand(handUid, {
+          target_player_id: existing?.target_player_id ?? null,
+          note,
+        });
+        setStarredMap((prev) => {
+          const next = new Map(prev);
+          next.set(handUid, res.bookmark);
+          return next;
+        });
+        setStarredRev((r) => r + 1);
+        notify(
+          'good',
+          trRef.current(
+            `Заметка к раздаче #${handUid} сохранена`,
+            `Saved note for hand #${handUid}`
+          )
+        );
+      } catch (err: unknown) {
+        notify(
+          'bad',
+          err instanceof Error
+            ? err.message
+            : trRef.current('Не удалось сохранить заметку', 'Failed to save star note')
+        );
+      }
+    },
+    [activeDbPath, notify]
+  );
+
+  const handleClearAllStars = useCallback(async () => {
+    if (!activeDbPath) return;
+    try {
+      const res = await api.clearStarredHands();
+      setStarredMap(new Map());
+      setStarredRev((r) => r + 1);
+      notify(
+        'info',
+        trRef.current(
+          `Очищено избранных раздач: ${fmtInt(res.removed)}`,
+          `Cleared ${fmtInt(res.removed)} starred hands`
+        )
+      );
+    } catch (err: unknown) {
+      notify(
+        'bad',
+        err instanceof Error
+          ? err.message
+          : trRef.current('Не удалось очистить избранные раздачи', 'Failed to clear starred hands')
+      );
+    }
+  }, [activeDbPath, notify]);
+
   const handleDetachSubject = useCallback(
     async (info: ActiveSubjectInfo) => {
       try {
@@ -1585,11 +1857,11 @@ export const App: React.FC = () => {
       {/* Single Minimalist 52px Top Bar (ZERO second clutter bar!) */}
       <header className="pd-topbar">
         <div className="pd-topbar-left">
-          <div className="pd-brand" title={appVersion ? `Hand2Note 5 · v${appVersion}` : 'Hand2Note 5'}>
+          <div className="pd-brand" title={appVersion ? `Bulochka-h5 · v${appVersion}` : 'Bulochka-h5'}>
             <span className="pd-brand-mark" aria-hidden="true">
-              H5
+              B5
             </span>
-            <span className="pd-brand-text">Hand2Note 5</span>
+            <span className="pd-brand-text">Bulochka-h5</span>
           </div>
 
           <div className="pd-db-picker">
@@ -1720,7 +1992,7 @@ export const App: React.FC = () => {
         </div>
 
         {/* ONLY 3 CLEAN TABS */}
-        <nav className="pd-nav" aria-label={tr('Разделы Hand2Note 5', 'Hand2Note 5 sections')}>
+        <nav className="pd-nav" aria-label={tr('Разделы Bulochka-h5', 'Bulochka-h5 sections')}>
           <button
             type="button"
             className="pd-nav-tab"
@@ -1845,6 +2117,35 @@ export const App: React.FC = () => {
               </button>
             );
           })()}
+
+          <button
+            type="button"
+            className={`pd-btn sm ${starredModalOpen ? 'active' : ''}`}
+            data-testid="topbar-starred-btn"
+            disabled={!activeDbPath}
+            onClick={() => setStarredModalOpen(true)}
+            aria-label={tr('Избранные раздачи (★)', 'Starred hands (★)')}
+            title={tr(
+              'Открыть все отмеченные звёздочкой раздачи в этой базе',
+              'Open all starred hands in this database'
+            )}
+          >
+            <Star
+              size={13}
+              style={{ color: starredMap.size > 0 ? 'var(--accent)' : undefined }}
+              fill={starredMap.size > 0 ? 'currentColor' : 'none'}
+            />
+            <span className="pd-topbar-btn-label">{tr('Избранные', 'Starred')}</span>
+            {starredMap.size > 0 ? (
+              <span
+                className="pd-badge gold num"
+                data-testid="topbar-starred-count"
+                style={{ fontSize: 10.5, padding: '0 5px', height: 16 }}
+              >
+                {fmtInt(starredMap.size)}
+              </span>
+            ) : null}
+          </button>
 
           <button
             type="button"
@@ -2004,6 +2305,74 @@ export const App: React.FC = () => {
                     />
                   </div>
                 </div>
+
+                {!isCashOnlyScope ? (
+                  <div className="form-row" data-testid="global-buyin-filter">
+                    <label>{tr('Бай-ин (USD)', 'Buy-in (USD)')}</label>
+                    <div style={{ display: 'flex', alignItems: 'center', gap: '8px' }}>
+                      <input
+                        type="number"
+                        min={0}
+                        step="any"
+                        className="pd-input sm"
+                        data-testid="global-buyin-min"
+                        aria-label={tr('Мин. бай-ин (USD)', 'Min buy-in (USD)')}
+                        placeholder={tr('от, $', 'min $')}
+                        value={buyinMinUsd}
+                        onChange={(e) => {
+                          setBuyinMinUsd(e.target.value);
+                          setOnlyUnknownBuyin(false);
+                        }}
+                        style={{ flex: 1, minWidth: 0 }}
+                      />
+                      <span style={{ color: 'var(--text-muted)' }}>–</span>
+                      <input
+                        type="number"
+                        min={0}
+                        step="any"
+                        className="pd-input sm"
+                        data-testid="global-buyin-max"
+                        aria-label={tr('Макс. бай-ин (USD)', 'Max buy-in (USD)')}
+                        placeholder={tr('до, $', 'max $')}
+                        value={buyinMaxUsd}
+                        onChange={(e) => {
+                          setBuyinMaxUsd(e.target.value);
+                          setOnlyUnknownBuyin(false);
+                        }}
+                        style={{ flex: 1, minWidth: 0 }}
+                      />
+                    </div>
+                    <div style={{ display: 'flex', flexWrap: 'wrap', gap: 4, marginTop: 6 }}>
+                      {BUYIN_QUICK_PRESETS.map((p) => {
+                        const isActive = p.unknown
+                          ? onlyUnknownBuyin
+                          : !onlyUnknownBuyin && buyinMinUsd === p.minUsd && buyinMaxUsd === p.maxUsd;
+                        return (
+                          <button
+                            key={p.key}
+                            type="button"
+                            className={`pd-btn xs ${isActive ? 'active' : ''}`}
+                            data-testid={`global-buyin-chip-${p.key}`}
+                            aria-pressed={isActive}
+                            onClick={() => {
+                              if (isActive) {
+                                setBuyinMinUsd('');
+                                setBuyinMaxUsd('');
+                                setOnlyUnknownBuyin(false);
+                              } else {
+                                setBuyinMinUsd(p.minUsd);
+                                setBuyinMaxUsd(p.maxUsd);
+                                setOnlyUnknownBuyin(p.unknown);
+                              }
+                            }}
+                          >
+                            {tr(p.ru, p.en)}
+                          </button>
+                        );
+                      })}
+                    </div>
+                  </div>
+                ) : null}
 
                 <div style={{ display: 'flex', justifyContent: 'flex-end' }}>
                   <button
@@ -2406,6 +2775,28 @@ export const App: React.FC = () => {
         onNotify={notify}
       />
 
+      {/* Global Persistent Starred Hands Modal */}
+      <StarredHandsModal
+        open={starredModalOpen}
+        onClose={() => setStarredModalOpen(false)}
+        dbKey={dbKey}
+        starredRev={starredRev}
+        currentSubject={subjectInfo}
+        bulochkaConnected={Boolean(bulochkaStatus?.connected)}
+        onOpenHand={(handUid, handList, previews, overrideTargetPlayerId) => {
+          setStarredModalOpen(false);
+          openHand(handUid, handList, previews, overrideTargetPlayerId);
+        }}
+        onUpdateStarNote={handleUpdateStarNote}
+        onUnstar={(uid) => handleToggleStar(uid)}
+        onClearAll={handleClearAllStars}
+        onSendToVychitka={(uids, spotLbl) => {
+          setStarredModalOpen(false);
+          openVychitkaTab(uids, spotLbl);
+        }}
+        onNotify={notify}
+      />
+
       {/* Global Dual Hand Viewer Modal (Список раздач + Текст + Стол) */}
       <HandViewerModal
         handUid={viewerHand?.uid ?? null}
@@ -2427,6 +2818,11 @@ export const App: React.FC = () => {
         bulochkaStatus={bulochkaStatus}
         onBulochkaChanged={() => void refreshBulochkaStatus(true)}
         onOpenVychitka={() => openVychitkaTab()}
+        starredMap={starredMap}
+        starredCount={starredMap.size}
+        onToggleStar={handleToggleStar}
+        onUpdateStarNote={handleUpdateStarNote}
+        onOpenStarredModal={() => setStarredModalOpen(true)}
         onNavigateHand={(uid) =>
           setViewerHand((prev) =>
             prev ? { ...prev, uid } : { uid, list: [uid] }

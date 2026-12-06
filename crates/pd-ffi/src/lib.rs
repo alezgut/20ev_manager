@@ -432,7 +432,7 @@ fn parse_optional_query(obj: &Value) -> Result<QueryFilter, String> {
     match obj.get("query").or_else(|| obj.get("filter")).filter(|v| !v.is_null()) {
         Some(v) => serde_json::from_value(v.clone()).map_err(|e| {
             format!(
-                "invalid query JSON: {e} (allowed keys: rooms, game_types ['Nlh'|'Plo4'|'Plo5'|'Plo6'|'ShortDeck'], game_formats, min_bb_units, max_bb_units, min_buyin_cents, max_buyin_cents, min_timestamp_utc, max_timestamp_utc, min_table_max, max_table_max, min_players, max_players, positions, stack_filters, allin_mode, exclude_walks, only_with_hole_cards, board_texture_all/any/none, hand_flags_all/none)"
+                "invalid query JSON: {e} (allowed keys: rooms, game_types ['Nlh'|'Plo4'|'Plo5'|'Plo6'|'ShortDeck'], game_formats, min_bb_units, max_bb_units, min_buyin_cents, max_buyin_cents, only_unknown_buyin, min_timestamp_utc, max_timestamp_utc, min_table_max, max_table_max, min_players, max_players, positions, stack_filters, allin_mode, exclude_walks, only_with_hole_cards, board_texture_all/any/none, hand_flags_all/none)"
             )
         }),
         None => Ok(QueryFilter::new()),
@@ -4080,7 +4080,9 @@ mod tests {
                 is_rit: false,
                 is_two_boards: false,
                 is_bomb_pot: false,
-                fixed_short_bb: false,
+                buyin_currency: pd_model::Currency::Chips,
+            buyin_known: false,
+            fixed_short_bb: false,
                 seats: vec![
                     RawSeat {
                         seat_no: 1,
@@ -4443,19 +4445,24 @@ mod tests {
         let cfg_s = cfg_path.display().to_string();
 
         unsafe {
-            // 1. Catalog before any custom stat: ONLY the 17 minimal core stats (no postflop/3bet slop)
+            // 1. Catalog before any custom stat: ONLY the 48 canonical built-in stats (zero legacy overlaps/slop)
             let cat0 = take_json(pd_stats_catalog_json(
                 req_str(serde_json::json!({ "config_path": cfg_s })).as_ptr(),
             ));
             assert_eq!(cat0["ok"], true, "catalog failed: {cat0}");
             assert_eq!(cat0["numeric_fields"].as_array().unwrap().len(), 82);
             let cat0_stats = cat0["stats"].as_array().unwrap();
-            assert_eq!(cat0_stats.len(), 17, "expected 17 minimal core stats, got {}", cat0_stats.len());
-            assert!(cat0_stats.iter().any(|s| s["id"] == "VPIP"));
-            for slop in ["CBET_FLOP", "PROBE_RIVER", "DONK_TURN", "THREEBET", "WTSD_ALL_FLOPS", "WSD_ALL"] {
+            assert_eq!(cat0_stats.len(), 48, "expected 48 canonical core stats, got {}", cat0_stats.len());
+            for expected in ["VPIP", "RFI_MP", "RFI_HU", "PROBE_RIVER", "FLOAT_RIVER", "COLD_CALL", "AFQ"] {
                 assert!(
-                    !cat0_stats.iter().any(|s| s["id"] == slop),
-                    "{slop} must NOT appear in pd_stats_catalog_json"
+                    cat0_stats.iter().any(|s| s["id"] == expected),
+                    "{expected} expected in pd_stats_catalog_json"
+                );
+            }
+            for removed in ["DONK_TURN", "RFI_UTG+2", "RFI_EP", "STEAL", "WTSD_ALL_FLOPS", "WSD_ALL"] {
+                assert!(
+                    !cat0_stats.iter().any(|s| s["id"] == removed),
+                    "{removed} must NOT appear in pd_stats_catalog_json"
                 );
             }
 

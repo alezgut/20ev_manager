@@ -604,9 +604,14 @@ fn compile_hand_options(
             }
             18 | 19 => {
                 // BBHiddenRight / BuyInHiddenRight
-                if opt.id == 19 {
-                    qf.max_buyin_cents = Some((v * 100.0).round() as i32);
-                    has_qf = true;
+                if opt.id == 19 && v.is_finite() {
+                    // H2N3 buy-in slider bound: limits tournaments only, cash hands pass. Not a
+                    // QueryFilter bound: since v5.0.65 any buy-in filter there keeps tournaments
+                    // only, which emptied every imported stat on cash databases.
+                    preds.push(Pred::or(vec![
+                        Pred::IsCash,
+                        Pred::cmp_field(NumericField::BuyinCents, CmpOp::Le, (v * 100.0).round()),
+                    ]));
                 }
             }
             20 => preds.push(Pred::cmp_field(NumericField::StraddleBb, CmpOp::Gt, 0.0)), // HasStraddle

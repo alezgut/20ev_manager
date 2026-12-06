@@ -31,7 +31,7 @@ pub use state::{
 
 use axum::http::{header, HeaderValue, Method, StatusCode};
 use axum::response::IntoResponse;
-use axum::routing::{delete, get, patch, post};
+use axum::routing::{delete, get, patch, post, put};
 use axum::Router;
 use std::net::SocketAddr;
 use std::path::PathBuf;
@@ -420,6 +420,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             post(handlers_db::backfill_tournaments),
         )
         .route(
+            "/databases/backfill-formats-buyins",
+            post(handlers_db::backfill_formats_buyins),
+        )
+        .route(
             "/databases/rebuild-summary",
             post(handlers_db::rebuild_database_summary),
         )
@@ -563,6 +567,24 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/stats/by-player", post(handlers_stats::stats_by_player))
         // Hand Viewer (H2N Plain + Visual Replayer + Optional Raw HH) & Batch Rail Previews
         .route("/hands/summaries", post(handlers_hands::batch_hand_summaries))
+        .route(
+            "/hands/starred/ids",
+            get(handlers_hands::list_starred_hand_ids),
+        )
+        .route(
+            "/hands/starred",
+            get(handlers_hands::list_starred_hands)
+                .delete(handlers_hands::clear_starred_hands),
+        )
+        .route(
+            "/hands/starred/raw",
+            post(handlers_hands::export_starred_hands_raw),
+        )
+        .route(
+            "/hands/{uid}/star",
+            put(handlers_hands::upsert_starred_hand)
+                .delete(handlers_hands::delete_starred_hand),
+        )
         .route("/hands/{uid}", get(handlers_hands::get_hand))
         .route(
             "/clipboard/image",
@@ -728,6 +750,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             post(handlers_research::query_pots_report_hand_uids),
         )
         .route(
+            "/research/pots-report/tournament-hands",
+            post(handlers_research::query_pots_report_tournament_hands),
+        )
+        .route(
             "/research/folders",
             get(handlers_research::list_research_folders)
                 .post(handlers_research::create_research_folder)
@@ -780,7 +806,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/antifraud/run", post(handlers_antifraud::run_antifraud))
         .route(
             "/antifraud/portrait/{player_id}",
-            get(handlers_antifraud::get_player_portrait),
+            get(handlers_antifraud::get_player_portrait)
+                .post(handlers_antifraud::post_player_portrait),
         )
         .route(
             "/antifraud/similarity",
@@ -1557,7 +1584,7 @@ Seat 3: VillainBB (big blind) collected ($1.00)
             .iter()
             .map(|g| g["cubes"].as_array().unwrap().len())
             .sum();
-        assert_eq!(total_cubes, 102);
+        assert_eq!(total_cubes, 94);
 
         let sim = http_request(
             addr,
@@ -10454,7 +10481,8 @@ Total pot $1.00 | Rake $0
         let inst1_json = inst1.json();
         assert_eq!(inst1_json["updated_existing"], false);
         assert_eq!(inst1_json["version"], 2);
-        assert_eq!(inst1_json["custom_stats_imported"], 1);
+        // Identical local custom stat is already present: reused safely without overwrite or `_2` duplication.
+        assert_eq!(inst1_json["custom_stats_imported"], 0);
         let installed_pid = inst1_json["popup_id"].as_i64().unwrap();
         assert_ne!(installed_pid, orig_popup_id);
         assert_eq!(inst1_json["popup_name"], "My Shared Popup (Catalog)");
@@ -10470,11 +10498,47 @@ Total pot $1.00 | Rake $0
             assert!(g.list_script_presets(None).unwrap().is_empty());
         }
 
+        // Modify local CUST_CATALOG_TEST before catalog update (`inst2`):
+        // update must preserve local CUST_CATALOG_TEST (Rename -> CUST_CATALOG_TEST_2) and rebind installed popup!
+        {
+            let mut g = state.global_config.lock().unwrap();
+            let modified_local = serde_json::json!({
+                "kind": "plain",
+                "plain": {
+                    "id": "CUST_CATALOG_TEST",
+                    "scope": "Turn",
+                    "action_kinds": ["bet"]
+                }
+            })
+            .to_string();
+            g.upsert_custom_stat("CUST_CATALOG_TEST", "User Edited Local", "custom", &modified_local)
+                .unwrap();
+        }
+
         // Second install updates the catalog popup in place without creating `(Catalog 2)`
+        // and without overwriting user's local CUST_CATALOG_TEST.
         let inst2 = http_request(addr, "POST", "/api/popups/catalog/pop_mock_01/install", None).await;
         assert_eq!(inst2.status, 200);
         assert_eq!(inst2.json()["updated_existing"], true);
         assert_eq!(inst2.json()["popup_id"], installed_pid);
+        {
+            let g = state.global_config.lock().unwrap();
+            let local_st = g.get_custom_stat("CUST_CATALOG_TEST").unwrap().unwrap();
+            assert!(local_st.spec_json.contains("\"Turn\""), "catalog update must preserve user's Turn stat");
+            let renamed_st = g.get_custom_stat("CUST_CATALOG_TEST_2").unwrap().unwrap();
+            assert!(
+                renamed_st.spec_json.contains("\"VPIP\"")
+                    && !renamed_st.spec_json.contains("\"Turn\""),
+                "catalog update must clone catalog VPIP expression stat to _2: {}",
+                renamed_st.spec_json
+            );
+            let upd_pop = g.get_popup(installed_pid).unwrap().unwrap();
+            assert!(
+                upd_pop.layout_json.contains("CUST_CATALOG_TEST_2"),
+                "updated catalog popup must point to CUST_CATALOG_TEST_2: {}",
+                upd_pop.layout_json
+            );
+        }
 
         // 7. Delete from catalog succeeds while local installed popup stays intact
         let del_res = http_request(addr, "DELETE", "/api/popups/catalog/pop_mock_01", None).await;
@@ -10687,6 +10751,471 @@ Total pot $1.00 | Rake $0
         assert_eq!(h2n_imp.len(), 1);
         assert_eq!(h2n_imp[0]["name"], "Shared Test Popup (4)");
         assert_eq!(h2n_imp[0]["action"], "renamed");
+
+        srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn v5064_portable_pack_full_conflict_detection_and_rename_remap() {
+        let tmp = TempDir::new("pd_srv_v5064_pack_conflicts");
+        let cfg = ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            initial_db: None,
+            ui_dist_dir: None,
+            ..Default::default()
+        };
+        let state = AppState::new_with_config_path(cfg, tmp.0.join("cfg.sqlite")).unwrap();
+        let orig_sb = crate::state::SizingBucketsConfig {
+            postflop_pot_edges: vec![25, 50, 100],
+            preflop_bb_edges: vec![2.0, 3.0, 5.0],
+        };
+        let orig_stat_spec = serde_json::json!({
+            "kind": "plain",
+            "plain": {
+                "id": "MY_STAT",
+                "scope": "Flop",
+                "is_pfa": true,
+                "action_kinds": ["bet"]
+            }
+        });
+        let orig_popup_id = {
+            let mut g = state.global_config.lock().unwrap();
+            g.upsert_custom_stat("MY_STAT", "My Original Stat", "custom", &orig_stat_spec.to_string())
+                .unwrap();
+            let mut pop = make_synthetic_popup("Conflict Pop");
+            pop.pages[0].cells.push(pd_h2n::starter_stat(0, 0, "MY_STAT", None));
+            let pid = g
+                .create_popup("Conflict Pop", "custom", &serde_json::to_string(&pop).unwrap(), "{}")
+                .unwrap()
+                .popup_id;
+            g.upsert_script_preset_in_folder(
+                "Preset One",
+                "compare_matrix",
+                "",
+                &serde_json::json!({ "stats": [{ "stat_id": "VPIP", "label": "VPIP" }] }).to_string(),
+                "Orig preset",
+                "",
+            )
+            .unwrap();
+            g.upsert_alias("Team Alpha", &serde_json::json!(["PlayerOld"]).to_string())
+                .unwrap();
+            g.set_setting(
+                pd_storage::SETTING_SIZING_BUCKETS,
+                &serde_json::to_string(&orig_sb).unwrap(),
+            )
+            .unwrap();
+            pid
+        };
+
+        let mut incoming_popup = make_synthetic_popup("Conflict Pop");
+        incoming_popup.pages[0]
+            .cells
+            .push(pd_h2n::starter_stat(0, 0, "MY_STAT", None));
+        let incoming_pack = serde_json::json!({
+            "format": crate::handlers_db::PORTABLE_PACK_FORMAT,
+            "app": "Bulochka-h5",
+            "exported_at": 1_750_000_000i64,
+            "pack_name": "Shared Incoming",
+            "popups": [{
+                "name": "Conflict Pop",
+                "source": "pack",
+                "theme_json": "{}",
+                "layout": incoming_popup,
+            }],
+            "custom_stats": [{
+                "stat_id": "MY_STAT",
+                "name": "My Incoming Stat",
+                "category": "custom",
+                "spec_json": serde_json::json!({
+                    "kind": "plain",
+                    "plain": {
+                        "id": "MY_STAT",
+                        "scope": "Turn",
+                        "is_pfa": true,
+                        "action_kinds": ["bet"]
+                    }
+                }).to_string(),
+            }],
+            "research_presets": [{
+                "name": "Preset One",
+                "kind": "compare_matrix",
+                "script_path": "",
+                "params_json": serde_json::json!({
+                    "stats": [
+                        { "stat_id": "MY_STAT", "label": "My Stat" },
+                        { "stat_id": "PFR", "label": "PFR" }
+                    ]
+                }).to_string(),
+                "description": "Incoming preset",
+                "folder": "",
+            }],
+            "aliases": [{
+                "name": "Team Alpha",
+                "members_json": serde_json::json!(["PlayerNew"]).to_string(),
+            }],
+            "sizing_buckets": {
+                "postflop_pot_edges": [33, 75],
+                "preflop_bb_edges": [2.5, 4.0],
+            }
+        });
+
+        let app = build_router(state.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // 1. dry_run catches all 5 categories without writing
+        let dry = http_request(
+            addr,
+            "POST",
+            "/api/config/import",
+            Some(&serde_json::json!({
+                "pack": incoming_pack,
+                "import_popups": true,
+                "import_custom_stats": true,
+                "import_sizing_buckets": true,
+                "import_research_presets": true,
+                "import_aliases": true,
+                "dry_run": true,
+            })),
+        )
+        .await;
+        assert_eq!(dry.status, 200);
+        let dj = dry.json();
+        assert_eq!(dj["total_conflicts"], 5, "dry_run: {dj}");
+        assert_eq!(dj["conflicting_popup_names"], serde_json::json!(["Conflict Pop"]));
+        assert_eq!(dj["conflicting_custom_stat_ids"], serde_json::json!(["MY_STAT"]));
+        assert_eq!(dj["conflicting_preset_names"], serde_json::json!(["Preset One"]));
+        assert_eq!(dj["conflicting_alias_names"], serde_json::json!(["Team Alpha"]));
+        assert_eq!(dj["sizing_buckets_conflict"], true);
+
+        // 2. Rename keeps all originals intact, remaps MY_STAT -> MY_STAT_2 in both custom stat & copied popup & preset!
+        let imp = http_request(
+            addr,
+            "POST",
+            "/api/config/import",
+            Some(&serde_json::json!({
+                "pack": incoming_pack,
+                "import_popups": true,
+                "import_custom_stats": true,
+                "import_sizing_buckets": true,
+                "import_research_presets": true,
+                "import_aliases": true,
+                "popup_conflict_policy": "rename",
+                "dry_run": false,
+            })),
+        )
+        .await;
+        assert_eq!(imp.status, 200);
+        let ij = imp.json();
+        assert_eq!(ij["popups_renamed"], 1);
+        assert_eq!(ij["custom_stats_renamed"], 1);
+        assert_eq!(ij["research_presets_renamed"], 1);
+        assert_eq!(ij["aliases_renamed"], 1);
+        assert_eq!(ij["sizing_buckets_updated"], false);
+        assert_eq!(ij["custom_stats_remapped"]["MY_STAT"], "MY_STAT_2");
+
+        {
+            let g = state.global_config.lock().unwrap();
+            let st1 = g.get_custom_stat("MY_STAT").unwrap().unwrap();
+            let st2 = g.get_custom_stat("MY_STAT_2").unwrap().unwrap();
+            assert!(st1.spec_json.contains("\"Flop\""), "existing stat must remain Flop");
+            assert!(st2.spec_json.contains("\"Turn\""), "remapped stat must hold Turn");
+            assert!(st2.spec_json.contains("MY_STAT_2"), "remapped spec id must update");
+
+            let orig_pop = g.get_popup(orig_popup_id).unwrap().unwrap();
+            let orig_layout: pd_h2n::ImportedPopup = serde_json::from_str(&orig_pop.layout_json).unwrap();
+            let copied_pop = g.get_popup_by_name("Conflict Pop (2)").unwrap().unwrap();
+            let copied_layout: pd_h2n::ImportedPopup = serde_json::from_str(&copied_pop.layout_json).unwrap();
+            assert!(matches!(
+                &orig_layout.pages[0].cells.last().unwrap().content,
+                pd_h2n::ImportedCellKind::BoundStat { stat_key, .. } if stat_key == "MY_STAT"
+            ));
+            assert!(matches!(
+                &copied_layout.pages[0].cells.last().unwrap().content,
+                pd_h2n::ImportedCellKind::BoundStat { stat_key, .. } if stat_key == "MY_STAT_2"
+            ));
+
+            let p1 = g.get_script_preset_by_name("Preset One").unwrap().unwrap();
+            let p2 = g.get_script_preset_by_name("Preset One (2)").unwrap().unwrap();
+            assert!(p1.params_json.contains("VPIP"));
+            assert!(p2.params_json.contains("MY_STAT_2"));
+
+            let a1 = g.get_alias_by_name("Team Alpha").unwrap().unwrap();
+            let a2 = g.get_alias_by_name("Team Alpha (2)").unwrap().unwrap();
+            assert!(a1.members_json.contains("PlayerOld"));
+            assert!(a2.members_json.contains("PlayerNew"));
+
+            let sb_raw = g.get_setting(pd_storage::SETTING_SIZING_BUCKETS).unwrap().unwrap();
+            assert!(sb_raw.contains("[25,50,100]"), "existing sizing buckets preserved: {sb_raw}");
+        }
+
+        srv_handle.abort();
+    }
+
+    #[tokio::test]
+    async fn v5064_auditor_fixes_dependent_rename_case_single_pass_and_expr_export() {
+        let dir = TempDir::new("v5064_auditor_fixes");
+        let cfg_path = dir.0.join("cfg.sqlite");
+        let state = AppState::new_with_config_path(
+            ServerConfig {
+                host: "127.0.0.1".into(),
+                port: 0,
+                initial_db: None,
+                ui_dist_dir: None,
+                default_h2n_config: dir.0.join("nonexistent_h2n_cfg"),
+                dll_path: None,
+            },
+            cfg_path,
+        )
+        .unwrap();
+
+        // Unit check single-pass formula rewriter: handles all ExprParser functions + $ + no double-rewrite
+        {
+            let mut remap = std::collections::HashMap::new();
+            remap.insert("my".to_string(), "my_2".to_string());
+            remap.insert("my-stat".to_string(), "my-stat_2".to_string());
+            remap.insert("$hero".to_string(), "$hero_2".to_string());
+            let out = crate::handlers_db::rewrite_formula_stat_refs(
+                "Cases(my-stat) + EVTotalNetBB(my-stat, flop) + Value(my) + $hero",
+                &remap,
+            );
+            assert_eq!(
+                out,
+                "Cases(my-stat_2) + EVTotalNetBB(my-stat_2, flop) + Value(my_2) + $hero_2"
+            );
+        }
+
+        // Seed local custom stats STAT_A (Flop), STAT_B (expression Value(STAT_A)), case-variant `my_stat`,
+        // an ExpressionStat popup (for single-popup auto-bundle test), and lowercase `"team alpha"` alias.
+        let expr_pop_id = {
+            let mut g = state.global_config.lock().unwrap();
+            g.upsert_custom_stat(
+                "STAT_A",
+                "Local Stat A",
+                "custom",
+                &serde_json::json!({
+                    "kind": "plain",
+                    "plain": { "id": "STAT_A", "scope": "Flop", "action_kinds": ["bet"] }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            g.upsert_custom_stat(
+                "STAT_B",
+                "Local Expr B",
+                "custom",
+                &serde_json::json!({
+                    "kind": "expression",
+                    "expression": { "id": "STAT_B", "formula": "Value(STAT_A)" }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            g.upsert_custom_stat(
+                "my_stat",
+                "Lowercase Custom",
+                "custom",
+                &serde_json::json!({
+                    "kind": "plain",
+                    "plain": { "id": "my_stat", "scope": "Flop", "action_kinds": ["call"] }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            g.upsert_alias("team alpha", r#"["OldA"]"#).unwrap();
+
+            let mut expr_pop = make_synthetic_popup("Expr Export Test");
+            expr_pop.pages[0].cells.push(pd_h2n::ImportedCell {
+                panel_idx: 0,
+                row: 0,
+                col: 1,
+                row_span: 1,
+                col_span: 1,
+                label: Some("ExprB".into()),
+                content: pd_h2n::ImportedCellKind::ExpressionStat {
+                    expression_id: -9001,
+                    expression_name: Some("ExprB".into()),
+                    formula: Some("Value(STAT_B) * 2".into()),
+                    dependency_filter_ids: Vec::new(),
+                    resolved: true,
+                },
+                style: Default::default(),
+                color_ranges_dependency_id: None,
+                assigned_popup_id: None,
+                display_options: None,
+            });
+            g.create_popup(
+                "Expr Export Test",
+                "custom",
+                &serde_json::to_string(&expr_pop).unwrap(),
+                "{}",
+            )
+            .unwrap()
+            .popup_id
+        };
+
+        let app = build_router(state.clone());
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv_handle = tokio::spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        // 1. Export single popup WITHOUT include_custom_stats -> ExpressionStat dependency chain STAT_B -> STAT_A must be auto-bundled!
+        let exp = http_request(
+            addr,
+            "POST",
+            "/api/config/export",
+            Some(&serde_json::json!({
+                "popup_ids": [expr_pop_id],
+                "include_all_popups": false,
+                "include_custom_stats": false,
+                "auto_include_popup_custom_stats": true,
+                "include_sizing_buckets": false,
+                "include_research_presets": false
+            })),
+        )
+        .await;
+        assert_eq!(exp.status, 200);
+        assert_eq!(exp.json()["custom_stats_count"], 2, "must auto-bundle STAT_B + transitive STAT_A: {}", exp.json());
+
+        // 2. Dry-run catches uppercase MY_STAT colliding case-insensitively with lowercase local `my_stat`
+        let dry_case = http_request(
+            addr,
+            "POST",
+            "/api/config/import",
+            Some(&serde_json::json!({
+                "dry_run": true,
+                "import_popups": false,
+                "import_custom_stats": true,
+                "import_sizing_buckets": false,
+                "import_research_presets": false,
+                "import_aliases": true,
+                "pack": {
+                    "format": crate::handlers_db::PORTABLE_PACK_FORMAT,
+                    "exported_at": 1_750_000_000i64,
+                    "custom_stats": [{
+                        "stat_id": "MY_STAT",
+                        "name": "Upper Case Variant",
+                        "category": "custom",
+                        "spec_json": serde_json::json!({
+                            "kind": "plain",
+                            "plain": { "id": "MY_STAT", "scope": "Turn", "action_kinds": ["bet"] }
+                        }).to_string()
+                    }],
+                    "aliases": [{
+                        "name": "Team Alpha",
+                        "members_json": r#"["NewA"]"#
+                    }]
+                }
+            })),
+        )
+        .await;
+        assert_eq!(dry_case.status, 200);
+        assert_eq!(dry_case.json()["conflicting_custom_stat_ids"], serde_json::json!(["MY_STAT"]));
+        assert_eq!(dry_case.json()["conflicting_alias_names"], serde_json::json!(["Team Alpha"]));
+
+        // 3. Overwrite case-variant alias `"Team Alpha"` against `"team alpha"` must keep EXACTLY 1 alias row
+        let ow_alias = http_request(
+            addr,
+            "POST",
+            "/api/config/import",
+            Some(&serde_json::json!({
+                "dry_run": false,
+                "popup_conflict_policy": "overwrite",
+                "import_popups": false,
+                "import_custom_stats": false,
+                "import_sizing_buckets": false,
+                "import_research_presets": false,
+                "import_aliases": true,
+                "pack": {
+                    "format": crate::handlers_db::PORTABLE_PACK_FORMAT,
+                    "exported_at": 1_750_000_000i64,
+                    "aliases": [{
+                        "name": "Team Alpha",
+                        "members_json": r#"["UpdatedOnly"]"#
+                    }]
+                }
+            })),
+        )
+        .await;
+        assert_eq!(ow_alias.status, 200);
+        {
+            let g = state.global_config.lock().unwrap();
+            let aliases = g.list_aliases().unwrap();
+            assert_eq!(aliases.len(), 1, "case-variant alias overwrite must NOT insert duplicate row: {aliases:?}");
+            assert!(aliases[0].members_json.contains("UpdatedOnly"));
+        }
+
+        // 4. Rename with dependent STAT_B appearing BEFORE conflicting STAT_A in pack:
+        //    STAT_A differs -> STAT_A_2, AND STAT_B (identical formula string "Value(STAT_A)") must clone -> STAT_B_2 ("Value(STAT_A_2)")!
+        let mut dep_pop = make_synthetic_popup("Dep Chain Popup");
+        dep_pop.pages[0]
+            .cells
+            .push(pd_h2n::starter_stat(0, 0, "STAT_B", None));
+        let ren_dep = http_request(
+            addr,
+            "POST",
+            "/api/config/import",
+            Some(&serde_json::json!({
+                "dry_run": false,
+                "popup_conflict_policy": "rename",
+                "import_popups": true,
+                "import_custom_stats": true,
+                "import_sizing_buckets": false,
+                "import_research_presets": false,
+                "import_aliases": false,
+                "pack": {
+                    "format": crate::handlers_db::PORTABLE_PACK_FORMAT,
+                    "exported_at": 1_750_000_000i64,
+                    "popups": [{
+                        "name": "Dep Chain Popup",
+                        "source": "pack",
+                        "theme_json": "{}",
+                        "layout": dep_pop
+                    }],
+                    "custom_stats": [
+                        {
+                            "stat_id": "STAT_B",
+                            "name": "Incoming Dependent B",
+                            "category": "custom",
+                            "spec_json": serde_json::json!({
+                                "kind": "expression",
+                                "expression": { "id": "STAT_B", "formula": "Value(STAT_A)" }
+                            }).to_string()
+                        },
+                        {
+                            "stat_id": "STAT_A",
+                            "name": "Incoming Differs A",
+                            "category": "custom",
+                            "spec_json": serde_json::json!({
+                                "kind": "plain",
+                                "plain": { "id": "STAT_A", "scope": "Turn", "action_kinds": ["bet"] }
+                            }).to_string()
+                        }
+                    ]
+                }
+            })),
+        )
+        .await;
+        assert_eq!(ren_dep.status, 200);
+        let rj = ren_dep.json();
+        assert_eq!(rj["custom_stats_renamed"], 2, "both STAT_A and dependent STAT_B must rename: {rj}");
+        assert_eq!(rj["custom_stats_remapped"]["STAT_A"], "STAT_A_2");
+        assert_eq!(rj["custom_stats_remapped"]["STAT_B"], "STAT_B_2");
+        {
+            let g = state.global_config.lock().unwrap();
+            let orig_b = g.get_custom_stat("STAT_B").unwrap().unwrap();
+            assert!(orig_b.spec_json.contains("Value(STAT_A)"), "local STAT_B preserved");
+            let cloned_b = g.get_custom_stat("STAT_B_2").unwrap().unwrap();
+            assert!(cloned_b.spec_json.contains("Value(STAT_A_2)"), "STAT_B_2 must reference STAT_A_2: {}", cloned_b.spec_json);
+            let p_dep = g.get_popup_by_name("Dep Chain Popup").unwrap().unwrap();
+            assert!(p_dep.layout_json.contains("STAT_B_2"), "popup cell must rewrite STAT_B -> STAT_B_2");
+        }
 
         srv_handle.abort();
     }
@@ -12817,7 +13346,7 @@ Total pot $1.00 | Rake $0.00
         assert_eq!(
             stats.len(),
             pd_stats::CORE_BUILTIN_STAT_IDS.len() + 1,
-            "public /api/stats/catalog must expose ONLY the 17 minimal core stats + custom stats"
+            "public /api/stats/catalog must expose ONLY the 48 canonical built-in stats + custom stats"
         );
         for core_expected in pd_stats::CORE_BUILTIN_STAT_IDS {
             assert!(
@@ -12828,23 +13357,14 @@ Total pot $1.00 | Rake $0.00
         assert!(has_id("CUSTOM_EXPLOIT_STAT"), "expected custom stat in GET /api/stats/catalog");
 
         for excluded in [
-            "PROBE_RIVER",
-            "PROBE_TURN",
             "DONK_TURN",
             "DONK_RIVER",
-            "DONK_FLOP",
-            "CBET_FLOP",
-            "CBET_RIVER",
-            "FOLD_TO_CBET_FLOP",
-            "FOLD_TO_CBET_TURN",
-            "FOLD_TO_CBET_RIVER",
-            "THREEBET",
-            "FOURBET",
             "WTSD_ALL_FLOPS",
             "WSD_ALL",
             "VPIP_H2N",
             "LIMP_H2N",
             "RFI_EP",
+            "RFI_UTG+2",
             "STEAL",
             "BET_FLOP",
             "FOLD_TO_RAISE_FLOP",
@@ -13138,7 +13658,9 @@ Total pot 200 | Rake 0
                     is_rit: false,
                     is_two_boards: false,
                     is_bomb_pot: false,
-                    fixed_short_bb: false,
+                    buyin_currency: pd_model::Currency::Chips,
+            buyin_known: false,
+            fixed_short_bb: false,
                     seats: vec![
                         pd_model::RawSeat {
                             seat_no: 1,
@@ -13361,7 +13883,7 @@ Seat 3: VillBB (big blind) folded on the River
             assert_eq!(rw.delete_bulochka_sent_hands_for_upload("err_up_1").unwrap(), 1);
         }
 
-        // Verify legacy 2-page starter popup auto-upgrades to clean 1-page Starter Demo (17 core stats, NO postflop slop)
+        // Verify legacy 2-page starter popup auto-upgrades to clean 2-page Starter Demo (48 core stats, no legacy overlaps)
         let pops = http_request(addr, "GET", "/api/popups", None).await;
         assert_eq!(pops.status, 200);
         let starter_id = pops.json()["popups"][0]["popup_id"].as_i64().unwrap();
@@ -13370,15 +13892,22 @@ Seat 3: VillBB (big blind) folded on the River
         let pop_j = pop_detail.json();
         assert_eq!(pop_j["name"], "Starter Demo (NLH)");
         let pages = pop_j["pages"].as_array().unwrap();
-        assert_eq!(pages.len(), 1);
-        assert_eq!(pages[0]["id"], "starter_overview");
+        assert_eq!(pages.len(), 2);
+        assert_eq!(pages[0]["id"], "starter_preflop");
+        assert_eq!(pages[1]["id"], "starter_postflop");
         let p0_cells = pages[0]["cells"].as_array().unwrap().clone();
+        let p1_cells = pages[1]["cells"].as_array().unwrap().clone();
         assert!(p0_cells.iter().any(|c| c["stat_id"] == "RFI_UTG+1"));
-        assert!(p0_cells.iter().any(|c| c["stat_id"] == "RFI_UTG+2"));
-        for removed in ["DONK_TURN", "PROBE_RIVER", "THREEBET", "CBET_FLOP"] {
+        assert!(p0_cells.iter().any(|c| c["stat_id"] == "RFI_MP"));
+        assert!(p0_cells.iter().any(|c| c["stat_id"] == "RFI_HU"));
+        assert!(p1_cells.iter().any(|c| c["stat_id"] == "CBET_FLOP"));
+        assert!(p1_cells.iter().any(|c| c["stat_id"] == "PROBE_RIVER"));
+        assert!(p1_cells.iter().any(|c| c["stat_id"] == "FLOAT_RIVER"));
+        for removed in ["DONK_TURN", "RFI_UTG+2", "RFI_EP", "STEAL"] {
             assert!(
-                !p0_cells.iter().any(|c| c["stat_id"] == removed),
-                "starter demo must NOT include {removed}"
+                !p0_cells.iter().any(|c| c["stat_id"] == removed)
+                    && !p1_cells.iter().any(|c| c["stat_id"] == removed),
+                "starter demo must NOT include legacy stat {removed}"
             );
         }
 
@@ -14083,5 +14612,504 @@ Seat 6: Hero (cutoff) collected ($11.50)
         // H4 (BB check) vs H11 (BB donk bet!) -> opps=2 (H4+H11), actions=1 (H11)!
         let r_donk = &res[&c_donk.stat_id];
         assert_eq!((r_donk.actions, r_donk.opps), (1, 2), "No-hero flop donk filter must see H4+H11 opps and H11 action: {r_donk:?}");
+    }
+
+    #[tokio::test]
+    async fn e2e_v5065_backfill_formats_buyins_usd_filter_and_tournament_hands() {
+        let tmp = TempDir::new("v5065_e2e");
+        let cfg_path = tmp.0.join("global_config.sqlite");
+        let db_path = tmp.0.join("tourneys.pddb");
+
+        let hh_sat = "\
+Poker Hand #TM9911001: Tournament #55001, MEGA to $525 Bounty Hunters Hold'em No Limit - Level1(50/100) - 2026/06/01 10:00:00
+Table '55001 1' 6-max Seat #1 is the button
+Seat 1: Hero (10000 in chips)
+Seat 2: Villain (10000 in chips)
+Hero: posts small blind 50
+Villain: posts big blind 100
+*** HOLE CARDS ***
+Dealt to Hero [As Kd]
+Hero: folds
+Uncalled bet (50) returned to Villain
+Villain collected 100 from pot
+*** SUMMARY ***
+Total pot 100 | Rake 0
+";
+        let hh_cny = "\
+Poker Hand #TM9911002: Tournament #55002, Zodiac Bounty \u{00A5}108 Hold'em No Limit - Level1(50/100) - 2026/06/01 11:00:00
+Table '55002 1' 6-max Seat #1 is the button
+Seat 1: Hero (10000 in chips)
+Seat 2: Villain (10000 in chips)
+Hero: posts small blind 50
+Villain: posts big blind 100
+*** HOLE CARDS ***
+Dealt to Hero [Ah Qh]
+Hero: folds
+Uncalled bet (50) returned to Villain
+Villain collected 100 from pot
+*** SUMMARY ***
+Total pot 100 | Rake 0
+";
+        let hh_flip = "\
+Poker Hand #TM9911003: Tournament #55003, Daily $100,000 #ThanksGG Flipout Hold'em No Limit - Level1(50/100) - 2026/06/01 12:00:00
+Table '55003 1' 6-max Seat #1 is the button
+Seat 1: Hero (10000 in chips)
+Seat 2: Villain (10000 in chips)
+Hero: posts small blind 50
+Villain: posts big blind 100
+*** HOLE CARDS ***
+Dealt to Hero [Ks Qs]
+Hero: folds
+Uncalled bet (50) returned to Villain
+Villain collected 100 from pot
+*** SUMMARY ***
+Total pot 100 | Rake 0
+";
+
+        let mut ch_sat = pd_model::canonicalize_and_verify(
+            pd_parsers::parse_hand_auto(hh_sat).unwrap(),
+            1,
+            1,
+        )
+        .unwrap();
+        // Simulate pre-v5.0.65 bogus Pko + $525 classification
+        ch_sat.hand_rec.format = pd_model::GameFormat::Pko as u8;
+        ch_sat.hand_rec.buyin_cents = 52500;
+        ch_sat.hand_rec.buyin_currency = pd_model::Currency::Usd as u8;
+        ch_sat.hand_rec.flags |= pd_model::hand_flags::HAS_PKO | pd_model::hand_flags::BUYIN_KNOWN;
+
+        let ch_cny1 = pd_model::canonicalize_and_verify(
+            pd_parsers::parse_hand_auto(hh_cny).unwrap(),
+            2,
+            1,
+        )
+        .unwrap();
+        let mut ch_cny2 = pd_model::canonicalize_and_verify(
+            pd_parsers::parse_hand_auto(&hh_cny.replace("TM9911002", "TM9911004").replace("11:00:00", "11:05:00")).unwrap(),
+            3,
+            1,
+        )
+        .unwrap();
+        ch_cny2.hand_rec.bb_units = 200 * pd_model::UNIT_SCALE;
+
+        let ch_flip = pd_model::canonicalize_and_verify(
+            pd_parsers::parse_hand_auto(hh_flip).unwrap(),
+            4,
+            1,
+        )
+        .unwrap();
+
+        {
+            let mut db = pd_storage::Database::open_or_create(&db_path).unwrap();
+            db.ingest_hands("v5065.txt", vec![ch_sat, ch_cny1, ch_cny2, ch_flip], vec![])
+                .unwrap();
+        }
+
+        let (addr, _srv) = spawn_test_server(None, cfg_path).await;
+        let open_db = http_request(
+            addr,
+            "POST",
+            "/api/databases",
+            Some(&serde_json::json!({
+                "path": db_path,
+                "create_if_missing": false,
+                "activate": true
+            })),
+        )
+        .await;
+        assert_eq!(open_db.status, 200);
+
+        // 1. Backfill formats & buy-ins clears bogus $525 PKO on MEGA satellite
+        let bf = http_request(addr, "POST", "/api/databases/backfill-formats-buyins", None).await;
+        assert_eq!(bf.status, 200);
+        let bf_j = bf.json();
+        assert_eq!(bf_j["ok"], true);
+        assert!(bf_j["hands_updated"].as_u64().unwrap() >= 1);
+
+        let players_resp = http_request(addr, "GET", "/api/players?q=Hero", None).await;
+        assert_eq!(players_resp.status, 200);
+        let hero_pid = players_resp.json()["players"][0]["player_id"].as_u64().unwrap();
+
+        // 2. USD buy-in filter $11-$33 matches ONLY CNY ¥108 ($15 USD) = 2 hands
+        let rep_mid = http_request(
+            addr,
+            "POST",
+            "/api/research/pots-report",
+            Some(&serde_json::json!({
+                "subject": { "kind": "player", "player_id": hero_pid },
+                "filter": { "min_buyin_cents": 1100, "max_buyin_cents": 3300 }
+            })),
+        )
+        .await;
+        assert_eq!(rep_mid.status, 200);
+        let mid_j = rep_mid.json();
+        assert_eq!(mid_j["report"]["matched_hands"], 2);
+        let tourneys = mid_j["report"]["mtt_entries"]["tournaments"].as_array().unwrap();
+        assert_eq!(tourneys.len(), 1);
+        let t_row = &tourneys[0];
+        assert_eq!(t_row["buyin_currency"], "CNY");
+        assert_eq!(t_row["buyin_cents"], 10800);
+        assert_eq!(t_row["buyin_usd_cents"], 1500);
+        assert_eq!(t_row["title"], "Zodiac Bounty \u{00A5}108");
+        let th_str = t_row["tournament_hash"].as_str().unwrap().to_string();
+
+        // 3. Unknown buy-in filter matches ONLY the reclassified Satellite
+        let rep_unk = http_request(
+            addr,
+            "POST",
+            "/api/research/pots-report",
+            Some(&serde_json::json!({
+                "subject": { "kind": "player", "player_id": hero_pid },
+                "filter": { "only_unknown_buyin": true }
+            })),
+        )
+        .await;
+        assert_eq!(rep_unk.status, 200);
+        let unk_j = rep_unk.json();
+        assert_eq!(unk_j["report"]["matched_hands"], 1);
+
+        // 4. Freeroll filter ($0..$0) matches ONLY Flipout ($0), NOT unknown satellite
+        let rep_free = http_request(
+            addr,
+            "POST",
+            "/api/research/pots-report",
+            Some(&serde_json::json!({
+                "subject": { "kind": "player", "player_id": hero_pid },
+                "filter": { "min_buyin_cents": 0, "max_buyin_cents": 0 }
+            })),
+        )
+        .await;
+        assert_eq!(rep_free.status, 200);
+        assert_eq!(rep_free.json()["report"]["matched_hands"], 1);
+
+        // 5. Tournament chronological hands endpoint + HandDetail buy-in metadata
+        let th_resp = http_request(
+            addr,
+            "POST",
+            "/api/research/pots-report/tournament-hands",
+            Some(&serde_json::json!({
+                "subject": { "kind": "player", "player_id": hero_pid },
+                "room_id": t_row["room_id"],
+                "tournament_hash": th_str,
+                "limit": 100
+            })),
+        )
+        .await;
+        assert_eq!(th_resp.status, 200);
+        let th_j = th_resp.json();
+        assert_eq!(th_j["total"], 2);
+        let cny_uid = th_j["hands"][0]["hand_uid"].as_u64().unwrap();
+        assert_eq!(th_j["hands"][0]["buyin_currency"], "CNY");
+
+        let hd = http_request(addr, "GET", &format!("/api/hands/{cny_uid}"), None).await;
+        assert_eq!(hd.status, 200);
+        let hd_j = hd.json();
+        assert_eq!(hd_j["buyin_currency"], "cny");
+        assert_eq!(hd_j["buyin_currency_symbol"], "¥");
+        assert_eq!(hd_j["buyin_cents"], 10800);
+        assert_eq!(hd_j["buyin_usd_cents"], 1500);
+        assert_eq!(hd_j["buyin_known"], true);
+    }
+
+    #[tokio::test]
+    async fn e2e_v5065_starred_hands_persistence_notes_and_export() {
+        let tmp = TempDir::new("v5065_starred_e2e");
+        let cfg_path = tmp.0.join("global_config.sqlite");
+        let db_path = tmp.0.join("starred.pddb");
+
+        let hh1 = "\
+Poker Hand #TM770001: Tournament #7701, Bounty Hunters $10.80 Hold'em No Limit - Level1(50/100) - 2026/06/02 12:00:00
+Table '7701 1' 6-max Seat #1 is the button
+Seat 1: Hero (10000 in chips)
+Seat 2: Villain (10000 in chips)
+Hero: posts small blind 50
+Villain: posts big blind 100
+*** HOLE CARDS ***
+Dealt to Hero [As Ks]
+Hero: raises 150 to 250
+Villain: folds
+Uncalled bet (150) returned to Hero
+Hero collected 200 from pot
+*** SUMMARY ***
+Total pot 200 | Rake 0
+";
+        let hh2 = "\
+Poker Hand #TM770002: Tournament #7701, Bounty Hunters $10.80 Hold'em No Limit - Level1(50/100) - 2026/06/02 12:05:00
+Table '7701 1' 6-max Seat #2 is the button
+Seat 1: Hero (10100 in chips)
+Seat 2: Villain (9900 in chips)
+Villain: posts small blind 50
+Hero: posts big blind 100
+*** HOLE CARDS ***
+Dealt to Hero [7c 2d]
+Villain: folds
+Uncalled bet (50) returned to Hero
+Hero collected 100 from pot
+*** SUMMARY ***
+Total pot 100 | Rake 0
+";
+        let ch1 =
+            pd_model::canonicalize_and_verify(pd_parsers::parse_hand_auto(hh1).unwrap(), 1, 1)
+                .unwrap();
+        let ch2 =
+            pd_model::canonicalize_and_verify(pd_parsers::parse_hand_auto(hh2).unwrap(), 2, 1)
+                .unwrap();
+
+        let (uid1, uid2, hero_pid) = {
+            let mut db = pd_storage::Database::open_or_create(&db_path).unwrap();
+            let rep = db
+                .ingest_hands("starred.txt", vec![ch1, ch2], vec![])
+                .unwrap();
+            assert_eq!(rep.hands_inserted, 2);
+            let h1 = rep.first_hand_uid.unwrap();
+            let h2 = rep.last_hand_uid.unwrap();
+            let pid = db
+                .list_players(None, Some("Hero"), 10, 0)
+                .unwrap()
+                .into_iter()
+                .find(|p| p.name == "Hero")
+                .unwrap()
+                .player_id;
+            (h1, h2, pid)
+        };
+
+        {
+            let (addr, _srv) = spawn_test_server(None, cfg_path.clone()).await;
+            let open_db = http_request(
+                addr,
+                "POST",
+                "/api/databases",
+                Some(&serde_json::json!({
+                    "path": db_path,
+                    "create_if_missing": false,
+                    "activate": true
+                })),
+            )
+            .await;
+            assert_eq!(open_db.status, 200);
+
+            // Empty initially
+            let ids0 = http_request(addr, "GET", "/api/hands/starred/ids", None).await;
+            assert_eq!(ids0.status, 200);
+            assert_eq!(ids0.json()["count"], 0);
+
+            // 404 on unknown hand_uid
+            let missing = http_request(
+                addr,
+                "PUT",
+                "/api/hands/999999/star",
+                Some(&serde_json::json!({ "note": "nope" })),
+            )
+            .await;
+            assert_eq!(missing.status, 404);
+
+            // Star uid1 with target_player_id + note
+            let s1 = http_request(
+                addr,
+                "PUT",
+                &format!("/api/hands/{uid1}/star"),
+                Some(&serde_json::json!({
+                    "target_player_id": hero_pid,
+                    "note": "Check 3bet sizing"
+                })),
+            )
+            .await;
+            assert_eq!(s1.status, 200);
+            assert_eq!(s1.json()["total_starred"], 1);
+            assert_eq!(s1.json()["bookmark"]["note"], "Check 3bet sizing");
+
+            // Re-upsert without `note` preserves note
+            let s1_pres = http_request(
+                addr,
+                "PUT",
+                &format!("/api/hands/{uid1}/star"),
+                Some(&serde_json::json!({ "target_player_id": hero_pid })),
+            )
+            .await;
+            assert_eq!(s1_pres.status, 200);
+            assert_eq!(s1_pres.json()["bookmark"]["note"], "Check 3bet sizing");
+
+            // Update note + star uid2
+            let s1_upd = http_request(
+                addr,
+                "PUT",
+                &format!("/api/hands/{uid1}/star"),
+                Some(&serde_json::json!({ "note": "Updated 3bet spot" })),
+            )
+            .await;
+            assert_eq!(s1_upd.status, 200);
+            assert_eq!(s1_upd.json()["bookmark"]["note"], "Updated 3bet spot");
+
+            let s2 = http_request(
+                addr,
+                "PUT",
+                &format!("/api/hands/{uid2}/star"),
+                Some(&serde_json::json!({ "target_player_id": hero_pid })),
+            )
+            .await;
+            assert_eq!(s2.status, 200);
+            assert_eq!(s2.json()["total_starred"], 2);
+
+            // List full starred items
+            let list = http_request(addr, "GET", "/api/hands/starred?limit=100&offset=0", None).await;
+            assert_eq!(list.status, 200);
+            let lj = list.json();
+            assert_eq!(lj["total"], 2);
+            assert_eq!(lj["stale_count"], 0);
+            let items = lj["items"].as_array().unwrap();
+            assert_eq!(items.len(), 2);
+            let it1 = items.iter().find(|x| x["hand_uid"] == uid1).unwrap();
+            assert_eq!(it1["note"], "Updated 3bet spot");
+            assert_eq!(it1["format"], "pko");
+            assert_eq!(it1["buyin_known"], true);
+            assert_eq!(it1["buyin_cents"], 1080);
+
+            // Export raw HH for starred hands
+            let raw_exp = http_request(
+                addr,
+                "POST",
+                "/api/hands/starred/raw",
+                Some(&serde_json::json!({ "hand_uids": [uid1] })),
+            )
+            .await;
+            assert_eq!(raw_exp.status, 200);
+            let rj = raw_exp.json();
+            assert_eq!(rj["count"], 1);
+            assert_eq!(rj["missing"], 0);
+            assert!(rj["text"].as_str().unwrap().contains("TM770001"));
+        }
+
+        // Reopen fresh server against the exact same .pddb -> verify persistence across restart
+        {
+            let (addr2, _srv2) = spawn_test_server(None, cfg_path).await;
+            let open_db2 = http_request(
+                addr2,
+                "POST",
+                "/api/databases",
+                Some(&serde_json::json!({
+                    "path": db_path,
+                    "create_if_missing": false,
+                    "activate": true
+                })),
+            )
+            .await;
+            assert_eq!(open_db2.status, 200);
+
+            let ids2 = http_request(addr2, "GET", "/api/hands/starred/ids", None).await;
+            assert_eq!(ids2.status, 200);
+            assert_eq!(ids2.json()["count"], 2);
+
+            let list2 = http_request(addr2, "GET", "/api/hands/starred", None).await;
+            assert_eq!(list2.status, 200);
+            let items2 = list2.json()["items"].as_array().unwrap().clone();
+            let it1_reopened = items2.iter().find(|x| x["hand_uid"] == uid1).unwrap();
+            assert_eq!(it1_reopened["note"], "Updated 3bet spot");
+
+            // Delete one, then clear remaining
+            let d1 = http_request(addr2, "DELETE", &format!("/api/hands/{uid1}/star"), None).await;
+            assert_eq!(d1.status, 200);
+            assert_eq!(d1.json()["removed"], true);
+            assert_eq!(d1.json()["total_starred"], 1);
+
+            let clr = http_request(addr2, "DELETE", "/api/hands/starred", None).await;
+            assert_eq!(clr.status, 200);
+            assert_eq!(clr.json()["removed"], 1);
+            assert_eq!(clr.json()["total_starred"], 0);
+        }
+    }
+
+    #[tokio::test]
+    async fn e2e_v5065_pool_graph_only_unknown_buyin_unthinned() {
+        let tmp = TempDir::new("v5065_pool_unk_graph");
+        let cfg_path = tmp.0.join("global_config.sqlite");
+        let db_path = tmp.0.join("pool_unk.pddb");
+
+        let mk_hh = |hid: u32, min_offset: u32, title: &str| -> String {
+            let hh = min_offset / 60;
+            let mm = min_offset % 60;
+            format!(
+                "Poker Hand #TM{hid}: Tournament #66001, {title} Hold'em No Limit - Level1(50/100) - 2026/06/03 {hh:02}:{mm:02}:00\n\
+                 Table '66001 1' 6-max Seat #1 is the button\n\
+                 Seat 1: Hero (10000 in chips)\n\
+                 Seat 2: Villain (10000 in chips)\n\
+                 Hero: posts small blind 50\n\
+                 Villain: posts big blind 100\n\
+                 *** HOLE CARDS ***\n\
+                 Dealt to Hero [As Kd]\n\
+                 Hero: raises 150 to 250\n\
+                 Villain: folds\n\
+                 Uncalled bet (150) returned to Hero\n\
+                 Hero collected 200 from pot\n\
+                 *** SUMMARY ***\n\
+                 Total pot 200 | Rake 0\n"
+            )
+        };
+
+        let mut hands = Vec::with_capacity(510);
+        for i in 0..500u32 {
+            let raw = pd_parsers::parse_hand_auto(&mk_hh(10000 + i, i % 600, "$10+$1")).unwrap();
+            hands.push(pd_model::canonicalize_and_verify(raw, 1, i + 1).unwrap());
+        }
+        for i in 0..5u32 {
+            let raw = pd_parsers::parse_hand_auto(&mk_hh(20000 + i, 700 + i, "Private Event"))
+                .unwrap();
+            hands.push(pd_model::canonicalize_and_verify(raw, 1, 501 + i).unwrap());
+        }
+
+        {
+            let mut db = pd_storage::Database::open_or_create(&db_path).unwrap();
+            db.ingest_hands("mixed_pool.txt", hands, vec![]).unwrap();
+        }
+
+        let (addr, _srv) = spawn_test_server(None, cfg_path).await;
+        let open_db = http_request(
+            addr,
+            "POST",
+            "/api/databases",
+            Some(&serde_json::json!({
+                "path": db_path,
+                "create_if_missing": false,
+                "activate": true
+            })),
+        )
+        .await;
+        assert_eq!(open_db.status, 200);
+
+        let hero_pid = http_request(addr, "GET", "/api/players?q=Hero", None).await.json()["players"][0]["player_id"]
+            .as_u64()
+            .unwrap();
+
+        let gr_player = http_request(
+            addr,
+            "POST",
+            "/api/players/graph",
+            Some(&serde_json::json!({
+                "subject": { "kind": "player", "player_id": hero_pid },
+                "filter": { "only_unknown_buyin": true },
+                "max_points": 100
+            })),
+        )
+        .await;
+        assert_eq!(gr_player.status, 200);
+        assert_eq!(gr_player.json()["total_hands"], 5);
+        assert_eq!(gr_player.json()["points"].as_array().unwrap().len(), 6);
+
+        // Pool graph with `only_unknown_buyin: true` sees 5 unique hands (10 player-seats) -> 6 points (`0..=5`, must NOT thin using all 505 hands!)
+        let gr_pool = http_request(
+            addr,
+            "POST",
+            "/api/players/graph",
+            Some(&serde_json::json!({
+                "subject": { "kind": "all" },
+                "filter": { "only_unknown_buyin": true },
+                "max_points": 40
+            })),
+        )
+        .await;
+        assert_eq!(gr_pool.status, 200);
+        let pj = gr_pool.json();
+        assert_eq!(pj["total_hands"], 5);
+        assert_eq!(pj["seat_hands"], 10);
+        assert_eq!(pj["points"].as_array().unwrap().len(), 6);
     }
 }

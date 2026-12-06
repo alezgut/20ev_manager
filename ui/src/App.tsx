@@ -1266,7 +1266,10 @@ export const App: React.FC = () => {
     if (formatFilter === 'all_mtt') {
       f.game_formats = mttFamilyFormats.map((gf) => gf.game_format as GameFormat);
     } else if (formatFilter === 'cash_6max') {
-      f.game_formats = ['cash'];
+      // Regular cash plus fast-fold (Winamax Escape), both 6-max only.
+      f.game_formats = dbGameFormats.some((gf) => gf.game_format === 'snap_zoom')
+        ? ['cash', 'snap_zoom' as GameFormat]
+        : ['cash'];
       f.min_table_max = 6;
       f.max_table_max = 6;
     } else if (formatFilter) {
@@ -1312,6 +1315,7 @@ export const App: React.FC = () => {
     gameFilter,
     formatFilter,
     mttFamilyFormats,
+    dbGameFormats,
     dateRange,
     dateRangeStampMs,
     allinMode,

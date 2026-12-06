@@ -912,6 +912,8 @@ pub struct DynPanelDto {
 pub struct DynSeatDto {
     /// Name as in the hand history (`Incognito 4-riHp`), to match the overlay's seats.
     pub name: String,
+    /// Physical seat number (replayer matches seats by it).
+    pub seat_no: u8,
     pub position: String,
     pub folded: bool,
     pub panels: Vec<DynPanelDto>,
@@ -1071,10 +1073,23 @@ pub async fn hud_dynamic(
         Err(reason) => return Ok(Json(DynTableResponse::inactive(reason))),
     };
 
+    let seats = evaluate_seats(&state, &p).await;
+    Ok(Json(DynTableResponse {
+        active: true,
+        reason: None,
+        hand_id: Some(p.hand_id),
+        street: p.street,
+        finished: p.finished,
+        seats,
+    }))
+}
+
+/// Values + visible tables for every prepared seat (seats without stats are left out).
+async fn evaluate_seats(state: &Arc<AppState>, p: &Prepared) -> Vec<DynSeatDto> {
     let mut seats = Vec::new();
     for s in &p.seats {
         let Some(pid) = s.player_id else { continue };
-        let Some(values) = player_values(&state, &p.model, pid).await else { continue };
+        let Some(values) = player_values(state, &p.model, pid).await else { continue };
         let ctx = SeatCtx {
             position: s.position,
             hero_position: p.hero_position,
@@ -1087,27 +1102,21 @@ pub async fn hud_dynamic(
             hits: &s.hits,
             values: &values,
         };
-        let model = p.model.clone();
-        let panels = visible_panels(&model, &ctx);
+        let panels = visible_panels(&p.model, &ctx);
         seats.push(DynSeatDto {
             name: s.name.clone(),
+            seat_no: s.seat_no,
             position: position_name(s.position).to_string(),
             folded: s.folded,
             panels,
         });
     }
-    Ok(Json(DynTableResponse {
-        active: true,
-        reason: None,
-        hand_id: Some(p.hand_id),
-        street: p.street,
-        finished: p.finished,
-        seats,
-    }))
+    seats
 }
 
 struct PreparedSeat {
     name: String,
+    seat_no: u8,
     player_id: Option<u64>,
     position: Position,
     ip_postflop: Option<bool>,
@@ -1175,6 +1184,43 @@ fn prepare(
         .max()
         .unwrap_or(0);
 
+    let hero_idx = hero_name
+        .as_deref()
+        .and_then(|h| ch.players.iter().position(|p| p.player_name == h));
+    let db_arc = state.active_db().ok().map(|(_, db)| db);
+    let db_guard = db_arc.as_ref().and_then(|d| d.read().ok());
+    let resolve = |_seat_no: u8, name: &str| -> Option<u64> {
+        if is_anonymous_name(name) {
+            return None;
+        }
+        db_guard
+            .as_ref()
+            .and_then(|db| db.resolve_player_id(Room::Winamax, name).ok().flatten())
+    };
+    Ok(Ok(prepared_from_canonical(
+        &ch,
+        model,
+        &hits,
+        hero_idx,
+        &resolve,
+        hand.hand_id.clone(),
+        street,
+        hand.finished,
+    )))
+}
+
+/// Seat context (positions, in-position flags, folds, situation hits) of a canonical hand.
+#[allow(clippy::too_many_arguments)]
+fn prepared_from_canonical(
+    ch: &CanonicalHand,
+    model: Arc<DynModel>,
+    hits: &[HashSet<i32>],
+    hero_idx: Option<usize>,
+    resolve: &dyn Fn(u8, &str) -> Option<u64>,
+    hand_id: String,
+    street: usize,
+    finished: bool,
+) -> Prepared {
     // Acting order by seat: postflop clockwise from the button, preflop clockwise from BB.
     let n = ch.players.len();
     let mut by_seat: Vec<usize> = (0..n).collect();
@@ -1187,32 +1233,20 @@ fn prepare(
         let r = by_seat.iter().position(|&x| x == i)?;
         Some((r + n - a - 1) % n)
     };
-    let hero_idx = hero_name
-        .as_deref()
-        .and_then(|h| ch.players.iter().position(|p| p.player_name == h));
     let hero_position = hero_idx.map(pos_of);
-
-    let db_arc = state.active_db().ok().map(|(_, db)| db);
-    let db_guard = db_arc.as_ref().and_then(|d| d.read().ok());
     let mut seats = Vec::new();
     for (i, p) in ch.players.iter().enumerate() {
         if Some(i) == hero_idx {
             continue;
         }
-        let player_id = if is_anonymous_name(&p.player_name) {
-            None
-        } else {
-            db_guard
-                .as_ref()
-                .and_then(|db| db.resolve_player_id(Room::Winamax, &p.player_name).ok().flatten())
-        };
         let rel = |anchor: Option<usize>| -> Option<bool> {
             let h = hero_idx?;
             Some(rank_after(anchor, i)? > rank_after(anchor, h)?)
         };
         seats.push(PreparedSeat {
             name: p.player_name.clone(),
-            player_id,
+            seat_no: p.rec.seat_no,
+            player_id: resolve(p.rec.seat_no, &p.player_name),
             position: pos_of(i),
             ip_postflop: rel(btn_rank),
             ip_preflop: rel(bb_rank),
@@ -1220,14 +1254,157 @@ fn prepare(
             hits: hits.get(i).cloned().unwrap_or_default(),
         });
     }
-    Ok(Ok(Prepared {
+    Prepared {
         model,
-        hand_id: hand.hand_id.clone(),
+        hand_id,
         street,
-        finished: hand.finished,
+        finished,
         players_dealt: n,
         players_left: ch.players.iter().filter(|p| p.folded_street.is_none()).count(),
         hero_position,
+        seats,
+    }
+}
+
+
+// ============================================================================================
+// 6. Hand replayer: the same tables for a stored hand cut at a replay step
+// ============================================================================================
+
+#[derive(Debug, Deserialize)]
+pub struct DynReplayRequest {
+    pub hand_uid: u64,
+    /// Decisions (fold/check/call/bet/raise/all-in) already made at the replay step.
+    pub decisions: usize,
+    /// Street shown at the replay step: 0 preflop .. 3 river (4 = showdown, treated as river).
+    pub street: usize,
+    /// Seat whose point of view the replayer shows (hero, or the target player in mined hands);
+    /// plays the hero's role in the HUD conditions. `None`: the hand's own hero.
+    #[serde(default)]
+    pub viewpoint_seat_no: Option<u8>,
+}
+
+/// Hand text cut after `decisions` decisions: blinds kept, later actions, results and
+/// other players' cards dropped, board limited to `street`.
+fn cut_raw_hand(mut raw: pd_model::RawParsedHand, decisions: usize, street: usize) -> pd_model::RawParsedHand {
+    let mut made = 0usize;
+    let mut events = Vec::with_capacity(raw.events.len());
+    for e in raw.events.drain(..) {
+        if e.action.is_post() {
+            events.push(e);
+        } else if e.action.is_decision() {
+            if made >= decisions {
+                break;
+            }
+            made += 1;
+            events.push(e);
+        }
+    }
+    let max_street = events.iter().map(|e| e.street as usize).max().unwrap_or(0).min(3);
+    let street = street.min(3).max(max_street);
+    raw.events = events;
+    let keep = match street {
+        0 => 0u8,
+        1 => 3,
+        2 => 4,
+        _ => 5,
+    };
+    for i in 0..3 {
+        raw.boards.lens[i] = raw.boards.lens[i].min(keep);
+    }
+    if keep == 0 {
+        raw.boards.num_boards = 0;
+    }
+    raw.is_rit = false;
+    raw.total_pot_reported = None;
+    for seat in raw.seats.iter_mut() {
+        if !seat.is_hero {
+            seat.hole_cards = pd_model::HoleCards::EMPTY;
+        }
+        seat.showed_hand = false;
+        seat.mucked_hand = false;
+    }
+    raw
+}
+
+pub async fn hud_dynamic_replay(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<DynReplayRequest>,
+) -> ApiResult<Json<DynTableResponse>> {
+    let cfg = load_hud_config(&state);
+    if !cfg.dynamic_enabled {
+        return Ok(Json(DynTableResponse::inactive("dynamic HUD is off")));
+    }
+    let Some(popup_id) = cfg.dynamic_popup_id else {
+        return Ok(Json(DynTableResponse::inactive("no dynamic HUD selected")));
+    };
+    let st = state.clone();
+    let prepared = tokio::task::spawn_blocking(move || -> ApiResult<Result<Prepared, String>> {
+        let (_p, db_arc) = st.active_db()?;
+        let db = db_arc.read().map_err(|_| ApiError::internal("db lock poisoned"))?;
+        let Some(stored) = db.get_hand_by_uid(req.hand_uid)? else {
+            return Ok(Err("hand not found".into()));
+        };
+        if stored.raw_text.trim().is_empty() {
+            return Ok(Err("hand has no stored text".into()));
+        }
+        let raw = match pd_parsers::parse_hand_auto(&stored.raw_text) {
+            Ok(r) => r,
+            Err(e) => return Ok(Err(format!("hand text does not parse: {e:?}"))),
+        };
+        let hand_id = raw.room_hand_id.clone();
+        let mut raw = cut_raw_hand(raw, req.decisions, req.street);
+        if let Some(vp) = req.viewpoint_seat_no {
+            if raw.seats.iter().any(|x| x.seat_no == vp) {
+                for x in raw.seats.iter_mut() {
+                    x.is_hero = x.seat_no == vp;
+                }
+            }
+        }
+        let street = raw.events.iter().map(|e| e.street as usize).max().unwrap_or(0).min(3).max(req.street.min(3));
+        let ch = match pd_model::canonicalize_hand_in_progress(raw) {
+            Ok(c) => c,
+            Err(e) => return Ok(Err(format!("cut hand rejected: {e:?}"))),
+        };
+        let model = load_model(&st, popup_id)?;
+        let hits = situation_hits(&model, &ch);
+        let hero_idx = ch
+            .players
+            .iter()
+            .position(|p| (p.rec.preflop_flags & pd_model::hand::pf_flags::IS_HERO) != 0);
+        let ids: HashMap<u8, u64> = stored.players.iter().map(|p| (p.seat_no, p.player_id)).collect();
+        let resolve = |seat_no: u8, name: &str| -> Option<u64> {
+            if is_anonymous_name(name) {
+                return None;
+            }
+            ids.get(&seat_no).copied()
+        };
+        let finished = req.decisions > 0
+            && ch.players.iter().filter(|p| p.folded_street.is_none()).count() <= 1;
+        Ok(Ok(prepared_from_canonical(
+            &ch,
+            model,
+            &hits,
+            hero_idx,
+            &resolve,
+            hand_id,
+            street,
+            finished,
+        )))
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("dynamic HUD task: {e}")))??;
+    let p = match prepared {
+        Ok(p) => p,
+        Err(reason) => return Ok(Json(DynTableResponse::inactive(reason))),
+    };
+    let seats = evaluate_seats(&state, &p).await;
+    Ok(Json(DynTableResponse {
+        active: true,
+        reason: None,
+        hand_id: Some(p.hand_id),
+        street: p.street,
+        finished: p.finished,
         seats,
     }))
 }

@@ -453,7 +453,7 @@ export function HudOverlay() {
 }
 
 /** One table of the dynamic HUD (cells already filtered to the current hand). */
-function DynPanel({ panel }: { panel: HudDynPanel }) {
+export function DynPanel({ panel }: { panel: HudDynPanel }) {
   return (
     <div
       className="hud-dyn-panel"

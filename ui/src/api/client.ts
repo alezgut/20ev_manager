@@ -757,6 +757,19 @@ export const api = {
       signal,
     }),
 
+  hudDynamicReplay: (
+    handUid: number,
+    decisions: number,
+    street: number,
+    viewpointSeatNo: number | null,
+    signal?: AbortSignal
+  ) =>
+    requestJson<HudDynResponse>('/api/hud/dynamic-replay', {
+      method: 'POST',
+      body: JSON.stringify({ hand_uid: handUid, decisions, street, viewpoint_seat_no: viewpointSeatNo }),
+      signal,
+    }),
+
   hudPlayerDetail: (playerId: number, signal?: AbortSignal) =>
     requestJson<HudPlayerDetail>('/api/hud/player-detail', {
       method: 'POST',
@@ -1459,6 +1472,7 @@ export interface HudDynPanel {
 
 export interface HudDynSeat {
   name: string;
+  seat_no: number;
   position: string;
   folded: boolean;
   panels: HudDynPanel[];

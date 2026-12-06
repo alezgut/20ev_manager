@@ -31,7 +31,8 @@ import { CardRow, CardTile } from '../CardTile';
 import { registerEscapeHandler } from '../../utils/escapeStack';
 import { getUiPref, setUiPref, subscribeUiPrefs } from '../../utils/uiPrefs';
 import { api } from '../../api/client';
-import type { HudSeatStats } from '../../api/client';
+import type { HudDynSeat, HudSeatStats } from '../../api/client';
+import { DynPanel } from '../hud/HudOverlay';
 import { HudStatPanelBody, hudCardPlacement } from '../hud/HudStatPanel';
 import {
   buildReplayNavStops,
@@ -154,6 +155,9 @@ const PRESET_COORDS: Record<number, Array<{ x: number; y: number; bx: number; by
     { x: 78, y: 80, bx: 66, by: 66, dx: 72, dy: 75 },
   ],
 };
+
+const DYN_DECISIONS = new Set(['fold', 'check', 'call', 'bet', 'raise', 'allin']);
+const DYN_STREET: Record<string, number> = { preflop: 0, flop: 1, turn: 2, river: 3, showdown: 3 };
 
 function seatCoords(relIndex: number, totalSeats: number) {
   const preset = PRESET_COORDS[totalSeats];
@@ -310,6 +314,52 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
     () => findNavStopIndex(navStops, Math.max(minStepIdx, Math.min(stepIdx, maxStepIdx))),
     [navStops, stepIdx, minStepIdx, maxStepIdx]
   );
+
+  // Dynamic HUD (imported H2N HUD): tables matching the hand cut at the current step.
+  const dynQuery = useMemo(() => {
+    const idx = Math.max(minStepIdx, Math.min(stepIdx, maxStepIdx));
+    let decisions = 0;
+    for (let i = 0; i <= idx && i < hand.steps.length; i++) {
+      if (DYN_DECISIONS.has(hand.steps[i].action)) decisions++;
+    }
+    const street = idx >= 0 && hand.steps[idx] ? DYN_STREET[hand.steps[idx].street] ?? 0 : 0;
+    return { decisions, street };
+  }, [hand.steps, stepIdx, minStepIdx, maxStepIdx]);
+  const dynCache = useRef<{ uid: number; map: Map<string, Map<number, HudDynSeat>> }>({ uid: -1, map: new Map() });
+  const [dynSeats, setDynSeats] = useState<Map<number, HudDynSeat>>(() => new Map());
+  React.useEffect(() => {
+    if (!showHud) {
+      setDynSeats(new Map());
+      return undefined;
+    }
+    if (dynCache.current.uid !== hand.hand_uid) dynCache.current = { uid: hand.hand_uid, map: new Map() };
+    const vp =
+      hand.seats.find((x) => x.is_target)?.seat_no ?? hand.seats.find((x) => x.is_hero)?.seat_no ?? null;
+    const key = `${dynQuery.decisions}:${dynQuery.street}:${vp ?? ''}`;
+    const hit = dynCache.current.map.get(key);
+    if (hit) {
+      setDynSeats(hit);
+      return undefined;
+    }
+    const ac = new AbortController();
+    const uid = hand.hand_uid;
+    const t = window.setTimeout(() => {
+      api
+        .hudDynamicReplay(uid, dynQuery.decisions, dynQuery.street, vp, ac.signal)
+        .then((r) => {
+          const m = new Map<number, HudDynSeat>();
+          if (r.active) for (const seat of r.seats) if (seat.panels.length > 0) m.set(seat.seat_no, seat);
+          if (dynCache.current.uid === uid) dynCache.current.map.set(key, m);
+          setDynSeats(m);
+        })
+        .catch(() => undefined);
+    }, 120);
+    return () => {
+      window.clearTimeout(t);
+      ac.abort();
+    };
+  }, [hand.hand_uid, hand.seats, dynQuery, showHud]);
+  const [dynHover, setDynHover] = useState<number | null>(null);
   const curNavStop = navStops[curStopIdx] ?? null;
   const isCollapsedFoldStop = Boolean(curNavStop && curNavStop.collapsedFolds.length >= 2);
 
@@ -856,6 +906,20 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
                         playerId={s.player_id}
                         placement={hudCardPlacement(pos.x / 100, pos.y / 100)}
                       />
+                    </div>
+                  ) : null}
+
+                  {showHud && dynSeats.get(s.seat_no) ? (
+                    <div
+                      className={`hud-dyn-r ${
+                        pos.x < 30 ? 'is-side-l' : pos.x > 70 ? 'is-side-r' : pos.y < 50 ? 'is-below' : 'is-above'
+                      } ${dynHover === s.seat_no ? 'is-hover' : ''}`}
+                      onMouseEnter={() => setDynHover(s.seat_no)}
+                      onMouseLeave={() => setDynHover((h) => (h === s.seat_no ? null : h))}
+                    >
+                      {dynSeats.get(s.seat_no)!.panels.map((p, i) => (
+                        <DynPanel key={`${p.page}:${i}`} panel={p} />
+                      ))}
                     </div>
                   ) : null}
 

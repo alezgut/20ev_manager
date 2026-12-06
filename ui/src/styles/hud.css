@@ -260,7 +260,7 @@
   flex-direction: column;
   align-items: center;
   gap: 0.15em;
-  font-size: 0.62em;
+  font-size: 0.85em;
   pointer-events: auto;
   z-index: 5;
 }

@@ -490,8 +490,10 @@ export function HudOverlay() {
     >
       {data?.found &&
         data.seats.map((seat) => {
+          // The hero's own stats are not shown on live tables (replayer only).
+          if (seat.is_hero) return null;
           if (seat.anonymous && !seat.stats) return null;
-          if (!seat.is_hero && !fresh) return null;
+          if (!fresh) return null;
           const idx = slotIndex(seat, data);
           if (!slots[idx]) return null;
           const pos = panelPos(idx, seat.is_hero);

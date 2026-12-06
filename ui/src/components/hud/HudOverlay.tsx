@@ -12,6 +12,9 @@ import { HudStatPanelBody, hudCardPlacement } from './HudStatPanel';
 
 type Slot = { x: number; y: number };
 
+/** Region rectangles of the elements inside `root` as they will be after a rescale. */
+type RegionAdjust = { root: HTMLElement; ox: number; oy: number; ratio: number };
+
 /**
  * Nickname centres on a Winamax 6-max table, as fractions of the table window, measured on the
  * user's client (frameless Electron window, hero always bottom-centre). Slot 0 = hero, then
@@ -36,6 +39,43 @@ const PANEL_OFFSET_HERO: Slot = { x: 0, y: 0.078 };
 const PANEL_OFFSET_OTHER: Slot = { x: 0, y: 0.078 };
 
 const POS_KEY_PREFIX = 'hud.panelPos.v1.';
+const DYN_OFF_PREFIX = 'hud.dynOff.v1.';
+
+/** Dynamic HUD zoom (live overlay and replayer): hover makes small tables readable, a
+ *  right-click pins a block larger. */
+export const DYN_HOVER_SCALE = 1.35;
+export const DYN_PIN_SCALE = 1.6;
+
+type Off = { dx: number; dy: number };
+
+function loadDynOff(tableMax: number, slot: number): Off | null {
+  try {
+    const raw = window.localStorage.getItem(`${DYN_OFF_PREFIX}${tableMax}.${slot}`);
+    if (!raw) return null;
+    const v = JSON.parse(raw) as Partial<Off>;
+    if (typeof v.dx === 'number' && typeof v.dy === 'number' && Number.isFinite(v.dx) && Number.isFinite(v.dy)) {
+      return { dx: Math.max(-1, Math.min(1, v.dx)), dy: Math.max(-1, Math.min(1, v.dy)) };
+    }
+  } catch {
+    /* ignore malformed entries */
+  }
+  return null;
+}
+
+function saveDynOff(tableMax: number, slot: number, off: Off | null) {
+  try {
+    const k = `${DYN_OFF_PREFIX}${tableMax}.${slot}`;
+    if (off) window.localStorage.setItem(k, JSON.stringify(off));
+    else window.localStorage.removeItem(k);
+  } catch {
+    /* storage full or disabled */
+  }
+}
+
+function dynScale(pinned: boolean, hovered: boolean): number {
+  if (pinned) return hovered ? DYN_PIN_SCALE * 1.1 : DYN_PIN_SCALE;
+  return hovered ? DYN_HOVER_SCALE : 1;
+}
 
 function posKey(tableMax: number, slot: number): string {
   return `${POS_KEY_PREFIX}${tableMax}.${slot}`;
@@ -126,6 +166,16 @@ export function HudOverlay() {
     moved: boolean;
   } | null>(null);
 
+  // Dynamic HUD blocks: drag offset per slot (fractions of the window, saved), pinned slots
+  // (session), hovered slot.
+  const [dynHover, setDynHover] = useState<number | null>(null);
+  const [dynPinned, setDynPinned] = useState<Set<number>>(() => new Set());
+  const [dynDrag, setDynDrag] = useState<{ slot: number; dx: number; dy: number } | null>(null);
+  const dynDragRef = useRef<{ slot: number; x: number; y: number; dx0: number; dy0: number; moved: boolean } | null>(
+    null
+  );
+  const dynEls = useRef(new Map<number, HTMLDivElement>());
+
   useEffect(() => {
     document.documentElement.style.background = 'transparent';
     document.body.style.background = 'transparent';
@@ -206,7 +256,7 @@ export function HudOverlay() {
    * been presented (two frames later), and it shrinks before content is removed (see
    * `collapseHover`). `skipMore` leaves out the hover line.
    */
-  const reportRegion = useCallback((skipMore = false) => {
+  const reportRegion = useCallback((skipMore = false, adjust?: RegionAdjust) => {
     const root = rootRef.current;
     if (!root || !window.ipc) return;
     const rects: number[][] = [];
@@ -214,7 +264,13 @@ export function HudOverlay() {
       if (skipMore && el.hasAttribute('data-hud-more')) return;
       const r = el.getBoundingClientRect();
       if (r.width > 0 && r.height > 0) {
-        rects.push([r.left, r.top, r.width, r.height].map((v) => Math.round(v * 100) / 100));
+        let box = [r.left, r.top, r.width, r.height];
+        if (adjust && adjust.root.contains(el)) {
+          // Rectangle the element will have once its block is rescaled by `ratio` around (ox, oy).
+          const { ox, oy, ratio } = adjust;
+          box = [ox + (r.left - ox) * ratio, oy + (r.top - oy) * ratio, r.width * ratio, r.height * ratio];
+        }
+        rects.push(box.map((v) => Math.round(v * 100) / 100));
       }
     });
     const msg = JSON.stringify({ type: 'hud_region', rects });
@@ -256,6 +312,31 @@ export function HudOverlay() {
     [reportRegion]
   );
 
+  /**
+   * Changes a dynamic block's zoom. Growing: state first (the region follows after paint).
+   * Shrinking: the clip region is narrowed to the smaller size first, the block shrinks a few
+   * frames later, so no unpainted (light) pixel is ever inside the region.
+   */
+  const rescaleDyn = useCallback(
+    (slot: number, fromK: number, toK: number, apply: () => void) => {
+      const el = dynEls.current.get(slot);
+      if (!el || toK >= fromK) {
+        apply();
+        return;
+      }
+      const r = el.getBoundingClientRect();
+      const above = el.classList.contains('is-above');
+      reportRegion(false, {
+        root: el,
+        ox: r.left + r.width / 2,
+        oy: above ? r.bottom : r.top,
+        ratio: toK / fromK,
+      });
+      window.setTimeout(apply, 60);
+    },
+    [reportRegion]
+  );
+
   useEffect(() => {
     const onResize = () => {
       lastRegion.current = '';
@@ -268,7 +349,7 @@ export function HudOverlay() {
   // Other overlays (other tables) share localStorage: re-read positions when one changes.
   useEffect(() => {
     const onStorage = (e: StorageEvent) => {
-      if (e.key === null || e.key.startsWith(POS_KEY_PREFIX)) setPosVersion((v) => v + 1);
+      if (e.key === null || e.key.startsWith(POS_KEY_PREFIX) || e.key.startsWith(DYN_OFF_PREFIX)) setPosVersion((v) => v + 1);
     };
     window.addEventListener('storage', onStorage);
     return () => window.removeEventListener('storage', onStorage);
@@ -404,17 +485,98 @@ export function HudOverlay() {
           const below = pos.y <= 0.55;
           return (
             <div key={`${seat.seat_no}:${seat.name}`} style={{ display: 'contents' }}>
-            {dynSeat && dynSeat.panels.length > 0 && hoverSeat !== seat.seat_no ? (
-              <div
-                className={`hud-dyn ${below ? 'is-below' : 'is-above'}`}
-                data-hud-hit=""
-                style={{ left: `${pos.x * 100}%`, top: `${pos.y * 100}%` }}
-              >
-                {dynSeat.panels.map((p, i) => (
-                  <DynPanel key={`${p.page}:${i}`} panel={p} />
-                ))}
-              </div>
-            ) : null}
+            {dynSeat && dynSeat.panels.length > 0 && hoverSeat !== seat.seat_no ? (() => {
+              const off =
+                dynDrag && dynDrag.slot === idx ? dynDrag : loadDynOff(tableMax, idx) ?? { dx: 0, dy: 0 };
+              const pinned = dynPinned.has(idx);
+              const hovered = dynHover === idx;
+              const k = dynScale(pinned, hovered);
+              return (
+                <div
+                  ref={(el) => {
+                    if (el) dynEls.current.set(idx, el);
+                    else dynEls.current.delete(idx);
+                  }}
+                  className={`hud-dyn ${below ? 'is-below' : 'is-above'}${pinned ? ' is-pinned' : ''}${
+                    dynDrag && dynDrag.slot === idx ? ' is-drag' : ''
+                  }`}
+                  style={{
+                    left: `${(pos.x + off.dx) * 100}%`,
+                    top: `${(pos.y + off.dy) * 100}%`,
+                    transform: below
+                      ? `translate(-50%, 1.15em) scale(${k})`
+                      : `translate(-50%, calc(-100% - 1.15em)) scale(${k})`,
+                    transformOrigin: below ? 'center top' : 'center bottom',
+                  }}
+                  title="ЛКМ — тащить · ПКМ — закрепить крупно · двойной клик — сброс"
+                  onMouseEnter={() => setDynHover(idx)}
+                  onMouseLeave={() => {
+                    if (dynDragRef.current) return;
+                    rescaleDyn(idx, k, dynScale(pinned, false), () =>
+                      setDynHover((h) => (h === idx ? null : h))
+                    );
+                  }}
+                  onContextMenu={(e) => {
+                    e.preventDefault();
+                    rescaleDyn(idx, k, dynScale(!pinned, hovered), () =>
+                      setDynPinned((prev) => {
+                        const next = new Set(prev);
+                        if (next.has(idx)) next.delete(idx);
+                        else next.add(idx);
+                        return next;
+                      })
+                    );
+                  }}
+                  onDoubleClick={() => {
+                    saveDynOff(tableMax, idx, null);
+                    setDynPinned((prev) => {
+                      const next = new Set(prev);
+                      next.delete(idx);
+                      return next;
+                    });
+                    setPosVersion((v) => v + 1);
+                  }}
+                  onPointerDown={(e) => {
+                    if (e.button !== 0) return;
+                    e.currentTarget.setPointerCapture(e.pointerId);
+                    dynDragRef.current = { slot: idx, x: e.clientX, y: e.clientY, dx0: off.dx, dy0: off.dy, moved: false };
+                  }}
+                  onPointerMove={(e) => {
+                    const d = dynDragRef.current;
+                    if (!d || d.slot !== idx) return;
+                    const mx = e.clientX - d.x;
+                    const my = e.clientY - d.y;
+                    if (!d.moved && Math.hypot(mx, my) < 4) return;
+                    d.moved = true;
+                    const w = Math.max(1, window.innerWidth);
+                    const h = Math.max(1, window.innerHeight);
+                    setDynDrag({ slot: idx, dx: d.dx0 + mx / w, dy: d.dy0 + my / h });
+                  }}
+                  onPointerUp={(e) => {
+                    const d = dynDragRef.current;
+                    dynDragRef.current = null;
+                    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
+                      e.currentTarget.releasePointerCapture(e.pointerId);
+                    }
+                    if (d && d.moved) {
+                      const w = Math.max(1, window.innerWidth);
+                      const h = Math.max(1, window.innerHeight);
+                      saveDynOff(tableMax, idx, { dx: d.dx0 + (e.clientX - d.x) / w, dy: d.dy0 + (e.clientY - d.y) / h });
+                      setPosVersion((v) => v + 1);
+                    }
+                    setDynDrag(null);
+                  }}
+                  onPointerCancel={() => {
+                    dynDragRef.current = null;
+                    setDynDrag(null);
+                  }}
+                >
+                  {dynSeat.panels.map((p, i) => (
+                    <DynPanel key={`${p.page}:${i}`} panel={p} hit />
+                  ))}
+                </div>
+              );
+            })() : null}
             <div
               data-hud-hit=""
               className={`hud-panel${seat.is_hero ? ' is-hero' : ''}${seat.sitting_stats ? ' is-sitting' : ''}`}
@@ -453,9 +615,10 @@ export function HudOverlay() {
 }
 
 /** One table of the dynamic HUD (cells already filtered to the current hand). */
-export function DynPanel({ panel }: { panel: HudDynPanel }) {
+export function DynPanel({ panel, hit = false }: { panel: HudDynPanel; hit?: boolean }) {
   return (
     <div
+      data-hud-hit={hit ? '' : undefined}
       className="hud-dyn-panel"
       style={{
         gridTemplateColumns: `repeat(${panel.cols}, auto)`,

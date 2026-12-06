@@ -32,7 +32,7 @@ import { registerEscapeHandler } from '../../utils/escapeStack';
 import { getUiPref, setUiPref, subscribeUiPrefs } from '../../utils/uiPrefs';
 import { api } from '../../api/client';
 import type { HudDynSeat, HudSeatStats } from '../../api/client';
-import { DynPanel } from '../hud/HudOverlay';
+import { DYN_HOVER_SCALE, DYN_PIN_SCALE, DynPanel } from '../hud/HudOverlay';
 import { HudStatPanelBody, hudCardPlacement } from '../hud/HudStatPanel';
 import {
   buildReplayNavStops,
@@ -176,9 +176,6 @@ function sameHudRects(a: Record<number, HudRect>, b: Record<number, HudRect>): b
   return true;
 }
 
-/** Dynamic HUD zoom: hover makes the 8.5px base readable (~11.5px), a pinned block ~13.5px. */
-const DYN_HOVER_SCALE = 1.35;
-const DYN_PIN_SCALE = 1.6;
 
 const DYN_DECISIONS = new Set(['fold', 'check', 'call', 'bet', 'raise', 'allin']);
 const DYN_STREET: Record<string, number> = { preflop: 0, flop: 1, turn: 2, river: 3, showdown: 3 };

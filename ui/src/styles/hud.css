@@ -236,8 +236,13 @@
   pointer-events: auto;
   z-index: 5;
 }
-.hud-dyn.is-below { transform: translate(-50%, 1.15em); }
-.hud-dyn.is-above { transform: translate(-50%, calc(-100% - 1.15em)); }
+/* Transform (offset + zoom) is set inline. Only the tables themselves are hit regions:
+   the gaps between them stay click-through. */
+.hud-dyn { cursor: grab; user-select: none; touch-action: none; pointer-events: none; }
+.hud-dyn .hud-dyn-panel { pointer-events: auto; }
+.hud-dyn.is-drag { cursor: grabbing; }
+.hud-dyn.is-pinned { z-index: 8; }
+.hud-dyn.is-pinned .hud-dyn-panel { box-shadow: inset 0 0 0 1px #c9a24a; }
 .hud-dyn-panel {
   display: grid;
   gap: 1px;

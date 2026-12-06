@@ -223,6 +223,16 @@
 /* Archetype play hints in the card. */
 .hud-card-hints { display: flex; flex-direction: column; gap: 0.15em; font-size: 0.8em; font-weight: 500; color: #c9c4b8; white-space: normal; line-height: 1.25; }
 .hud-card-hints span::before { content: '•'; color: #8b8f98; margin-right: 0.35em; }
+.hud-card-hints.is-fish span::before { content: none; }
+.hud-card-hints b { font-weight: 700; margin-right: 0.4em; }
+.hud-fish { display: flex; flex-direction: column; gap: 0.35em; cursor: default; }
+.hud-fish-toggle { all: unset; cursor: pointer; font-size: 0.78em; font-weight: 600; color: #b9b3a6; }
+.hud-fish-toggle:hover { color: #ffffff; }
+.hud-fish-toggle small { font-weight: 500; color: #6f737c; }
+.hud-fish-grid { display: grid; grid-template-columns: minmax(0, 1fr) auto auto auto; column-gap: 0.5em; row-gap: 0.15em; font-size: 0.72em; font-weight: 500; color: #d8d3c8; line-height: 1.2; }
+.hud-fish-grid .n, .hud-fish-grid .h { white-space: nowrap; }
+.hud-fish-grid .h { color: #6f737c; font-weight: 600; }
+.hud-fish-grid .n { text-align: right; font-variant-numeric: tabular-nums; color: #ffffff; font-weight: 700; }
 
 /* Player notes: colour tag + note icon in the capsule, text and swatches in the card. */
 .hud-tag { width: 0.55em; height: 0.55em; border-radius: 50%; flex: none; align-self: center; margin-right: 0.1em; }
@@ -316,3 +326,19 @@
 .hud-dyn-r.is-pinned .hud-dyn-panel { box-shadow: 0 0 0 1px #c9a24a; }
 .hud-dyn-r.is-hover { z-index: 50; opacity: 1; }
 .hud-dyn-r.is-drag { cursor: grabbing; transition: none; }
+
+/* Pasha's exploit line against a fish (live dynamic HUD). */
+.hud-line-body { display: inline-flex; align-items: center; gap: 0.45em; }
+.hud-line { position: absolute; display: inline-flex; padding: 0.2em 0.55em;
+  border-radius: 0.5em; background: rgba(16, 18, 22, 0.92); border: 1px solid rgba(245, 158, 11, 0.55);
+  font-size: 0.68em; font-weight: 600; color: #e9e4d8; white-space: nowrap;
+  pointer-events: auto; opacity: var(--hud-opacity, 1); }
+.hud-line-tag { color: #f59e0b; font-weight: 700; }
+.hud-line-seq { font-family: ui-monospace, Consolas, monospace; letter-spacing: 0.04em; }
+.hud-line-seq .was { color: #7d818a; }
+.hud-line-seq b { color: #ffffff; }
+.hud-line-size { color: #ffffff; font-weight: 800; font-variant-numeric: tabular-nums; }
+.hud-line-3b { font-size: 0.8em; color: #9ca3af; border: 1px solid #4b5059; border-radius: 0.35em; padding: 0 0.3em; }
+.hud-line-r { position: absolute; z-index: 6; display: inline-flex; padding: 0.15em 0.5em; border-radius: 0.5em;
+  background: rgba(16, 18, 22, 0.92); border: 1px solid rgba(245, 158, 11, 0.55); font-size: 11px; font-weight: 600;
+  color: #e9e4d8; white-space: nowrap; pointer-events: auto; }

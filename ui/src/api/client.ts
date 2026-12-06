@@ -1494,6 +1494,20 @@ export interface HudDynResponse {
   street: number;
   finished: boolean;
   seats: HudDynSeat[];
+  /** Pasha's exploit line reached against a fish (heads-up postflop). */
+  line?: HudLineHint;
+}
+
+export interface HudLineHint {
+  name: string;
+  seat_no: number;
+  hero_line: string;
+  villain_line: string;
+  size: string;
+  street: string;
+  three_bet_pot: boolean;
+  no?: number;
+  note: string;
 }
 
 export type PlayerNoteColor = 'red' | 'orange' | 'yellow' | 'green' | 'blue' | 'purple';
@@ -1513,6 +1527,8 @@ export interface HudSeatStats {
   wwsf: number | null;
   wsd: number | null;
   bb_per_100: number | null;
+  /** Postflop aggression frequency, once computed on the server (fish only). */
+  afq?: number | null;
   /** Opponent type (from 100 hands): see `classify_archetype` on the server. */
   archetype?: HudArchetype | null;
 }
@@ -1535,8 +1551,10 @@ export interface HudPlayerDetail {
 
 export type HudArchetype =
   | 'maniac'
-  | 'station'
-  | 'loose_passive'
+  | 'passive_phone'
+  | 'aggro_phone'
+  | 'passive_folder'
+  | 'aggro_folder'
   | 'lag'
   | 'tag'
   | 'nit'

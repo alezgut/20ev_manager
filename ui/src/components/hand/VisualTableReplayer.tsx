@@ -31,9 +31,9 @@ import { CardRow, CardTile } from '../CardTile';
 import { registerEscapeHandler } from '../../utils/escapeStack';
 import { getUiPref, setUiPref, subscribeUiPrefs } from '../../utils/uiPrefs';
 import { api } from '../../api/client';
-import type { HudDynSeat, HudSeatStats } from '../../api/client';
+import type { HudDynSeat, HudLineHint, HudSeatStats } from '../../api/client';
 import { DYN_HOVER_SCALE, DYN_PIN_SCALE, DynPanel } from '../hud/HudOverlay';
-import { HudStatPanelBody, hudCardPlacement } from '../hud/HudStatPanel';
+import { HudStatPanelBody, LineHintBody, hudCardPlacement } from '../hud/HudStatPanel';
 import {
   buildReplayNavStops,
   findNavStopIndex,
@@ -346,11 +346,14 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
     const street = idx >= 0 && hand.steps[idx] ? DYN_STREET[hand.steps[idx].street] ?? 0 : 0;
     return { decisions, street };
   }, [hand.steps, stepIdx, minStepIdx, maxStepIdx]);
-  const dynCache = useRef<{ uid: number; map: Map<string, Map<number, HudDynSeat>> }>({ uid: -1, map: new Map() });
+  type DynHit = { seats: Map<number, HudDynSeat>; line: HudLineHint | null };
+  const dynCache = useRef<{ uid: number; map: Map<string, DynHit> }>({ uid: -1, map: new Map() });
   const [dynSeats, setDynSeats] = useState<Map<number, HudDynSeat>>(() => new Map());
+  const [dynLine, setDynLine] = useState<HudLineHint | null>(null);
   React.useEffect(() => {
     if (!showHud) {
       setDynSeats(new Map());
+      setDynLine(null);
       return undefined;
     }
     if (dynCache.current.uid !== hand.hand_uid) dynCache.current = { uid: hand.hand_uid, map: new Map() };
@@ -359,7 +362,8 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
     const key = `${dynQuery.decisions}:${dynQuery.street}:${vp ?? ''}`;
     const hit = dynCache.current.map.get(key);
     if (hit) {
-      setDynSeats(hit);
+      setDynSeats(hit.seats);
+      setDynLine(hit.line);
       return undefined;
     }
     const ac = new AbortController();
@@ -370,8 +374,10 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
         .then((r) => {
           const m = new Map<number, HudDynSeat>();
           if (r.active) for (const seat of r.seats) if (seat.panels.length > 0) m.set(seat.seat_no, seat);
-          if (dynCache.current.uid === uid) dynCache.current.map.set(key, m);
+          const line = r.active ? r.line ?? null : null;
+          if (dynCache.current.uid === uid) dynCache.current.map.set(key, { seats: m, line });
           setDynSeats(m);
+          setDynLine(line);
         })
         .catch(() => undefined);
     }, 120);
@@ -1134,8 +1140,22 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
                     </div>
                   );
                 }
+                const lineEl =
+                  dynLine && dynLine.seat_no === s.seat_no ? (
+                    <div
+                      className="hud-line-r"
+                      style={
+                        pos.y < 50
+                          ? { left: r.L + r.W / 2, top: r.T + r.H + 2, transform: 'translate(-50%,0)' }
+                          : { left: r.L + r.W / 2, top: r.T - 2, transform: 'translate(-50%,-100%)' }
+                      }
+                    >
+                      <LineHintBody line={dynLine} />
+                    </div>
+                  ) : null;
                 return (
                   <React.Fragment key={s.seat_no}>
+                    {lineEl}
                     {hudStats.has(s.player_id) && r.capY !== null ? (
                       <div
                         className="hud-panel hud-inline hud-inline-abs"

@@ -20,8 +20,10 @@
 //! dynamic HUD.
 
 use crate::error::{ApiError, ApiResult};
+use crate::fish_lines::{line_hint, LineHintDto};
 use crate::handlers_hud::{
-    find_table_file, is_anonymous_name, load_hud_config, read_last_hand, winamax_history_dirs,
+    find_table_file, is_anonymous_name, is_fish_archetype, load_hud_config, read_last_hand,
+    winamax_history_dirs, HudSeatStats,
 };
 use crate::state::{AppState, CachedPopup};
 use axum::extract::State;
@@ -929,6 +931,9 @@ pub struct DynTableResponse {
     pub street: usize,
     pub finished: bool,
     pub seats: Vec<DynSeatDto>,
+    /// Pasha's exploit line reached against a fish (heads-up postflop), if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<LineHintDto>,
 }
 
 impl DynTableResponse {
@@ -940,6 +945,7 @@ impl DynTableResponse {
             street: 0,
             finished: false,
             seats: Vec::new(),
+            line: None,
         }
     }
 }
@@ -1081,6 +1087,7 @@ pub async fn hud_dynamic(
         hand_id: Some(p.hand_id),
         street: p.street,
         finished: p.finished,
+        line: if hide_folded && p.hero_folded { None } else { p.line },
         seats,
     }))
 }
@@ -1151,6 +1158,7 @@ struct Prepared {
     /// The hero (viewpoint seat) has folded: the hand no longer concerns the user.
     hero_folded: bool,
     seats: Vec<PreparedSeat>,
+    line: Option<LineHintDto>,
 }
 
 fn prepare(
@@ -1214,12 +1222,19 @@ fn prepare(
             .as_ref()
             .and_then(|db| db.resolve_player_id(Room::Winamax, name).ok().flatten())
     };
+    let is_fish = |pid: u64| -> bool {
+        db_guard
+            .as_ref()
+            .and_then(|db| db.get_player_summary(pid).ok().flatten())
+            .is_some_and(|s| HudSeatStats::from_summary(&s).archetype.is_some_and(is_fish_archetype))
+    };
     Ok(Ok(prepared_from_canonical(
         &ch,
         model,
         &hits,
         hero_idx,
         &resolve,
+        &is_fish,
         hand.hand_id.clone(),
         street,
         hand.finished,
@@ -1234,6 +1249,7 @@ fn prepared_from_canonical(
     hits: &[HashSet<i32>],
     hero_idx: Option<usize>,
     resolve: &dyn Fn(u8, &str) -> Option<u64>,
+    is_fish: &dyn Fn(u64) -> bool,
     hand_id: String,
     street: usize,
     finished: bool,
@@ -1252,6 +1268,7 @@ fn prepared_from_canonical(
     };
     let hero_position = hero_idx.map(pos_of);
     let mut seats = Vec::new();
+    let mut line = None;
     for (i, p) in ch.players.iter().enumerate() {
         if Some(i) == hero_idx {
             continue;
@@ -1260,10 +1277,16 @@ fn prepared_from_canonical(
             let h = hero_idx?;
             Some(rank_after(anchor, i)? > rank_after(anchor, h)?)
         };
+        let player_id = resolve(p.rec.seat_no, &p.player_name);
+        if let (Some(h), Some(pid), Some(ip), None) = (hero_idx, player_id, rel(btn_rank), &p.folded_street) {
+            if line.is_none() && street >= 1 && !finished && is_fish(pid) {
+                line = line_hint(ch, h, i, ip, street);
+            }
+        }
         seats.push(PreparedSeat {
             name: p.player_name.clone(),
             seat_no: p.rec.seat_no,
-            player_id: resolve(p.rec.seat_no, &p.player_name),
+            player_id,
             position: pos_of(i),
             ip_postflop: rel(btn_rank),
             ip_preflop: rel(bb_rank),
@@ -1281,6 +1304,7 @@ fn prepared_from_canonical(
         hero_position,
         hero_folded: hero_idx.is_some_and(|h| ch.players.get(h).is_some_and(|p| p.folded_street.is_some())),
         seats,
+        line,
     }
 }
 
@@ -1398,6 +1422,12 @@ pub async fn hud_dynamic_replay(
             }
             ids.get(&seat_no).copied()
         };
+        let is_fish = |pid: u64| -> bool {
+            db.get_player_summary(pid)
+                .ok()
+                .flatten()
+                .is_some_and(|s| HudSeatStats::from_summary(&s).archetype.is_some_and(is_fish_archetype))
+        };
         let finished = req.decisions > 0
             && ch.players.iter().filter(|p| p.folded_street.is_none()).count() <= 1;
         Ok(Ok(prepared_from_canonical(
@@ -1406,6 +1436,7 @@ pub async fn hud_dynamic_replay(
             &hits,
             hero_idx,
             &resolve,
+            &is_fish,
             hand_id,
             street,
             finished,
@@ -1424,6 +1455,7 @@ pub async fn hud_dynamic_replay(
         hand_id: Some(p.hand_id),
         street: p.street,
         finished: p.finished,
+        line: if hide_folded && p.hero_folded { None } else { p.line },
         seats,
     }))
 }

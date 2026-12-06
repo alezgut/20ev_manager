@@ -532,31 +532,73 @@ pub struct HudSeatStats {
     pub wwsf: Option<f64>,
     pub wsd: Option<f64>,
     pub bb_per_100: Option<f64>,
-    /// Opponent type from VPIP/PFR/3Bet (`maniac`, `station`, `loose_passive`, `lag`, `tag`,
-    /// `nit`, `tight_passive`); `None` below `ARCHETYPE_MIN_HANDS` or when no rule fits.
+    /// Postflop aggression frequency (AFQ), when already computed for this player (fish only).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub afq: Option<f64>,
+    /// Opponent type: fish types `maniac`, `passive_phone`, `aggro_phone`, `passive_folder`,
+    /// `aggro_folder`; regulars `lag`, `tag`, `nit`, `tight_passive`. `None` below
+    /// `ARCHETYPE_MIN_HANDS` or when no rule fits.
     pub archetype: Option<&'static str>,
 }
 
 /// Fewest hands before an archetype is shown.
 pub const ARCHETYPE_MIN_HANDS: u64 = 100;
 
-/// Opponent archetype, rules checked in order (agreed with the user for 6/5-max NL20-30):
-/// maniac VPIP>=45 & PFR>=30; station VPIP>=40 & VPIP-PFR>=20; loose_passive VPIP>=30 &
-/// VPIP-PFR>=12; lag VPIP 28..45 & PFR>=22 & 3Bet>=8; tag VPIP 18..28 & PFR>=14 & VPIP-PFR<=8;
-/// nit VPIP<16; tight_passive VPIP<24 & PFR/VPIP<0.5.
-pub fn classify_archetype(hands: u64, vpip: Option<f64>, pfr: Option<f64>, three_bet: Option<f64>) -> Option<&'static str> {
-    if hands < ARCHETYPE_MIN_HANDS {
+/// Inputs of the archetype rules.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct ArchetypeInput {
+    pub hands: u64,
+    pub vpip: Option<f64>,
+    pub pfr: Option<f64>,
+    pub three_bet: Option<f64>,
+    /// WTSD % of flops seen, with the number of flops seen.
+    pub wtsd: Option<f64>,
+    pub saw_flop: u64,
+    /// Postflop aggression frequency % with its opportunities, once computed.
+    pub afq: Option<(f64, u64)>,
+}
+
+/// Flops seen before WTSD decides phone/folder (fewer: VPIP decides, as the coach does).
+pub const FISH_WTSD_MIN_FLOPS: u64 = 30;
+/// AFQ opportunities before it decides aggressive/passive (fewer: PFR decides).
+pub const FISH_AFQ_MIN_OPPS: u64 = 50;
+
+/// `true` for the fish archetypes (shown with the coach's fish hints and line cheat sheet).
+pub fn is_fish_archetype(a: &str) -> bool {
+    matches!(a, "maniac" | "passive_phone" | "aggro_phone" | "passive_folder" | "aggro_folder")
+}
+
+/// Opponent archetype, rules checked in order. Fish follow the coach's model (Inferno /
+/// GreenLine, agreed with the user 2026-12-06): type = phone (WTSD >= 30) or folder, subtype =
+/// aggressive or passive; on a small sample VPIP gives the type (>= 45: phone) and PFR the
+/// subtype (>= 15: aggressive); with enough data WTSD and postflop AFQ (>= 40: aggressive).
+/// maniac VPIP>=45 & PFR>=30; fish VPIP>=30 & VPIP-PFR>=12; lag VPIP 28..45 & PFR>=22 &
+/// 3Bet>=8; tag VPIP 18..28 & PFR>=14 & VPIP-PFR<=8; nit VPIP<16; tight_passive VPIP<24 &
+/// PFR/VPIP<0.5.
+pub fn classify_archetype(i: ArchetypeInput) -> Option<&'static str> {
+    if i.hands < ARCHETYPE_MIN_HANDS {
         return None;
     }
-    let (v, p) = (vpip?, pfr?);
+    let (v, p) = (i.vpip?, i.pfr?);
     let gap = v - p;
     if v >= 45.0 && p >= 30.0 {
         Some("maniac")
-    } else if v >= 40.0 && gap >= 20.0 {
-        Some("station")
     } else if v >= 30.0 && gap >= 12.0 {
-        Some("loose_passive")
-    } else if (28.0..45.0).contains(&v) && p >= 22.0 && three_bet.is_some_and(|t| t >= 8.0) {
+        let phone = match i.wtsd {
+            Some(w) if i.saw_flop >= FISH_WTSD_MIN_FLOPS => w >= 30.0,
+            _ => v >= 45.0,
+        };
+        let aggro = match i.afq {
+            Some((a, opps)) if opps >= FISH_AFQ_MIN_OPPS => a >= 40.0,
+            _ => p >= 15.0,
+        };
+        Some(match (phone, aggro) {
+            (true, true) => "aggro_phone",
+            (true, false) => "passive_phone",
+            (false, true) => "aggro_folder",
+            (false, false) => "passive_folder",
+        })
+    } else if (28.0..45.0).contains(&v) && p >= 22.0 && i.three_bet.is_some_and(|t| t >= 8.0) {
         Some("lag")
     } else if (18.0..=28.0).contains(&v) && p >= 14.0 && gap <= 8.0 {
         Some("tag")
@@ -569,9 +611,86 @@ pub fn classify_archetype(hands: u64, vpip: Option<f64>, pfr: Option<f64>, three
     }
 }
 
+// ---------------------------------------------------------------------------------------------
+// Postflop AFQ of fish: not in the O(1) summary, so it is computed in the background with the
+// stat engine and cached; until then the PFR proxy decides the fish subtype.
+// ---------------------------------------------------------------------------------------------
+
+const AFQ_TTL_SECS: u64 = 600;
+
+#[allow(clippy::type_complexity)]
+fn afq_cache() -> &'static Mutex<(HashMap<u64, (std::time::Instant, Option<(f64, u64)>)>, std::collections::HashSet<u64>)> {
+    static C: OnceLock<Mutex<(HashMap<u64, (std::time::Instant, Option<(f64, u64)>)>, std::collections::HashSet<u64>)>> =
+        OnceLock::new();
+    C.get_or_init(|| Mutex::new((HashMap::new(), std::collections::HashSet::new())))
+}
+
+/// Cached AFQ (% and opportunities) of a player, if computed recently.
+pub fn afq_cached(pid: u64) -> Option<(f64, u64)> {
+    let c = afq_cache().lock().ok()?;
+    c.0.get(&pid).and_then(|(at, v)| (at.elapsed().as_secs() < AFQ_TTL_SECS).then_some(*v)).flatten()
+}
+
+/// Starts background AFQ computations for the given fish players that have no fresh value.
+pub fn request_afq(state: &Arc<AppState>, pids: &[u64]) {
+    let mut todo = Vec::new();
+    if let Ok(mut c) = afq_cache().lock() {
+        for &pid in pids {
+            let fresh = c.0.get(&pid).is_some_and(|(at, _)| at.elapsed().as_secs() < AFQ_TTL_SECS);
+            if !fresh && c.1.insert(pid) {
+                todo.push(pid);
+            }
+        }
+    }
+    if todo.is_empty() {
+        return;
+    }
+    let Ok((_, db)) = state.active_db() else {
+        if let Ok(mut c) = afq_cache().lock() {
+            for pid in &todo {
+                c.1.remove(pid);
+            }
+        }
+        return;
+    };
+    let registry = state.default_registry.clone();
+    tokio::task::spawn_blocking(move || {
+        for pid in todo {
+            let v = db.read().ok().and_then(|db| {
+                pd_stats::StatEngine::compute(
+                    &db,
+                    &registry,
+                    &pd_stats::Subject::player(pid),
+                    &pd_stats::QueryFilter::default(),
+                    &["AFQ"],
+                )
+                .ok()
+                .and_then(|res| res.get("AFQ").and_then(|r| r.pct.map(|p| (p, r.opps))))
+            });
+            if let Ok(mut c) = afq_cache().lock() {
+                c.1.remove(&pid);
+                if c.0.len() > 4096 {
+                    c.0.retain(|_, (at, _)| at.elapsed().as_secs() < AFQ_TTL_SECS);
+                }
+                c.0.insert(pid, (std::time::Instant::now(), v));
+            }
+        }
+    });
+}
+
 impl HudSeatStats {
     pub fn from_summary(sum: &PlayerSummaryRecord) -> Self {
         let (vpip, pfr, three_bet) = (sum.vpip_pct(), sum.pfr_pct(), sum.three_bet_pct());
+        let afq = if sum.player_id != 0 { afq_cached(sum.player_id) } else { None };
+        let archetype = classify_archetype(ArchetypeInput {
+            hands: sum.hands,
+            vpip,
+            pfr,
+            three_bet,
+            wtsd: sum.wtsd_pct(),
+            saw_flop: sum.saw_flop_count,
+            afq,
+        });
         HudSeatStats {
             hands: sum.hands,
             vpip,
@@ -581,7 +700,8 @@ impl HudSeatStats {
             wwsf: sum.wwsf_pct(),
             wsd: sum.won_sd_pct(),
             bb_per_100: sum.bb_per_100(),
-            archetype: classify_archetype(sum.hands, vpip, pfr, three_bet),
+            afq: afq.map(|a| a.0),
+            archetype,
         }
     }
 }
@@ -731,7 +851,19 @@ pub async fn hud_table(
     })
     .await
     .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+    let fish: Vec<u64> = resp
+        .seats
+        .iter()
+        .filter(|s| s.stats.as_ref().is_some_and(needs_afq))
+        .filter_map(|s| s.player_id)
+        .collect();
+    request_afq(&state, &fish);
     Ok(Json(resp))
+}
+
+/// Fish whose subtype still comes from the PFR proxy.
+fn needs_afq(st: &HudSeatStats) -> bool {
+    st.afq.is_none() && st.archetype.is_some_and(is_fish_archetype)
 }
 
 #[cfg(test)]
@@ -745,16 +877,50 @@ mod tests {
 
     #[test]
     fn archetypes_follow_the_agreed_rules() {
-        let c = |v: f64, p: f64, t: f64| classify_archetype(200, Some(v), Some(p), Some(t));
+        let c = |v: f64, p: f64, t: f64| {
+            classify_archetype(ArchetypeInput {
+                hands: 200,
+                vpip: Some(v),
+                pfr: Some(p),
+                three_bet: Some(t),
+                ..Default::default()
+            })
+        };
         assert_eq!(c(50.0, 35.0, 15.0), Some("maniac"));
-        assert_eq!(c(48.0, 10.0, 3.0), Some("station"));
-        assert_eq!(c(34.0, 18.0, 5.0), Some("loose_passive"));
+        // Small sample: VPIP gives the type, PFR the subtype.
+        assert_eq!(c(48.0, 10.0, 3.0), Some("passive_phone"));
+        assert_eq!(c(48.0, 18.0, 3.0), Some("aggro_phone"));
+        assert_eq!(c(34.0, 10.0, 5.0), Some("passive_folder"));
+        assert_eq!(c(34.0, 18.0, 5.0), Some("aggro_folder"));
+        // Enough flops / AFQ opportunities: WTSD and AFQ decide.
+        let big = |wtsd: f64, afq: f64| {
+            classify_archetype(ArchetypeInput {
+                hands: 2000,
+                vpip: Some(40.0),
+                pfr: Some(10.0),
+                three_bet: Some(3.0),
+                wtsd: Some(wtsd),
+                saw_flop: 600,
+                afq: Some((afq, 900)),
+            })
+        };
+        assert_eq!(big(34.0, 45.0), Some("aggro_phone"));
+        assert_eq!(big(25.0, 30.0), Some("passive_folder"));
         assert_eq!(c(32.0, 26.0, 10.0), Some("lag"));
         assert_eq!(c(32.0, 26.0, 5.0), None);
         assert_eq!(c(23.0, 19.0, 7.0), Some("tag"));
         assert_eq!(c(13.0, 10.0, 3.0), Some("nit"));
         assert_eq!(c(20.0, 8.0, 2.0), Some("tight_passive"));
-        assert_eq!(classify_archetype(99, Some(50.0), Some(35.0), Some(15.0)), None);
+        assert_eq!(
+            classify_archetype(ArchetypeInput {
+                hands: 99,
+                vpip: Some(50.0),
+                pfr: Some(35.0),
+                three_bet: Some(15.0),
+                ..Default::default()
+            }),
+            None
+        );
     }
 
     #[test]
@@ -908,6 +1074,13 @@ pub async fn hud_players(
     })
     .await
     .map_err(|e| ApiError::internal(format!("hud players task: {e}")))??;
+    let fish: Vec<u64> = resp
+        .players
+        .iter()
+        .filter(|p| p.stats.as_ref().is_some_and(needs_afq))
+        .map(|p| p.player_id)
+        .collect();
+    request_afq(&state, &fish);
     Ok(Json(resp))
 }
 

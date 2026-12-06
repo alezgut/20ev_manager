@@ -1,7 +1,7 @@
-import { useEffect, useState } from 'react';
-import { Fish, Flame, Mountain, Rat, Shield, StickyNote, Turtle, Zap, type LucideIcon } from 'lucide-react';
+import React, { useEffect, useState } from 'react';
+import { Flame, Mountain, Phone, PhoneCall, Rat, Shield, StickyNote, Swords, Turtle, Zap, type LucideIcon } from 'lucide-react';
 import { api } from '../../api/client';
-import type { HudArchetype, HudDetailStat, HudPlayerDetail, HudSeatStats, PlayerNote } from '../../api/client';
+import type { HudArchetype, HudDetailStat, HudLineHint, HudPlayerDetail, HudSeatStats, PlayerNote } from '../../api/client';
 import { NOTE_COLORS, noteColorCss, noteKey, savePlayerNote, usePlayerNotes } from './playerNotes';
 
 /**
@@ -46,58 +46,111 @@ function bbTone(v: number | null | undefined): string {
   return v >= 0 ? 't-pos' : 't-neg';
 }
 
-/** Opponent archetypes (agreed rules live on the server): icon and names. */
-export const ARCHETYPES: Record<HudArchetype, { icon: LucideIcon; ru: string; en: string }> = {
-  maniac: { icon: Flame, ru: 'Маньяк', en: 'Maniac' },
-  station: { icon: Fish, ru: 'Колл-станция', en: 'Calling station' },
-  loose_passive: { icon: Turtle, ru: 'Лузово-пассивный', en: 'Loose passive' },
+/**
+ * Opponent archetypes (agreed rules live on the server): icon, names and, for fish, the colour
+ * of the coach's model (Inferno / GreenLine "Изолейт фиша в позиции").
+ */
+export const ARCHETYPES: Record<HudArchetype, { icon: LucideIcon; ru: string; en: string; fish?: string }> = {
+  passive_phone: { icon: Phone, ru: 'Пасс-телефон', en: 'Passive phone', fish: '#22c55e' },
+  aggro_phone: { icon: PhoneCall, ru: 'Агро-телефон', en: 'Aggro phone', fish: '#f59e0b' },
+  passive_folder: { icon: Turtle, ru: 'Пасс-фолдер', en: 'Passive folder', fish: '#9ca3af' },
+  aggro_folder: { icon: Swords, ru: 'Агро-фолдер', en: 'Aggro folder', fish: '#60a5fa' },
+  maniac: { icon: Flame, ru: 'Маньяк', en: 'Maniac', fish: '#ef4444' },
   lag: { icon: Zap, ru: 'LAG', en: 'LAG' },
   tag: { icon: Shield, ru: 'TAG / рег', en: 'TAG / reg' },
   nit: { icon: Mountain, ru: 'Нит', en: 'Nit' },
   tight_passive: { icon: Rat, ru: 'Тайт-пассивный', en: 'Tight passive' },
 };
 
+export type HintRow = { k?: string; t: string };
+
 /**
- * Play hints against each archetype (2-3 short lines in the hover card). Draft wording, to be
- * tuned with the user: general 6-max NL adjustments, not solver output.
+ * Play hints per archetype. Fish: the coach's slides (isolate width, value, bluff, our checks
+ * in position) plus his research figure "after we check the turn, he bets the river N%".
+ * Regulars: draft wording, general 6-max NL adjustments.
  */
-export const ARCHETYPE_HINTS: Record<HudArchetype, string[]> = {
+export const ARCHETYPE_HINTS: Record<HudArchetype, HintRow[]> = {
+  passive_phone: [
+    { k: 'Изолейт', t: 'Широко, руками с вэлью — доезжает, фолд-эквити нет' },
+    { k: 'Вэлью', t: 'B-B по умолчанию, сайз по руке' },
+    { k: 'Блеф', t: 'Бет + гивап, дешёвые отложенные' },
+    { k: 'Чек IP', t: 'Нужна причина: блефов он не даст' },
+    { k: 'Ривер', t: 'После чека тёрна ставит 37% — кетч только где много недоездов' },
+  ],
+  aggro_phone: [
+    { k: 'Изолейт', t: 'Уже медианы, выше по картам: K6s > 76s' },
+    { k: 'Вэлью', t: 'Фастплей, дорого и сразу' },
+    { k: 'Блеф', t: 'Голый блеф флопа — нет; гивап' },
+    { k: 'Чек IP', t: 'B-X-C со слабым ШДВ' },
+    { k: 'Ривер', t: 'После чека тёрна ставит 56% — колл A-high, покеты, нижние пары' },
+  ],
+  passive_folder: [
+    { k: 'Изолейт', t: 'Максимально широко — сдаётся' },
+    { k: 'Вэлью', t: 'Тонкое вэлью не оплатит' },
+    { k: 'Блеф', t: 'Цбет почти автопрофит, баррелим' },
+    { k: 'Чек IP', t: 'Чекаем средние: сам ставит редко' },
+    { k: 'Ривер', t: 'После чека тёрна ставит 40%' },
+  ],
+  aggro_folder: [
+    { k: 'Изолейт', t: 'Шире медианы, руки, которые держат рейз' },
+    { k: 'Вэлью', t: 'Ставим сами; на рейз — по руке' },
+    { k: 'Блеф', t: 'Работает, но аккуратно с уязвимыми к рейзу' },
+    { k: 'Чек IP', t: 'Часто ставит потом — кетчим' },
+    { k: 'Ривер', t: 'После чека тёрна ставит 60%' },
+  ],
   maniac: [
-    'Против его 3-бета: 4-бет на вэлью шире, без позиции меньше коллов',
-    'Постфлоп: давай ему ставить, чек-колл и чек-рейз сильными',
-    'Не блефуй в лоб — он не фолдит из принципа',
-  ],
-  station: [
-    'Вэлью-бет тоньше и крупнее на всех улицах',
-    'Блефы почти убрать — он доезжает до вскрытия',
-    'Изолируй его лимпы шире, в позиции',
-  ],
-  loose_passive: [
-    'Изолируй лимпы и ставь контбет часто',
-    'Его рейз или донк на тёрне/ривере — почти всегда сила',
-    'Вэлью тоньше, блефов меньше, чем против рега',
+    { k: 'Изолейт', t: 'Руки на три улицы — воздух не выбить' },
+    { k: 'Вэлью', t: 'Провоцируем, вэлью играем пассивно' },
+    { k: 'Блеф', t: 'Почти нет' },
+    { k: 'Чек IP', t: 'Чек флопа с уязвимыми к агрессии руками' },
+    { k: 'Ривер', t: 'После чека тёрна ставит 72% — коллим' },
   ],
   lag: [
-    'Шире защищайся против опенов, больше 3-бета в позиции',
-    'Ловушки: чек-колл сильными, дай ему блефовать',
-    'Не фолди слишком часто на одну агрессию',
+    { t: 'Шире защищайся против опенов, больше 3-бета в позиции' },
+    { t: 'Ловушки: чек-колл сильными, дай ему блефовать' },
+    { t: 'Не фолди слишком часто на одну агрессию' },
   ],
   tag: [
-    'Стандартная игра, без больших отклонений',
-    'Если Fold to 3B от 55% — 3-бети его опены шире',
-    'Его линии честные: крупная агрессия на ривере — сила',
+    { t: 'Стандартная игра, без больших отклонений' },
+    { t: 'Если Fold to 3B от 55% — 3-бети его опены шире' },
+    { t: 'Его линии честные: крупная агрессия на ривере — сила' },
   ],
   nit: [
-    'Воруй его блайнды; его опены уважай — 3-бет только на вэлью',
-    'Его 3-бет и рейз постфлоп — уважай, фолди маргиналы',
-    'Против его ставок блефуй реже, против чеков — чаще',
+    { t: 'Воруй его блайнды; его опены уважай — 3-бет только на вэлью' },
+    { t: 'Его 3-бет и рейз постфлоп — уважай, фолди маргиналы' },
+    { t: 'Против его ставок блефуй реже, против чеков — чаще' },
   ],
   tight_passive: [
-    'Контбеты и баррели проходят часто',
-    'Его ставка или рейз — почти всегда натс-ориентированно',
-    'Вэлью тоньше не нужно: он платит только сильным',
+    { t: 'Контбеты и баррели проходят часто' },
+    { t: 'Его ставка или рейз — почти всегда натс-ориентированно' },
+    { t: 'Вэлью тоньше не нужно: он платит только сильным' },
   ],
 };
+
+/**
+ * Coach's line cheat sheet against fish ("Игра vs Fish", slide 22): bet sizes in % of pot per
+ * street, X = check. River 50 may be 70; that does not apply to the turn and is no licence to
+ * overbet as a bluff.
+ */
+export const FISH_LINES: [string, string, string, string][] = [
+  ['IP · воздух', '33', '63', '50'],
+  ['IP · линия с чеком', '33', 'X', '50'],
+  ['После чека фиша · воздух', 'X', '50', '50'],
+  ['OOP · бэкдор, без дро тёрна', '30', 'X', '50'],
+  ['OOP · сильное дро, промах', '30', '90', 'X'],
+  ['TP+ на три улицы', '30', '70', '70'],
+  ['Сильное вэлью', '70+', '70+', '70+'],
+  ['Средняя рука IP', '33', 'X', 'колл ≤70'],
+  ['Средняя рука OOP', '30', 'X/C', 'X/C'],
+];
+
+/** Coach's preflop notes against fish (Inferno). */
+export const FISH_PREFLOP = [
+  'Нет инфы — играем как против агро-телефона',
+  'Изолейт с позиции на одну раньше; цель — VPIP 45+, при 55+ с любой позиции',
+  'Неэластичен к сайзу — тестируй 7–8 bb; BvB изолейт широко',
+  'Лучшие флопы — A-high сухие, худшие — низкие связанные',
+];
 
 /** `"
 Маньяк / Maniac"` for panel tooltips, or `""` without an archetype. */
@@ -220,6 +273,73 @@ function ShowdownBar({ wtsd, wsd }: { wtsd: number | null; wsd: number | null })
   );
 }
 
+/** Content of Pasha's line badge: our line so far, the bet to make, its size and street. */
+export function LineHintBody({ line }: { line: HudLineHint }) {
+  const hero = line.hero_line.split('.');
+  const last = hero.pop();
+  return (
+    <span className="hud-line-body" title={`Фиш: ${line.villain_line} · ${line.note}${line.three_bet_pot ? ' · 3-бет банк' : ''}`}>
+      <span className="hud-line-tag">{line.no ? `Паша ${line.no}` : 'Паша'}</span>
+      <span className="hud-line-seq">
+        {hero.length ? <span className="was">{hero.join('.')}.</span> : null}
+        <b>{last}</b>
+      </span>
+      <span className="hud-line-size">
+        {line.size} {line.street}
+      </span>
+      {line.three_bet_pot ? <span className="hud-line-3b">3b</span> : null}
+    </span>
+  );
+}
+
+/** Collapsible cheat sheet (line sizes + preflop) in a fish's card; mouse-only. */
+function FishLines({ afq }: { afq?: number | null }) {
+  const [open, setOpen] = useState(false);
+  const stop = (e: React.SyntheticEvent) => e.stopPropagation();
+  useEffect(() => {
+    // The live overlay clips its window to the card: let it re-measure after the resize.
+    window.dispatchEvent(new Event('hud-region-dirty'));
+  }, [open]);
+  return (
+    <span className="hud-fish" onPointerDown={stop} onMouseDown={stop} onClick={stop}>
+      <button
+        type="button"
+        className="hud-fish-toggle"
+        onClick={(e) => {
+          e.stopPropagation();
+          setOpen((v) => !v);
+        }}
+      >
+        {open ? '▾' : '▸'} Линии и префлоп против фиша
+        {afq != null ? <small> · AFQ {Math.round(afq)}%</small> : <small> · подтип по PFR</small>}
+      </button>
+      {open ? (
+        <>
+          <span className="hud-fish-grid">
+            <span className="h">Спот</span>
+            <span className="h">Флоп</span>
+            <span className="h">Тёрн</span>
+            <span className="h">Ривер</span>
+            {FISH_LINES.map((r) => (
+              <React.Fragment key={r[0]}>
+                <span>{r[0]}</span>
+                <span className="n">{r[1]}</span>
+                <span className="n">{r[2]}</span>
+                <span className="n">{r[3]}</span>
+              </React.Fragment>
+            ))}
+          </span>
+          <span className="hud-card-hints">
+            {FISH_PREFLOP.map((t) => (
+              <span key={t}>{t}</span>
+            ))}
+          </span>
+        </>
+      ) : null}
+    </span>
+  );
+}
+
 /** Note text and colour swatches in the hover card. Swatches work with the mouse only, so they
  * also work on the live overlay, which never takes keyboard focus; text is typed in the popup window. */
 function CardNote({ name, pnote }: { name: string; pnote: PlayerNote | undefined }) {
@@ -273,7 +393,9 @@ function HudCard({
     >
       <span className="hud-card-head">
         {ArchIcon ? <ArchIcon className="hud-arch" strokeWidth={2.4} /> : null}
-        <span className="hud-card-arch">{arch ? arch.ru : 'Без типа'}</span>
+        <span className="hud-card-arch" style={arch?.fish ? { color: arch.fish } : undefined}>
+          {arch ? arch.ru : 'Без типа'}
+        </span>
         <span className="hud-card-meta">
           <span className={bbTone(stats.bb_per_100)}>
             {stats.bb_per_100 === null || !Number.isFinite(stats.bb_per_100)
@@ -284,13 +406,17 @@ function HudCard({
           <span className="hud-card-hands">{fmtHudHands(stats.hands)} рук</span>
         </span>
       </span>
-      {stats.archetype ? (
-        <span className="hud-card-hints">
+      {stats.archetype && ARCHETYPE_HINTS[stats.archetype] ? (
+        <span className={`hud-card-hints${arch?.fish ? ' is-fish' : ''}`}>
           {ARCHETYPE_HINTS[stats.archetype].map((h) => (
-            <span key={h}>{h}</span>
+            <span key={h.t}>
+              {h.k ? <b style={{ color: arch?.fish }}>{h.k}</b> : null}
+              {h.t}
+            </span>
           ))}
         </span>
       ) : null}
+      {arch?.fish ? <FishLines afq={stats.afq} /> : null}
       <span className="hud-card-grid">
         <CardCell label="VPIP" stat="vpip" value={stats.vpip} />
         <CardCell label="PFR" stat="pfr" value={stats.pfr} />

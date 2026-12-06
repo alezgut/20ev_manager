@@ -1,8 +1,8 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { api } from '../../api/client';
 import type { PointerEvent as ReactPointerEvent } from 'react';
-import type { HudConfig, HudDynPanel, HudDynResponse, HudSeat, HudTableResponse } from '../../api/client';
-import { HudStatPanelBody, hudCardPlacement } from './HudStatPanel';
+import type { HudConfig, HudDynPanel, HudDynResponse, HudLineHint, HudSeat, HudTableResponse } from '../../api/client';
+import { HudStatPanelBody, LineHintBody, hudCardPlacement } from './HudStatPanel';
 
 /**
  * Transparent table overlay rendered inside a native, frameless, click-through window that the
@@ -299,6 +299,13 @@ export function HudOverlay() {
     });
   });
 
+  useEffect(() => {
+    // Content inside a card (e.g. the fish cheat sheet) changed size without re-rendering us.
+    const onDirty = () => requestAnimationFrame(() => requestAnimationFrame(() => reportRegion()));
+    window.addEventListener('hud-region-dirty', onDirty);
+    return () => window.removeEventListener('hud-region-dirty', onDirty);
+  }, [reportRegion]);
+
   const collapseTimer = useRef<number | undefined>(undefined);
   const expandHover = useCallback((seatNo: number) => {
     window.clearTimeout(collapseTimer.current);
@@ -585,6 +592,9 @@ export function HudOverlay() {
                 </div>
               );
             })() : null}
+            {dyn?.line && dyn.line.name === seat.name && !seat.is_hero && hoverSeat !== seat.seat_no ? (
+              <LineBadge line={dyn.line} pos={pos} above={below} />
+            ) : null}
             <div
               data-hud-hit=""
               className={`hud-panel${seat.is_hero ? ' is-hero' : ''}${seat.sitting_stats ? ' is-sitting' : ''}`}
@@ -619,6 +629,23 @@ export function HudOverlay() {
             </div>
           );
         })}
+    </div>
+  );
+}
+
+/** Pasha's exploit line against this fish, placed next to his HUD panel. */
+function LineBadge({ line, pos, above }: { line: HudLineHint; pos: { x: number; y: number }; above: boolean }) {
+  return (
+    <div
+      data-hud-hit=""
+      className="hud-line"
+      style={{
+        left: `${pos.x * 100}%`,
+        top: `${pos.y * 100}%`,
+        transform: above ? 'translate(-50%, calc(-100% - 1.15em))' : 'translate(-50%, 1.15em)',
+      }}
+    >
+      <LineHintBody line={line} />
     </div>
   );
 }

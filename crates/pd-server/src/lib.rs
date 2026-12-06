@@ -9,6 +9,7 @@ pub mod handlers_db;
 pub mod handlers_hands;
 pub mod handlers_hud;
 pub mod handlers_notes;
+pub mod fish_lines;
 pub mod hud_live;
 pub mod handlers_players;
 pub mod handlers_popup_catalog;

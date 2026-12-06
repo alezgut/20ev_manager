@@ -962,6 +962,9 @@ pub struct DynCellDto {
 #[derive(Debug, Serialize)]
 pub struct DynPanelDto {
     pub page: String,
+    /// Stable id of this table within the popup (page title + table index), so the overlay can
+    /// remember where the user dragged it.
+    pub key: String,
     pub rows: u32,
     pub cols: u32,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -1094,6 +1097,7 @@ fn visible_panels(model: &DynModel, ctx: &SeatCtx<'_>) -> Vec<DynPanelDto> {
             }
             out.push(DynPanelDto {
                 page: page.title.clone(),
+                key: format!("{}#{}", page.title, panel),
                 rows: rows.len() as u32,
                 cols: col_list.len() as u32,
                 background: page.background.clone(),

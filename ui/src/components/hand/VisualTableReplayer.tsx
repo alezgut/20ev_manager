@@ -32,7 +32,7 @@ import { CardRow, CardTile } from '../CardTile';
 import { registerEscapeHandler } from '../../utils/escapeStack';
 import { getUiPref, setUiPref, subscribeUiPrefs } from '../../utils/uiPrefs';
 import { api } from '../../api/client';
-import type { HudDynSeat, HudLineHint, HudSeatStats } from '../../api/client';
+import type { HudDynPanel, HudDynSeat, HudLineHint, HudSeatStats } from '../../api/client';
 import { DYN_HOVER_SCALE, DYN_PIN_SCALE, DynPanel } from '../hud/HudOverlay';
 import { HudStatPanelBody, LineHintBody, hudCardPlacement } from '../hud/HudStatPanel';
 import {
@@ -431,10 +431,24 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
       return next;
     });
   };
+  // Tables pulled out of the stack: id `<slot>|<table key>` -> top-centre of the table relative
+  // to the seat box centre, in fractions of the table size.
+  const [dynBlocks, setDynBlocks] = useState<Record<string, { dx: number; dy: number }>>(
+    () => getUiPref<Record<string, { dx: number; dy: number }>>('replayer_dyn_blocks', {}) || {}
+  );
+  const saveDynBlock = (id: string, v: { dx: number; dy: number } | null) => {
+    setDynBlocks((prev) => {
+      const next = { ...prev };
+      if (v) next[id] = v;
+      else delete next[id];
+      setUiPref('replayer_dyn_blocks', next);
+      return next;
+    });
+  };
   const [dynPinned, setDynPinned] = useState<Set<string>>(() => new Set());
-  const [dynDrag, setDynDrag] = useState<{ slot: string; dx: number; dy: number } | null>(null);
+  const [dynDrag, setDynDrag] = useState<{ id: string; dx: number; dy: number } | null>(null);
   const dynDragStart = useRef<{
-    slot: string;
+    id: string;
     x: number;
     y: number;
     dx0: number;
@@ -1047,9 +1061,11 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
                 let dynEl: React.ReactNode = null;
                 if (dyn) {
                   const side = pos.x < 30 ? 'l' : pos.x > 70 ? 'r' : pos.y < 50 ? 'b' : 'a';
-                  const off = dynDrag && dynDrag.slot === slot ? dynDrag : dynOffsets[slot] ?? { dx: 0, dy: 0 };
+                  const stackOff = dynOffsets[slot] ?? { dx: 0, dy: 0 };
                   const cw = canvasRef.current?.offsetWidth || 1;
                   const ch = canvasRef.current?.offsetHeight || 1;
+                  const cx = r.L + r.W / 2;
+                  const cy = r.T + r.H / 2;
                   const anchor =
                     side === 'l'
                       ? { x: r.L + r.W + 4, y: r.T + r.H / 2, tr: 'translate(0,-50%)', origin: 'left center' }
@@ -1058,82 +1074,151 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
                         : side === 'b'
                           ? { x: r.L + r.W / 2, y: r.T + r.H + 2, tr: 'translate(-50%,0)', origin: 'center top' }
                           : { x: r.L + r.W / 2, y: r.T - 2, tr: 'translate(-50%,-100%)', origin: 'center bottom' };
-                  const pinned = dynPinned.has(slot);
-                  const hovered = dynHover === slot;
-                  const k = hovered ? (pinned ? DYN_PIN_SCALE * 1.1 : DYN_HOVER_SCALE) : pinned ? DYN_PIN_SCALE : 1;
-                  dynEl = (
-                    <div
-                      className={`hud-dyn-r${pinned ? ' is-pinned' : ''}${hovered ? ' is-hover' : ''}${
-                        dynDrag && dynDrag.slot === slot ? ' is-drag' : ''
-                      }`}
-                      style={{
-                        left: anchor.x + off.dx * cw,
-                        top: anchor.y + off.dy * ch,
-                        transform: `${anchor.tr} scale(${k})`,
-                        transformOrigin: anchor.origin,
-                      }}
-                      title={tr(
-                        'Тащить — левой кнопкой, закрепить увеличенным — правой, сбросить — двойной клик',
-                        'Drag with the left button, pin enlarged with the right, reset with a double click'
-                      )}
-                      onMouseEnter={() => setDynHover(slot)}
-                      onMouseLeave={() => setDynHover((h) => (h === slot ? null : h))}
-                      onContextMenu={(e) => {
+                  const free: { p: HudDynPanel; id: string; off: { dx: number; dy: number } }[] = [];
+                  const stacked: { p: HudDynPanel; id: string }[] = [];
+                  for (const p of dyn.panels) {
+                    const id = `${slot}|${p.key}`;
+                    const off = dynDrag && dynDrag.id === id ? dynDrag : dynBlocks[id];
+                    if (off) free.push({ p, id, off });
+                    else stacked.push({ p, id });
+                  }
+                  const blockProps = (id: string, origin: string) => {
+                    const pinned = dynPinned.has(id);
+                    const hovered = dynHover === id;
+                    const k = hovered ? (pinned ? DYN_PIN_SCALE * 1.1 : DYN_HOVER_SCALE) : pinned ? DYN_PIN_SCALE : 1;
+                    return {
+                      className: `hud-dyn-rb${pinned ? ' is-pinned' : ''}${hovered ? ' is-hover' : ''}${
+                        dynDrag && dynDrag.id === id ? ' is-drag' : ''
+                      }`,
+                      k,
+                      title: tr(
+                        'Тащить — левой кнопкой, закрепить увеличенным — правой, вернуть на место — двойной клик',
+                        'Drag with the left button, pin enlarged with the right, put back with a double click'
+                      ),
+                      onMouseEnter: () => setDynHover(id),
+                      onMouseLeave: () => setDynHover((h) => (h === id ? null : h)),
+                      onContextMenu: (e: React.MouseEvent) => {
                         e.preventDefault();
                         e.stopPropagation();
                         setDynPinned((prev) => {
                           const next = new Set(prev);
-                          if (next.has(slot)) next.delete(slot);
-                          else next.add(slot);
+                          if (next.has(id)) next.delete(id);
+                          else next.add(id);
                           return next;
                         });
-                      }}
-                      onDoubleClick={() => {
-                        saveDynOffset(slot, null);
+                      },
+                      onDoubleClick: () => {
+                        // A pulled-out table goes back to the stack; in the stack, the stack's
+                        // own (older) offset is cleared.
+                        if (dynBlocks[id]) saveDynBlock(id, null);
+                        else saveDynOffset(slot, null);
                         setDynPinned((prev) => {
                           const next = new Set(prev);
-                          next.delete(slot);
+                          next.delete(id);
                           return next;
                         });
-                      }}
-                      onPointerDown={(e) => {
+                      },
+                      onPointerDown: (e: React.PointerEvent<HTMLDivElement>) => {
                         if (e.button !== 0) return;
                         e.preventDefault();
                         e.stopPropagation();
-                        (e.currentTarget as HTMLElement).setPointerCapture(e.pointerId);
-                        dynDragStart.current = { slot, x: e.clientX, y: e.clientY, dx0: off.dx, dy0: off.dy, cw, ch, moved: false };
-                      }}
-                      onPointerMove={(e) => {
+                        e.currentTarget.setPointerCapture(e.pointerId);
+                        // Where the table is drawn now, unzoomed, in canvas pixels.
+                        const cr = canvasRef.current?.getBoundingClientRect();
+                        const sx = cr && cr.width > 0 ? cw / cr.width : 1;
+                        const sy = cr && cr.height > 0 ? ch / cr.height : 1;
+                        const b = e.currentTarget.getBoundingClientRect();
+                        const ox = origin.startsWith('left') ? b.left : origin.startsWith('right') ? b.right : b.left + b.width / 2;
+                        const oy = origin.endsWith('top') ? b.top : origin.endsWith('bottom') ? b.bottom : b.top + b.height / 2;
+                        const midX = ox + (b.left + b.width / 2 - ox) / k;
+                        const top = oy + (b.top - oy) / k;
+                        const px = (midX - (cr?.left ?? 0)) * sx;
+                        const py = (top - (cr?.top ?? 0)) * sy;
+                        dynDragStart.current = {
+                          id,
+                          x: e.clientX,
+                          y: e.clientY,
+                          dx0: (px - cx) / cw,
+                          dy0: (py - cy) / ch,
+                          cw,
+                          ch,
+                          moved: false,
+                        };
+                      },
+                      onPointerMove: (e: React.PointerEvent<HTMLDivElement>) => {
                         const d = dynDragStart.current;
-                        if (!d || d.slot !== slot) return;
+                        if (!d || d.id !== id) return;
                         // Screen pixels to canvas pixels (the canvas may be scaled by the window).
-                        const rect = canvasRef.current?.getBoundingClientRect();
-                        const sx = rect && rect.width > 0 ? d.cw / rect.width : 1;
-                        const sy = rect && rect.height > 0 ? d.ch / rect.height : 1;
+                        const cr = canvasRef.current?.getBoundingClientRect();
+                        const sx = cr && cr.width > 0 ? d.cw / cr.width : 1;
+                        const sy = cr && cr.height > 0 ? d.ch / cr.height : 1;
                         const mx = (e.clientX - d.x) * sx;
                         const my = (e.clientY - d.y) * sy;
                         if (!d.moved && Math.abs(mx) + Math.abs(my) < 3) return;
                         d.moved = true;
-                        setDynDrag({ slot, dx: d.dx0 + mx / d.cw, dy: d.dy0 + my / d.ch });
-                      }}
-                      onPointerUp={(e) => {
+                        setDynDrag({ id, dx: d.dx0 + mx / d.cw, dy: d.dy0 + my / d.ch });
+                      },
+                      onPointerUp: (e: React.PointerEvent<HTMLDivElement>) => {
                         const d = dynDragStart.current;
                         dynDragStart.current = null;
                         try {
-                          (e.currentTarget as HTMLElement).releasePointerCapture(e.pointerId);
+                          e.currentTarget.releasePointerCapture(e.pointerId);
                         } catch {
                           /* already released */
                         }
-                        if (d && d.moved && dynDrag && dynDrag.slot === slot) {
-                          saveDynOffset(slot, { dx: dynDrag.dx, dy: dynDrag.dy });
+                        if (d && d.moved && dynDrag && dynDrag.id === id) {
+                          saveDynBlock(id, { dx: dynDrag.dx, dy: dynDrag.dy });
                         }
                         setDynDrag(null);
-                      }}
-                    >
-                      {dyn.panels.map((p, i) => (
-                        <DynPanel key={`${p.page}:${i}`} panel={p} />
-                      ))}
-                    </div>
+                      },
+                      onPointerCancel: () => {
+                        dynDragStart.current = null;
+                        setDynDrag(null);
+                      },
+                    };
+                  };
+                  dynEl = (
+                    <>
+                      {stacked.length > 0 ? (
+                        <div
+                          className="hud-dyn-r"
+                          style={{
+                            left: anchor.x + stackOff.dx * cw,
+                            top: anchor.y + stackOff.dy * ch,
+                            transform: anchor.tr,
+                          }}
+                        >
+                          {stacked.map(({ p, id }) => {
+                            const { k, ...rest } = blockProps(id, anchor.origin);
+                            return (
+                              <DynPanel
+                                key={id}
+                                panel={p}
+                                style={{ transform: `scale(${k})`, transformOrigin: anchor.origin }}
+                                {...rest}
+                              />
+                            );
+                          })}
+                        </div>
+                      ) : null}
+                      {free.map(({ p, id, off }) => {
+                        const { k, className, ...rest } = blockProps(id, 'center top');
+                        return (
+                          <DynPanel
+                            key={id}
+                            panel={p}
+                            className={`hud-dyn-rfree ${className}`}
+                            style={{
+                              left: cx + off.dx * cw,
+                              top: cy + off.dy * ch,
+                              transform: `translate(-50%,0) scale(${k})`,
+                              transformOrigin: 'center top',
+                            }}
+                            {...rest}
+                          />
+                        );
+                      })}
+                    </>
                   );
                 }
                 const lineEl =

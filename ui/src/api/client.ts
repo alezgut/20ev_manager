@@ -1540,6 +1540,8 @@ export interface HudDynCell {
 
 export interface HudDynPanel {
   page: string;
+  /** Stable id of the table within the popup (page title + table index). */
+  key: string;
   rows: number;
   cols: number;
   background?: string;

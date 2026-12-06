@@ -74,6 +74,11 @@ struct LogTail {
     labels: HashMap<String, String>,
     /// Table key -> hand in progress (or the last one).
     hands: HashMap<String, LiveHand>,
+    /// Client view number (`13` in `[table] 13 ...` and in the window title `Winamax Nevada 13`)
+    /// -> table key. Fast-fold (Escape) windows are titled `<pool> <view>`.
+    views: HashMap<String, String>,
+    /// Table key -> login whose hole cards the log shows (the hero).
+    heroes: HashMap<String, String>,
 }
 
 fn log_tail() -> &'static Mutex<LogTail> {
@@ -146,7 +151,11 @@ impl LogTail {
             }
             return;
         }
-        if let Some((rk, ev)) = parse_table_line(line) {
+        if let Some((view, rk, ev)) = parse_table_line(line) {
+            self.views.insert(view, rk.clone());
+            if let TableLine::Event(LiveEvent::Cards { login, .. }) = &ev {
+                self.heroes.insert(rk.clone(), login.clone());
+            }
             match ev {
                 TableLine::Hand(id) => {
                     self.hands.insert(
@@ -183,11 +192,11 @@ fn attr(line: &str, key: &str) -> Option<String> {
     Some(line[pos..end].to_string())
 }
 
-fn parse_table_line(line: &str) -> Option<(String, TableLine)> {
+fn parse_table_line(line: &str) -> Option<(String, String, TableLine)> {
     let idx = line.find(" [table] ")?;
     let rest = &line[idx + " [table] ".len()..];
     let mut it = rest.splitn(4, ' ');
-    let _view = it.next()?;
+    let view = it.next()?.to_string();
     let rk = it.next()?.to_string();
     let verb = it.next()?;
     let tail = it.next().unwrap_or("");
@@ -220,7 +229,7 @@ fn parse_table_line(line: &str) -> Option<(String, TableLine)> {
         "gain" => TableLine::Gain,
         _ => return None,
     };
-    Some((rk, ev))
+    Some((view, rk, ev))
 }
 
 fn parse_router_label(line: &str) -> Option<(String, String)> {
@@ -258,7 +267,8 @@ fn percent_decode(s: &str) -> String {
     String::from_utf8_lossy(&out).to_string()
 }
 
-/// Current (or last) hand of the table whose label is `table_name`.
+/// Current (or last) hand of the table whose label is `table_name` (or, for an Escape window
+/// `Nevada 13`, of the fast-fold table behind view 13).
 pub fn live_hand_for_table(table_name: &str) -> Option<LiveHand> {
     let mut t = log_tail().lock().ok()?;
     t.refresh();
@@ -267,8 +277,57 @@ pub fn live_hand_for_table(table_name: &str) -> Option<LiveHand> {
         .iter()
         .filter(|(_, l)| l.as_str() == table_name)
         .map(|(rk, _)| rk.clone())
-        .find(|rk| t.hands.contains_key(rk))?;
+        .find(|rk| t.hands.contains_key(rk))
+        .or_else(|| fast_fold_rk(&t, table_name))?;
     t.hands.get(&rk).cloned()
+}
+
+fn fast_fold_rk(t: &LogTail, table_name: &str) -> Option<String> {
+    let (_, view) = table_name.trim().rsplit_once(' ')?;
+    if view.is_empty() || !view.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    t.views.get(view).filter(|rk| rk.starts_with("gf.")).cloned()
+}
+
+/// Fast-fold (Escape) table behind a window title like `Nevada 13`: its routing key and the
+/// hero's login (when the log has shown his cards there).
+pub fn fast_fold_table(table_name: &str) -> Option<(String, Option<String>)> {
+    let mut t = log_tail().lock().ok()?;
+    t.refresh();
+    let rk = fast_fold_rk(&t, table_name)?;
+    let hero = t.heroes.get(&rk).cloned();
+    Some((rk, hero))
+}
+
+/// Hand-history text of an Escape table's current seating (from the client protocol log), in the
+/// shape of a previous hand: the dynamic HUD then rebuilds the hand in progress from it.
+pub fn fast_fold_seating_text(table_name: &str, hero: Option<&str>) -> Option<String> {
+    let (rk, log_hero) = fast_fold_table(table_name)?;
+    let st = crate::winamax_ipc::table_status(&rk)?;
+    let pool = table_name.trim().rsplit_once(' ').map(|(p, _)| p).unwrap_or(table_name);
+    let mut out = format!(
+        "Winamax Poker - CashGame - HandId: #{} - Holdem no limit ({}€/{}€) - 2026/01/01 00:00:00 UTC
+",
+        st.hand_id, st.sb, st.bb
+    );
+    out.push_str(&format!(
+        "Table: '{}' 6-max (real money) Seat #{} is the button
+",
+        pool,
+        st.button_seat.unwrap_or(1)
+    ));
+    for s in &st.seats {
+        out.push_str(&format!("Seat {}: {} ({}€)
+", s.seat_no, s.login, s.stack));
+    }
+    out.push_str("*** ANTE/BLINDS ***
+");
+    if let Some(h) = log_hero.as_deref().or(hero) {
+        out.push_str(&format!("Dealt to {h} [Xx Xx]
+"));
+    }
+    Some(out)
 }
 
 // ============================================================================================
@@ -1172,11 +1231,17 @@ fn prepare(
     };
     let mut dirs: Vec<PathBuf> = hh_dirs.iter().map(PathBuf::from).collect();
     dirs.extend(winamax_history_dirs());
-    let Some(path) = find_table_file(&dirs, table_name) else {
-        return Ok(Err("hand history file not found".into()));
-    };
-    let Some(prev_text) = read_last_hand(&path).ok().flatten() else {
-        return Ok(Err("no previous hand in the history file".into()));
+    let prev_text = if let Some(text) = fast_fold_seating_text(table_name, None) {
+        // Escape: players change every hand; the seating comes from the protocol log.
+        text
+    } else {
+        let Some(path) = find_table_file(&dirs, table_name) else {
+            return Ok(Err("hand history file not found".into()));
+        };
+        let Some(prev_text) = read_last_hand(&path).ok().flatten() else {
+            return Ok(Err("no previous hand in the history file".into()));
+        };
+        prev_text
     };
     let Some(prev) = parse_prev_hand(&prev_text) else {
         return Ok(Err("previous hand not readable".into()));

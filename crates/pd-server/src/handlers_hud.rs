@@ -774,6 +774,9 @@ pub async fn hud_table(
     let resp = tokio::task::spawn_blocking(move || -> ApiResult<HudTableResponse> {
         let mut dirs: Vec<PathBuf> = cfg.hh_dirs.iter().map(PathBuf::from).collect();
         dirs.extend(winamax_history_dirs());
+        if let Some(resp) = fast_fold_response(&state_cl, &table_name, &dirs) {
+            return Ok(resp);
+        }
         let Some(path) = find_table_file(&dirs, &table_name) else {
             return Ok(HudTableResponse::not_found(&table_name, "hand history file not found"));
         };
@@ -859,6 +862,86 @@ pub async fn hud_table(
         .collect();
     request_afq(&state, &fish);
     Ok(Json(resp))
+}
+
+/// Hero login from the newest hand-history file (`Dealt to <hero> [..]`).
+fn hero_from_history(dirs: &[PathBuf]) -> Option<String> {
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    for dir in dirs {
+        let Ok(rd) = std::fs::read_dir(dir) else { continue };
+        for ent in rd.flatten() {
+            let Ok(meta) = ent.metadata() else { continue };
+            if !meta.is_file() {
+                continue;
+            }
+            let t = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            if best.as_ref().is_none_or(|(bt, _)| t > *bt) {
+                best = Some((t, ent.path()));
+            }
+        }
+    }
+    let text = read_last_hand(&best?.1).ok().flatten()?;
+    text.lines()
+        .find_map(|l| l.trim().strip_prefix("Dealt to "))
+        .and_then(|r| r.rsplit_once(" [").map(|(n, _)| n.trim().to_string()))
+}
+
+/// Escape (fast-fold) window `Nevada 13`: the players change every hand and the history file is
+/// written only after it, so the seating comes from the client's protocol log (`TABLE:STATUS`).
+fn fast_fold_response(state: &AppState, table_name: &str, dirs: &[PathBuf]) -> Option<HudTableResponse> {
+    let (rk, log_hero) = crate::hud_live::fast_fold_table(table_name)?;
+    let Some(st) = crate::winamax_ipc::table_status(&rk) else {
+        return Some(HudTableResponse::not_found(table_name, "fast-fold table: no seating yet"));
+    };
+    let hero = log_hero.or_else(|| hero_from_history(dirs));
+    let db_arc = state.active_db().ok().map(|(_, db)| db);
+    let db_guard = db_arc.as_ref().and_then(|d| d.read().ok());
+    let mut seats = Vec::with_capacity(st.seats.len());
+    let mut hero_seat = None;
+    for s in &st.seats {
+        let is_hero = hero.as_deref() == Some(s.login.as_str());
+        if is_hero {
+            hero_seat = Some(s.seat_no);
+        }
+        let (player_id, stats) = match &db_guard {
+            Some(db) => {
+                let pid = db.resolve_player_id(Room::Winamax, &s.login).ok().flatten();
+                let stats = pid
+                    .and_then(|p| db.get_player_summary(p).ok().flatten())
+                    .filter(|sum| sum.hands > 0)
+                    .map(|sum| HudSeatStats::from_summary(&sum));
+                (pid, stats)
+            }
+            None => (None, None),
+        };
+        seats.push(HudSeatDto {
+            seat_no: s.seat_no,
+            name: s.login.clone(),
+            stack_bb: Some(s.stack / st.bb),
+            is_hero,
+            is_button: Some(s.seat_no) == st.button_seat,
+            anonymous: false,
+            player_id,
+            stats,
+            sitting_stats: false,
+        });
+    }
+    let age = st.received.elapsed().as_secs();
+    Some(HudTableResponse {
+        found: true,
+        reason: None,
+        room: "winamax".into(),
+        table_name: table_name.to_string(),
+        hand_id: Some(st.hand_id),
+        table_max: 6,
+        button_seat: st.button_seat.unwrap_or(0),
+        hero_seat,
+        anonymous_table: false,
+        file_name: None,
+        // The seating is current as long as the client keeps sending it.
+        file_age_secs: Some(age.min(1)),
+        seats,
+    })
 }
 
 /// Fish whose subtype still comes from the PFR proxy.

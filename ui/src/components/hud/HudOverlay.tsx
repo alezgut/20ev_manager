@@ -264,12 +264,20 @@ export function HudOverlay() {
       if (skipMore && el.hasAttribute('data-hud-more')) return;
       const r = el.getBoundingClientRect();
       if (r.width > 0 && r.height > 0) {
+        // Corner radius as drawn (CSS transforms such as the hover zoom scale it too), so the
+        // window region follows the panel's real shape instead of a pill shape.
+        const css = getComputedStyle(el).borderTopLeftRadius;
+        const raw = parseFloat(css) || 0;
+        const k = el.offsetWidth > 0 ? r.width / el.offsetWidth : 1;
+        let radius = css.trim().endsWith('%') ? (raw / 100) * Math.min(r.width, r.height) : raw * k;
         let box = [r.left, r.top, r.width, r.height];
         if (adjust && adjust.root.contains(el)) {
           // Rectangle the element will have once its block is rescaled by `ratio` around (ox, oy).
           const { ox, oy, ratio } = adjust;
           box = [ox + (r.left - ox) * ratio, oy + (r.top - oy) * ratio, r.width * ratio, r.height * ratio];
+          radius *= ratio;
         }
+        box.push(Math.min(radius, Math.min(box[2], box[3]) / 2));
         rects.push(box.map((v) => Math.round(v * 100) / 100));
       }
     });

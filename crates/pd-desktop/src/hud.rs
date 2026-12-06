@@ -35,8 +35,10 @@ pub fn winamax_table_name_from_title(title: &str) -> Option<&str> {
     Some(name)
 }
 
-/// Parses `{"type":"hud_region","rects":[[x,y,w,h],...]}` posted by the overlay page (CSS px).
-pub fn parse_region_message(msg: &str) -> Option<Vec<[f64; 4]>> {
+/// Parses `{"type":"hud_region","rects":[[x,y,w,h,radius?],...]}` posted by the overlay page
+/// (CSS px). `radius` is the panel's corner radius; without it (or when negative) the corner is
+/// derived from the height, which fits pill-shaped capsules only.
+pub fn parse_region_message(msg: &str) -> Option<Vec<[f64; 5]>> {
     let v: serde_json::Value = serde_json::from_str(msg).ok()?;
     if v.get("type")?.as_str()? != "hud_region" {
         return None;
@@ -44,10 +46,10 @@ pub fn parse_region_message(msg: &str) -> Option<Vec<[f64; 4]>> {
     let mut out = Vec::new();
     for r in v.get("rects")?.as_array()?.iter().take(32) {
         let a = r.as_array()?;
-        if a.len() != 4 {
+        if a.len() != 4 && a.len() != 5 {
             return None;
         }
-        let mut q = [0f64; 4];
+        let mut q = [0f64, 0.0, 0.0, 0.0, -1.0];
         for (i, x) in a.iter().enumerate() {
             let f = x.as_f64()?;
             if !f.is_finite() {
@@ -242,7 +244,7 @@ mod imp {
 
     #[derive(Default, Clone)]
     struct RegionState {
-        panels: Vec<[f64; 4]>,
+        panels: Vec<[f64; 5]>,
         occluders: Vec<[i32; 4]>,
         origin: (i32, i32),
     }
@@ -288,7 +290,12 @@ mod imp {
                 if rr <= l || b <= t {
                     continue;
                 }
-                let corner = ((b - t) * 4 / 5).max(2);
+                let corner = if r[4] >= 0.0 {
+                    // Ellipse diameter = 2 * radius, capped by the panel's own size.
+                    ((r[4] * 2.0 * scale).round() as i32).min(rr - l).min(b - t).max(0)
+                } else {
+                    ((b - t) * 4 / 5).max(2)
+                };
                 // CreateRoundRectRgn excludes the right/bottom edge, hence the +1.
                 let part = CreateRoundRectRgn(l, t, rr + 1, b + 1, corner, corner);
                 if !part.is_null() {
@@ -314,7 +321,7 @@ mod imp {
 
     /// Limits the overlay's visible + clickable area to `rects_css` (CSS px of the WebView),
     /// minus whatever currently covers the table.
-    pub fn set_click_region(overlay: isize, rects_css: &[[f64; 4]]) {
+    pub fn set_click_region(overlay: isize, rects_css: &[[f64; 5]]) {
         let st = REGION_STATE.with(|m| {
             let mut m = m.borrow_mut();
             let e = m.entry(overlay).or_default();
@@ -395,7 +402,7 @@ mod imp {
         false
     }
     pub fn configure_overlay(_overlay: isize, _table: isize) {}
-    pub fn set_click_region(_overlay: isize, _rects_css: &[[f64; 4]]) {}
+    pub fn set_click_region(_overlay: isize, _rects_css: &[[f64; 5]]) {}
     pub fn forget_overlay(_overlay: isize) {}
     pub fn place_overlay(_overlay: isize, _t: &HudTableWindow) {}
     pub fn hide_overlay(_overlay: isize) {}
@@ -417,8 +424,8 @@ mod tests {
 
     #[test]
     fn region_messages() {
-        let r = parse_region_message(r#"{"type":"hud_region","rects":[[10,20,30,40],[0,0,0,5]]}"#).unwrap();
-        assert_eq!(r, vec![[10.0, 20.0, 30.0, 40.0]]);
+        let r = parse_region_message(r#"{"type":"hud_region","rects":[[10,20,30,40],[0,0,0,5],[1,2,3,4,6]]}"#).unwrap();
+        assert_eq!(r, vec![[10.0, 20.0, 30.0, 40.0, -1.0], [1.0, 2.0, 3.0, 4.0, 6.0]]);
         assert_eq!(parse_region_message(r#"{"type":"hud_region","rects":[]}"#), Some(vec![]));
         assert!(parse_region_message(r#"{"type":"other"}"#).is_none());
         assert!(parse_region_message("not json").is_none());

@@ -23,7 +23,7 @@ interface PlayerGraphModalProps {
   onPickSubject: () => void;
 }
 
-const GRAPH_PALETTE: Record<
+export const GRAPH_PALETTE: Record<
   UiTheme,
   {
     net: string;

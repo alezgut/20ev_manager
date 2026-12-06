@@ -1315,6 +1315,13 @@ fn currency_code_str(raw: u8) -> &'static str {
     }
 }
 
+/// One hand of one player in the pot-report row format (board, pot, invested, stack, pot type),
+/// for lists outside the pot report (session hands).
+pub fn describe_hand(hand: &HandRec, player: &PlayerHandRec, events: &[EventV2Rec]) -> PotTopHand {
+    let a = analyze_hand(hand, player, events, PotReportStackBasis::Effective, AllInMode::default(), None);
+    make_top_hand(hand, player, &a)
+}
+
 fn make_top_hand(hand: &HandRec, player: &PlayerHandRec, a: &AnalyzedHand) -> PotTopHand {
     let hole_len = (player.hole_len as usize).min(player.hole_cards.len());
     let board_len = (hand.board_lens[0] as usize).min(5);

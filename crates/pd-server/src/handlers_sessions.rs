@@ -63,6 +63,21 @@ pub struct SessionHandDto {
     pub had_allin: bool,
     /// Why the hand is marked (`big_win`, `big_loss`, `allin_lucky`, `allin_unlucky`); empty if not.
     pub marks: Vec<&'static str>,
+    /// Pot-report row fields (session hand list only; absent in the session summaries).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub board: Option<Vec<String>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pot_bb: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub invested_bb: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stack_bb: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pot_type: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub players_on_flop: Option<u8>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub allin_preflop: Option<bool>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -107,7 +122,7 @@ pub struct SessionHandsResponse {
     pub hands: Vec<SessionHandDto>,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Row {
     ts: i64,
     uid: u64,
@@ -115,6 +130,7 @@ struct Row {
     table_max: u8,
     currency: u8,
     rec: PlayerHandRec,
+    detail: Option<pd_stats::PotTopHand>,
 }
 
 fn position_label(p: u8) -> &'static str {
@@ -195,6 +211,13 @@ fn hand_dto(r: &Row) -> SessionHandDto {
         went_to_sd: flags & pf_flags::WENT_TO_SD != 0,
         had_allin,
         marks,
+        board: r.detail.as_ref().map(|d| d.board.clone()),
+        pot_bb: r.detail.as_ref().map(|d| d.pot_bb),
+        invested_bb: r.detail.as_ref().map(|d| d.invested_bb),
+        stack_bb: r.detail.as_ref().map(|d| d.stack_bb),
+        pot_type: r.detail.as_ref().map(|d| d.pot_type.clone()),
+        players_on_flop: r.detail.as_ref().map(|d| d.players_on_flop),
+        allin_preflop: r.detail.as_ref().map(|d| d.allin_preflop),
     }
 }
 
@@ -205,6 +228,7 @@ fn collect_rows(
     spec: &SubjectSpec,
     filter: Option<&FilterSpec>,
     window: Option<(i64, i64)>,
+    detail: bool,
     cancel: &AtomicBool,
 ) -> ApiResult<(Vec<Row>, String)> {
     let (subject, label) = resolve_subject_global(state, db, spec)?;
@@ -275,6 +299,13 @@ fn collect_rows(
             if !compiled.matches_hand(hand, &rec) {
                 continue;
             }
+            let detail = if detail {
+                seg.read_hand_events(hand)
+                    .ok()
+                    .map(|ev| pd_stats::pot_report::describe_hand(hand, &rec, &ev))
+            } else {
+                None
+            };
             rows.push(Row {
                 ts: hand.timestamp_utc,
                 uid: hand.hand_uid,
@@ -282,6 +313,7 @@ fn collect_rows(
                 table_max: hand.table_max,
                 currency: hand.currency,
                 rec,
+                detail,
             });
         }
     }
@@ -415,7 +447,7 @@ pub async fn list_sessions(
     let gap_minutes = req.gap_minutes.unwrap_or(DEFAULT_GAP_MINUTES).clamp(5, 24 * 60);
     let resp = run_blocking(&state, move |st, db, cancel| {
         let t0 = Instant::now();
-        let (rows, label) = collect_rows(st, db, &req.subject, req.filter.as_ref(), None, cancel)?;
+        let (rows, label) = collect_rows(st, db, &req.subject, req.filter.as_ref(), None, false, cancel)?;
         let mut sessions: Vec<SessionDto> = split_sessions(&rows, gap_minutes as i64 * 60)
             .into_iter()
             .map(summarize)
@@ -448,6 +480,7 @@ pub async fn session_hands(
             &req.subject,
             req.filter.as_ref(),
             Some((req.from_utc, req.to_utc)),
+            true,
             cancel,
         )?;
         Ok(SessionHandsResponse {
@@ -470,7 +503,7 @@ mod tests {
     }
 
     fn row(ts: i64, uid: u64) -> Row {
-        Row { ts, uid, bb_units: 3000, table_max: 5, currency: 1, rec: zeroed_rec() }
+        Row { ts, uid, bb_units: 3000, table_max: 5, currency: 1, rec: zeroed_rec(), detail: None }
     }
 
     #[test]

@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { RefreshCw } from 'lucide-react';
+import { CloudLightning, Clover, RefreshCw, TrendingDown, TrendingUp } from 'lucide-react';
 import { api } from '../api/client';
 import type {
   FilterSpec,
@@ -10,8 +10,12 @@ import type {
   SessionsResponse,
   SubjectSpec,
 } from '../api/types';
+import { CardRow } from '../components/CardTile';
+import { GRAPH_PALETTE } from '../components/PlayerGraphModal';
+import { SessionGraph, type GraphUnit } from '../components/SessionGraph';
+import { useTheme } from '../theme';
 import { useI18n } from '../i18n';
-import { fmtInt, fmtNum, fmtPct } from '../utils/format';
+import { fmtInt, fmtPct, fmtSigned } from '../utils/format';
 import { getUiPref, setUiPref } from '../utils/uiPrefs';
 
 interface SessionsViewProps {
@@ -73,59 +77,19 @@ function stakesLabel(stakes: number[], sizes: number[]): string {
 
 const MARK_ORDER: SessionHandMark[] = ['big_win', 'big_loss', 'allin_lucky', 'allin_unlucky'];
 
-/** Cumulative net/EV (bb) chart over the hands of one session. */
-const SessionChart: React.FC<{ hands: SessionHandDto[]; tr: (ru: string, en: string) => string }> = ({ hands, tr }) => {
-  const W = 760;
-  const H = 220;
-  const P = { l: 44, r: 12, t: 12, b: 22 };
-  const chart = useMemo(() => {
-    let net = 0;
-    let ev = 0;
-    const pts = [{ net: 0, ev: 0 }];
-    for (const h of hands) {
-      net += h.net_bb;
-      ev += h.ev_bb;
-      pts.push({ net, ev });
-    }
-    const vals = pts.flatMap((p) => [p.net, p.ev]);
-    let lo = Math.min(0, ...vals);
-    let hi = Math.max(0, ...vals);
-    if (hi - lo < 10) {
-      hi += 5;
-      lo -= 5;
-    }
-    const x = (i: number) => P.l + (i / Math.max(1, pts.length - 1)) * (W - P.l - P.r);
-    const y = (v: number) => P.t + ((hi - v) / (hi - lo)) * (H - P.t - P.b);
-    const path = (k: 'net' | 'ev') => pts.map((p, i) => `${i ? 'L' : 'M'}${x(i).toFixed(1)},${y(p[k]).toFixed(1)}`).join('');
-    const ticks = [hi, (hi + lo) / 2, lo];
-    const marks = hands
-      .map((h, i) => ({ h, i: i + 1 }))
-      .filter(({ h }) => h.marks.length > 0)
-      .map(({ h, i }) => ({ cx: x(i), cy: y(pts[i].net), win: h.net_bb >= 0 }));
-    return { net: path('net'), ev: path('ev'), y0: y(0), ticks, y, marks };
-  }, [hands]);
-  return (
-    <svg viewBox={`0 0 ${W} ${H}`} className="pd-sess-chart" role="img" aria-label={tr('График сессии', 'Session graph')}>
-      {chart.ticks.map((t) => (
-        <g key={t}>
-          <line x1={P.l} x2={W - P.r} y1={chart.y(t)} y2={chart.y(t)} className="grid" />
-          <text x={P.l - 6} y={chart.y(t) + 4} textAnchor="end" className="tick">
-            {fmtNum(t, 0)}
-          </text>
-        </g>
-      ))}
-      <line x1={P.l} x2={W - P.r} y1={chart.y0} y2={chart.y0} className="zero" />
-      <path d={chart.ev} className="ev" fill="none" />
-      <path d={chart.net} className="net" fill="none" />
-      {chart.marks.map((m, i) => (
-        <circle key={i} cx={m.cx} cy={m.cy} r={3.2} className={m.win ? 'mk-win' : 'mk-loss'} />
-      ))}
-      <text x={W - P.r} y={H - 6} textAnchor="end" className="tick">
-        {tr(`${hands.length} рук · bb`, `${hands.length} hands · bb`)}
-      </text>
-    </svg>
-  );
+const MARK_ICON: Record<SessionHandMark, { Icon: typeof TrendingUp; good: boolean }> = {
+  big_win: { Icon: TrendingUp, good: true },
+  big_loss: { Icon: TrendingDown, good: false },
+  allin_lucky: { Icon: Clover, good: true },
+  allin_unlucky: { Icon: CloudLightning, good: false },
 };
+
+const UNIT_PREF = 'sessions.unit';
+
+function toneColor(v: number | null | undefined): string | undefined {
+  if (v == null || !Number.isFinite(v) || Math.abs(v) < 0.005) return undefined;
+  return v > 0 ? 'var(--good)' : 'var(--bad)';
+}
 
 export const SessionsView: React.FC<SessionsViewProps> = ({
   visible,
@@ -137,6 +101,8 @@ export const SessionsView: React.FC<SessionsViewProps> = ({
   onOpenHand,
 }) => {
   const { lang, tr } = useI18n();
+  const { theme } = useTheme();
+  const LC = GRAPH_PALETTE[theme];
   const [gap, setGap] = useState<number>(() => {
     const v = Number(getUiPref<number>(GAP_PREF, 30));
     return GAP_OPTIONS.includes(v) ? v : 30;
@@ -149,6 +115,11 @@ export const SessionsView: React.FC<SessionsViewProps> = ({
   const [handsLoading, setHandsLoading] = useState(false);
   const [onlyMarked, setOnlyMarked] = useState(true);
   const [refreshTick, setRefreshTick] = useState(0);
+  const [unit, setUnitState] = useState<GraphUnit>(() => (getUiPref<string>(UNIT_PREF, 'bb') === 'cash' ? 'cash' : 'bb'));
+  const setUnit = (u: GraphUnit) => {
+    setUnitState(u);
+    setUiPref(UNIT_PREF, u);
+  };
 
   const usable = subject.kind === 'player' || subject.kind === 'alias';
   const subjectKey = JSON.stringify(subject);
@@ -224,13 +195,27 @@ export const SessionsView: React.FC<SessionsViewProps> = ({
   }, [session?.start_utc, session?.end_utc, session?.hands, subjectKey, filterKey, refreshTick]);
 
   const sym = data?.currency_symbol ?? '';
+  // Showdown / non-showdown split of the selected session (from its hands).
+  const sdSplit = useMemo(() => {
+    let sd = 0;
+    let nsd = 0;
+    for (const h of hands ?? []) {
+      const v = unit === 'bb' ? h.net_bb : h.net_cash;
+      if (h.went_to_sd) sd += v;
+      else nsd += v;
+    }
+    return { sd, nsd };
+  }, [hands, unit]);
+  const fmtU = (bb: number, cash: number) => (unit === 'bb' ? `${signed(bb, 1)} bb` : money(cash, sym));
+  const fmtUv = (v: number) => (unit === 'bb' ? `${signed(v, 1)} bb` : money(v, sym));
   const shownHands = useMemo(
     () => (hands ? (onlyMarked ? hands.filter((h) => h.marks.length > 0) : hands) : []),
     [hands, onlyMarked]
   );
 
   const openFromSession = (uid: number) => {
-    const list = (onlyMarked ? shownHands : hands ?? []).map((h) => h.hand_uid);
+    const pool = onlyMarked && shownHands.some((h) => h.hand_uid === uid) ? shownHands : hands ?? [];
+    const list = pool.map((h) => h.hand_uid);
     onOpenHand(
       uid,
       list,
@@ -335,7 +320,21 @@ export const SessionsView: React.FC<SessionsViewProps> = ({
                       EV {money(s.ev_cash, sym)}
                     </span>
                   </div>
-                  {s.marked.length ? <div className="row3">{'●'.repeat(Math.min(s.marked.length, 8))}</div> : null}
+                  {s.marked.length ? (
+                    <div className="row3">
+                      {MARK_ORDER.map((m) => {
+                        const n = s.marked.filter((h) => h.marks.includes(m)).length;
+                        if (!n) return null;
+                        const { Icon, good } = MARK_ICON[m];
+                        return (
+                          <span key={m} className={good ? 'good' : 'bad'} title={markLabel(m)}>
+                            <Icon size={11} />
+                            {n > 1 ? n : ''}
+                          </span>
+                        );
+                      })}
+                    </div>
+                  ) : null}
                 </button>
               ))}
             </div>
@@ -357,59 +356,64 @@ export const SessionsView: React.FC<SessionsViewProps> = ({
                   {stakesLabel(session.stakes, session.table_sizes)} · {duration(session.duration_min, lang)}
                 </div>
               </div>
+              <div className="pd-seg" role="group" aria-label={tr('Единицы', 'Units')}>
+                <button type="button" aria-pressed={unit === 'bb'} onClick={() => setUnit('bb')}>
+                  bb
+                </button>
+                <button type="button" aria-pressed={unit === 'cash'} onClick={() => setUnit('cash')}>
+                  {sym || tr('Фишки', 'Chips')}
+                </button>
+              </div>
             </header>
 
             <div className="pd-sess-kpis">
-              <div className="kpi">
-                <span>{tr('Результат', 'Net won')}</span>
-                <b className={tone(session.net_cash)}>{money(session.net_cash, sym)}</b>
-                <i className={tone(session.net_bb)}>{signed(session.net_bb, 1)} bb</i>
-              </div>
-              <div className="kpi">
-                <span>All-in EV</span>
-                <b className={tone(session.ev_cash)}>{money(session.ev_cash, sym)}</b>
-                <i className={tone(session.ev_bb)}>{signed(session.ev_bb, 1)} bb</i>
-              </div>
-              <div className="kpi">
-                <span>bb/100</span>
-                <b className={tone(session.bb_per_100 ?? 0)}>{signed(session.bb_per_100 ?? 0, 1)}</b>
-                <i>EV {signed(session.ev_bb_per_100 ?? 0, 1)}</i>
-              </div>
-              <div className="kpi">
-                <span>{tr('Руки', 'Hands')}</span>
+              <div className="res-kpi-card">
+                <small>{tr('Раздач', 'Hands')}</small>
                 <b>{fmtInt(session.hands)}</b>
-                <i>
+                <span>
+                  {duration(session.duration_min, lang)}
                   {session.duration_min > 1
-                    ? tr(`${Math.round((session.hands / session.duration_min) * 60)} в час`, `${Math.round((session.hands / session.duration_min) * 60)}/h`)
+                    ? ` · ${Math.round((session.hands / session.duration_min) * 60)} ${tr('в час', '/h')}`
                     : ''}
-                </i>
+                </span>
               </div>
-              <div className="kpi">
-                <span>VPIP / PFR</span>
-                <b>
-                  {fmtPct(session.vpip_pct, 0)} / {fmtPct(session.pfr_pct, 0)}
-                </b>
-                <i>WTSD {fmtPct(session.wtsd_pct, 0)}</i>
+              <div className="res-kpi-card" style={{ borderColor: 'var(--hero-border)' }}>
+                <small style={{ color: LC.net }}>Net Won</small>
+                <b style={{ color: toneColor(session.net_bb) }}>{fmtU(session.net_bb, session.net_cash)}</b>
+                <span>{session.bb_per_100 != null ? `${fmtSigned(session.bb_per_100, 1)} bb/100` : '--'}</span>
               </div>
-              <div className="kpi">
-                <span>{tr('Олл-ины · рейк', 'All-ins · rake')}</span>
+              <div className="res-kpi-card" style={{ borderColor: 'var(--accent-border)' }}>
+                <small style={{ color: LC.ev }}>All-in EV</small>
+                <b style={{ color: toneColor(session.ev_bb) }}>{fmtU(session.ev_bb, session.ev_cash)}</b>
+                <span>{session.ev_bb_per_100 != null ? `${fmtSigned(session.ev_bb_per_100, 1)} bb/100` : '--'}</span>
+              </div>
+              <div className="res-kpi-card" style={{ borderColor: 'var(--info-border)' }}>
+                <small style={{ color: LC.sd }}>{tr('Шоудаун', 'Showdown')}</small>
+                <b>{hands ? fmtUv(sdSplit.sd) : '--'}</b>
+                <span>WTSD {fmtPct(session.wtsd_pct, 0)}</span>
+              </div>
+              <div className="res-kpi-card" style={{ borderColor: 'var(--danger-border)' }}>
+                <small style={{ color: LC.nsd }}>{tr('Без шоудауна', 'Non-SD')}</small>
+                <b>{hands ? fmtUv(sdSplit.nsd) : '--'}</b>
+                <span>
+                  VPIP {fmtPct(session.vpip_pct, 0)} · PFR {fmtPct(session.pfr_pct, 0)}
+                </span>
+              </div>
+              <div className="res-kpi-card">
+                <small>{tr('Олл-ины · рейк', 'All-ins · rake')}</small>
                 <b>{fmtInt(session.allin_hands)}</b>
-                <i>
+                <span>
                   {tr('рейк', 'rake')} {sym}
                   {session.rake_cash.toFixed(2)}
-                </i>
+                </span>
               </div>
             </div>
 
-            <div className="pd-sess-chart-wrap">
-              {hands && hands.length ? <SessionChart hands={hands} tr={tr} /> : null}
-              {handsLoading && !hands ? <div className="pd-sess-empty">{tr('Загрузка…', 'Loading…')}</div> : null}
-              <div className="pd-sess-legend">
-                <span className="net">{tr('выигрыш', 'net won')}</span>
-                <span className="ev">All-in EV</span>
-                <span className="mk">{tr('помеченные руки', 'marked hands')}</span>
-              </div>
-            </div>
+            {hands && hands.length ? (
+              <SessionGraph hands={hands} unit={unit} sym={sym} onOpenHand={openFromSession} />
+            ) : handsLoading ? (
+              <div className="pd-sess-empty">{tr('Загрузка…', 'Loading…')}</div>
+            ) : null}
 
             <div className="pd-sess-hands-head">
               <b>{onlyMarked ? tr('Помеченные руки', 'Marked hands') : tr('Все руки', 'All hands')}</b>
@@ -417,10 +421,20 @@ export const SessionsView: React.FC<SessionsViewProps> = ({
                 <input type="checkbox" checked={onlyMarked} onChange={(e) => setOnlyMarked(e.target.checked)} />
                 {tr('только помеченные', 'marked only')}
               </label>
+              <span className="pd-sess-mark-legend">
+                {MARK_ORDER.map((m) => {
+                  const { Icon, good } = MARK_ICON[m];
+                  return (
+                    <span key={m}>
+                      <Icon size={13} className={good ? 'good' : 'bad'} /> {markLabel(m)}
+                    </span>
+                  );
+                })}
+              </span>
               <span className="hint">
                 {tr(
-                  'Метки: банк от 30 bb, олл-ин с отклонением от EV от 15 bb.',
-                  'Marks: pots of 30+ bb, all-ins 15+ bb away from EV.'
+                  'Банк от 30 bb, олл-ин с отклонением от EV от 15 bb.',
+                  'Pots of 30+ bb, all-ins 15+ bb away from EV.'
                 )}
               </span>
             </div>
@@ -432,36 +446,82 @@ export const SessionsView: React.FC<SessionsViewProps> = ({
                     <th>{tr('Лимит', 'Stake')}</th>
                     <th>{tr('Поз.', 'Pos')}</th>
                     <th>{tr('Карты', 'Cards')}</th>
-                    <th className="num">bb</th>
+                    <th>{tr('Борд', 'Board')}</th>
+                    <th className="num">{tr('Банк', 'Pot')}</th>
+                    <th className="num">{tr('Итог bb', 'Net bb')}</th>
                     <th className="num">EV bb</th>
-                    <th className="num">{sym || tr('Деньги', 'Money')}</th>
+                    <th className="num">{sym ? tr(`Итог ${sym}`, `Net ${sym}`) : tr('Итог', 'Net')}</th>
+                    <th className="num">{tr('Вложено', 'Invested')}</th>
+                    <th className="num">{tr('Стек', 'Stack')}</th>
+                    <th>{tr('Спот', 'Spot')}</th>
                     <th>{tr('Метки', 'Marks')}</th>
                   </tr>
                 </thead>
                 <tbody>
-                  {shownHands.map((h) => (
-                    <tr key={h.hand_uid} className="clickable" onClick={() => openFromSession(h.hand_uid)}>
-                      <td>{hm(h.timestamp_utc)}</td>
-                      <td>
-                        NL{Math.round(h.bb_cash * 100)} · {h.table_max}-max
-                      </td>
-                      <td>{h.position}</td>
-                      <td className="cards">{h.hole_cards || '—'}</td>
-                      <td className={`num ${tone(h.net_bb)}`}>{signed(h.net_bb, 1)}</td>
-                      <td className={`num ${tone(h.ev_bb)}`}>{h.had_allin ? signed(h.ev_bb, 1) : ''}</td>
-                      <td className={`num ${tone(h.net_cash)}`}>{money(h.net_cash, sym)}</td>
-                      <td>
-                        {MARK_ORDER.filter((m) => h.marks.includes(m)).map((m) => (
-                          <span key={m} className={`pd-sess-mark ${m}`}>
-                            {markLabel(m)}
+                  {shownHands.map((h) => {
+                    const cards = h.hole_cards ? h.hole_cards.split(' ').filter(Boolean) : [];
+                    return (
+                      <tr key={h.hand_uid} className="pots-row-click" onClick={() => openFromSession(h.hand_uid)}>
+                        <td className="faint" style={{ fontSize: 11.5 }}>
+                          {hm(h.timestamp_utc)}
+                        </td>
+                        <td className="dim" style={{ fontSize: 11.5 }}>
+                          NL{Math.round(h.bb_cash * 100)} · {h.table_max}-max
+                        </td>
+                        <td>
+                          <span className="pd-badge" style={{ fontSize: 10 }}>
+                            {h.position}
                           </span>
-                        ))}
-                      </td>
-                    </tr>
-                  ))}
+                        </td>
+                        <td>{cards.length ? <CardRow cards={cards} width={19} flat tight /> : <span className="faint">--</span>}</td>
+                        <td>
+                          {h.board && h.board.length ? (
+                            <CardRow cards={h.board} width={19} flat tight />
+                          ) : (
+                            <span className="faint">--</span>
+                          )}
+                        </td>
+                        <td className="num">{h.pot_bb != null ? h.pot_bb.toFixed(1) : '--'}</td>
+                        <td className="num" style={{ color: toneColor(h.net_bb), fontWeight: 700 }}>
+                          {fmtSigned(h.net_bb, 1)}
+                        </td>
+                        <td className="num" style={{ color: h.had_allin ? toneColor(h.ev_bb) : undefined }}>
+                          {h.had_allin ? fmtSigned(h.ev_bb, 1) : <span className="faint">--</span>}
+                        </td>
+                        <td className="num" style={{ color: toneColor(h.net_cash), fontWeight: 600, fontSize: 11.8 }}>
+                          {money(h.net_cash, sym)}
+                        </td>
+                        <td className="num">{h.invested_bb != null ? h.invested_bb.toFixed(1) : '--'}</td>
+                        <td className="num dim">{h.stack_bb != null ? h.stack_bb.toFixed(0) : '--'}</td>
+                        <td style={{ fontSize: 11.5, whiteSpace: 'nowrap' }}>
+                          <span>{h.pot_type ?? ''}</span>
+                          {(h.players_on_flop ?? 0) >= 3 ? (
+                            <span className="pd-badge" style={{ marginLeft: 4, fontSize: 9.5 }}>
+                              {h.players_on_flop}w
+                            </span>
+                          ) : null}
+                          {h.allin_preflop ? (
+                            <span className="pd-badge" style={{ marginLeft: 4, fontSize: 9.5 }}>
+                              AI PF
+                            </span>
+                          ) : null}
+                        </td>
+                        <td className="pd-sess-marks">
+                          {MARK_ORDER.filter((m) => h.marks.includes(m)).map((m) => {
+                            const { Icon, good } = MARK_ICON[m];
+                            return (
+                              <span key={m} className={`pd-sess-mark-ic ${good ? 'good' : 'bad'}`} title={markLabel(m)} aria-label={markLabel(m)}>
+                                <Icon size={13} />
+                              </span>
+                            );
+                          })}
+                        </td>
+                      </tr>
+                    );
+                  })}
                   {hands && !shownHands.length ? (
                     <tr>
-                      <td colSpan={8} className="pd-sess-none">
+                      <td colSpan={13} className="pd-sess-none">
                         {tr('В этой сессии нет помеченных рук.', 'No marked hands in this session.')}
                       </td>
                     </tr>

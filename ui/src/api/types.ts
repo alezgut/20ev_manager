@@ -2581,6 +2581,14 @@ export interface SessionHandDto {
   went_to_sd: boolean;
   had_allin: boolean;
   marks: SessionHandMark[];
+  /** Pot-report fields; present in the session hand list only. */
+  board?: string[];
+  pot_bb?: number;
+  invested_bb?: number;
+  stack_bb?: number;
+  pot_type?: string;
+  players_on_flop?: number;
+  allin_preflop?: boolean;
 }
 
 export interface SessionDto {

@@ -3663,6 +3663,13 @@
 .pd-sess-kpis .kpi b.pos-val, .pd-sess-kpis .kpi i.pos-val { color: var(--good); }
 .pd-sess-kpis .kpi b.neg-val, .pd-sess-kpis .kpi i.neg-val { color: var(--bad); }
 .pd-sess-graph { display: flex; flex-direction: column; gap: 8px; }
+.pd-sess-spots { display: flex; flex-direction: column; gap: 6px; }
+.pd-sess-spots-head { display: flex; align-items: baseline; gap: 14px; font-size: 13px; }
+.pd-sess-spots-head .hint { font-size: 11px; color: var(--faint); }
+.pd-sess-spots-grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(260px, 1fr)); gap: 10px; align-items: start; }
+.pd-sess-spot-table { background: var(--panel); border: 1px solid var(--line); border-radius: var(--r-md); }
+.pd-sess-spot-table td, .pd-sess-spot-table th { padding-top: 4px; padding-bottom: 4px; font-variant-numeric: tabular-nums; }
+.pd-sess-spot-table tr.is-sel td { background: var(--accent-bg); }
 .pd-sess-hands-head { display: flex; align-items: center; gap: 14px; font-size: 13px; }
 .pd-sess-hands-head label { display: flex; align-items: center; gap: 5px; font-size: 12px; color: var(--dim); cursor: pointer; }
 .pd-sess-hands-head .hint { margin-left: auto; font-size: 11px; color: var(--faint); }

@@ -1148,6 +1148,7 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
                           expanded={hudHover === s.seat_no}
                           playerId={s.player_id}
                           placement={hudCardPlacement(pos.x / 100, pos.y / 100)}
+                          name={s.player_name}
                         />
                       </div>
                     ) : null}

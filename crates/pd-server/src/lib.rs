@@ -8,6 +8,7 @@ pub mod handlers_bulochka;
 pub mod handlers_db;
 pub mod handlers_hands;
 pub mod handlers_hud;
+pub mod handlers_notes;
 pub mod hud_live;
 pub mod handlers_players;
 pub mod handlers_popup_catalog;
@@ -691,6 +692,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             get(handlers_hud::get_hud_config).put(handlers_hud::put_hud_config),
         )
         .route("/hud/table", post(handlers_hud::hud_table))
+        .route(
+            "/notes",
+            get(handlers_notes::list_notes).put(handlers_notes::put_note),
+        )
         .route("/hud/players", post(handlers_hud::hud_players))
         .route("/hud/player-detail", post(handlers_hud::hud_player_detail))
         .route("/hud/dynamic", post(hud_live::hud_dynamic))

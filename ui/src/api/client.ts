@@ -731,6 +731,13 @@ export const api = {
     }),
 
   /* Live table HUD (Winamax) */
+  playerNotes: (signal?: AbortSignal) => requestJson<{ notes: Record<string, PlayerNote> }>('/api/notes', { signal }),
+  putPlayerNote: (name: string, color: PlayerNoteColor | null, text: string) =>
+    requestJson<{ notes: Record<string, PlayerNote> }>('/api/notes', {
+      method: 'PUT',
+      body: JSON.stringify({ name, color, text }),
+    }),
+
   hudConfig: () => requestJson<HudConfig>('/api/hud/config'),
 
   saveHudConfig: (cfg: HudConfig) =>
@@ -1487,6 +1494,14 @@ export interface HudDynResponse {
   street: number;
   finished: boolean;
   seats: HudDynSeat[];
+}
+
+export type PlayerNoteColor = 'red' | 'orange' | 'yellow' | 'green' | 'blue' | 'purple';
+
+export interface PlayerNote {
+  color?: PlayerNoteColor;
+  text: string;
+  updated_at: number;
 }
 
 export interface HudSeatStats {

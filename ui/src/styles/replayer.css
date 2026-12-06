@@ -1836,3 +1836,14 @@
     display: none;
   }
 }
+
+/* Player note bar under the popup window header. */
+.pd-note-editor { flex: none; display: flex; align-items: center; gap: 8px; padding: 4px 8px; border-bottom: 1px solid var(--line); background: var(--panel); }
+.pd-note-ic { color: var(--warn); flex: none; }
+.pd-note-swatches { display: flex; gap: 5px; flex: none; }
+.pd-note-swatch { width: 14px; height: 14px; padding: 0; border-radius: 50%; border: 2px solid transparent; cursor: pointer; opacity: .5; }
+.pd-note-swatch:hover { opacity: 1; }
+.pd-note-swatch.is-on { opacity: 1; border-color: var(--text-strong); }
+.pd-note-text { flex: 1; min-width: 0; resize: none; height: 24px; padding: 3px 8px; font: inherit; font-size: 12px; color: var(--text); background: var(--panel-2); border: 1px solid var(--line-2); border-radius: var(--r-xs); }
+.pd-note-text:focus { height: 64px; outline: none; border-color: var(--accent-border); }
+.pd-note-saving { color: var(--faint); font-size: 11px; }

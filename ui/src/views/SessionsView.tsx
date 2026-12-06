@@ -91,6 +91,132 @@ function toneColor(v: number | null | undefined): string | undefined {
   return v > 0 ? 'var(--good)' : 'var(--bad)';
 }
 
+type SpotDim = 'pos' | 'pot' | 'line';
+interface SpotSel {
+  dim: SpotDim;
+  key: string;
+}
+
+const POS_ORDER = ['UTG', 'EP', 'UTG1', 'LJ', 'MP', 'HJ', 'CO', 'BTN', 'SB', 'BB'];
+
+function spotKey(h: SessionHandDto, dim: SpotDim): string {
+  if (dim === 'pos') return h.position || '?';
+  if (dim === 'pot') return h.pot_type || '?';
+  if (!h.vpip) return h.position === 'BB' || h.position === 'SB' ? 'Блайнды без входа' : 'Фолд / без входа';
+  if (h.went_to_sd) return 'Вскрытие';
+  return 'Без вскрытия';
+}
+
+interface SpotRow {
+  key: string;
+  hands: number;
+  net: number;
+  ev: number;
+}
+
+function spotRows(hands: SessionHandDto[], dim: SpotDim): SpotRow[] {
+  const m = new Map<string, SpotRow>();
+  for (const h of hands) {
+    const k = spotKey(h, dim);
+    const r = m.get(k) ?? { key: k, hands: 0, net: 0, ev: 0 };
+    r.hands += 1;
+    r.net += h.net_bb;
+    r.ev += h.ev_bb;
+    m.set(k, r);
+  }
+  const rows = [...m.values()];
+  if (dim === 'pos') {
+    const idx = (k: string) => (POS_ORDER.indexOf(k) < 0 ? 99 : POS_ORDER.indexOf(k));
+    rows.sort((a, b) => idx(a.key) - idx(b.key));
+  } else {
+    rows.sort((a, b) => b.hands - a.hands);
+  }
+  return rows;
+}
+
+/** Where the session's result came from: by position, pot type and how the hand went. */
+const SessionSpots: React.FC<{
+  hands: SessionHandDto[];
+  sel: SpotSel | null;
+  onSelect: (s: SpotSel | null) => void;
+  tr: (ru: string, en: string) => string;
+}> = ({ hands, sel, onSelect, tr }) => {
+  const groups: { dim: SpotDim; title: string }[] = [
+    { dim: 'pos', title: tr('Позиции', 'Positions') },
+    { dim: 'pot', title: tr('Тип банка', 'Pot type') },
+    { dim: 'line', title: tr('Как сыграна', 'How it went') },
+  ];
+  const all = groups.map((g) => ({ ...g, rows: spotRows(hands, g.dim) }));
+  const worst = all
+    .flatMap((g) => g.rows.map((r) => ({ g, r })))
+    // Blinds lose by construction: they would always be named, so they are left out.
+    .filter(({ g, r }) => g.dim !== 'line' && r.hands >= 5 && !(g.dim === 'pos' && (r.key === 'SB' || r.key === 'BB')))
+    .sort((a, b) => a.r.ev - b.r.ev)[0];
+  return (
+    <div className="pd-sess-spots">
+      <div className="pd-sess-spots-head">
+        <b>{tr('Разбор по спотам', 'Spot breakdown')}</b>
+        {worst && worst.r.ev < 0 ? (
+          <span className="hint">
+            {tr('Больше всего потеряно (EV):', 'Biggest EV loss:')}{' '}
+            <b style={{ color: 'var(--bad)' }}>
+              {worst.r.key} {fmtSigned(worst.r.ev, 1)} bb
+            </b>
+          </span>
+        ) : null}
+        <span className="hint" style={{ marginLeft: 'auto' }}>
+          {tr('Клик по строке — показать эти руки ниже', 'Click a row to list those hands below')}
+        </span>
+      </div>
+      <div className="pd-sess-spots-grid">
+        {all.map((g) => (
+          <table key={g.dim} className="pd-table pd-sess-spot-table">
+            <thead>
+              <tr>
+                <th>{g.title}</th>
+                <th className="num">{tr('Руки', 'Hands')}</th>
+                <th className="num">bb</th>
+                <th className="num">EV bb</th>
+                <th className="num">bb/100</th>
+              </tr>
+            </thead>
+            <tbody>
+              {g.rows.map((r) => {
+                const on = sel?.dim === g.dim && sel.key === r.key;
+                return (
+                  <tr
+                    key={r.key}
+                    className={`pots-row-click${on ? ' is-sel' : ''}`}
+                    onClick={() => onSelect(on ? null : { dim: g.dim, key: r.key })}
+                  >
+                    <td>
+                      {g.dim === 'pos' ? (
+                        <span className="pd-badge" style={{ fontSize: 10 }}>
+                          {r.key}
+                        </span>
+                      ) : (
+                        <span style={{ fontSize: 11.5 }}>{r.key}</span>
+                      )}
+                    </td>
+                    <td className="num dim">{fmtInt(r.hands)}</td>
+                    <td className="num" style={{ color: toneColor(r.net), fontWeight: 700 }}>
+                      {fmtSigned(r.net, 1)}
+                    </td>
+                    <td className="num" style={{ color: toneColor(r.ev) }}>
+                      {fmtSigned(r.ev, 1)}
+                    </td>
+                    <td className="num dim">{fmtSigned((r.ev / r.hands) * 100, 0)}</td>
+                  </tr>
+                );
+              })}
+            </tbody>
+          </table>
+        ))}
+      </div>
+    </div>
+  );
+};
+
 export const SessionsView: React.FC<SessionsViewProps> = ({
   visible,
   dbLoaded,
@@ -208,10 +334,13 @@ export const SessionsView: React.FC<SessionsViewProps> = ({
   }, [hands, unit]);
   const fmtU = (bb: number, cash: number) => (unit === 'bb' ? `${signed(bb, 1)} bb` : money(cash, sym));
   const fmtUv = (v: number) => (unit === 'bb' ? `${signed(v, 1)} bb` : money(v, sym));
-  const shownHands = useMemo(
-    () => (hands ? (onlyMarked ? hands.filter((h) => h.marks.length > 0) : hands) : []),
-    [hands, onlyMarked]
-  );
+  const [spotSel, setSpotSel] = useState<SpotSel | null>(null);
+  useEffect(() => setSpotSel(null), [selected]);
+  const shownHands = useMemo(() => {
+    if (!hands) return [];
+    if (spotSel) return hands.filter((h) => spotKey(h, spotSel.dim) === spotSel.key);
+    return onlyMarked ? hands.filter((h) => h.marks.length > 0) : hands;
+  }, [hands, onlyMarked, spotSel]);
 
   const openFromSession = (uid: number) => {
     const pool = onlyMarked && shownHands.some((h) => h.hand_uid === uid) ? shownHands : hands ?? [];
@@ -415,10 +544,28 @@ export const SessionsView: React.FC<SessionsViewProps> = ({
               <div className="pd-sess-empty">{tr('Загрузка…', 'Loading…')}</div>
             ) : null}
 
+            {hands && hands.length ? <SessionSpots hands={hands} sel={spotSel} onSelect={setSpotSel} tr={tr} /> : null}
+
             <div className="pd-sess-hands-head">
-              <b>{onlyMarked ? tr('Помеченные руки', 'Marked hands') : tr('Все руки', 'All hands')}</b>
-              <label>
-                <input type="checkbox" checked={onlyMarked} onChange={(e) => setOnlyMarked(e.target.checked)} />
+              <b>
+                {spotSel
+                  ? tr(`Руки: ${spotSel.key}`, `Hands: ${spotSel.key}`)
+                  : onlyMarked
+                    ? tr('Помеченные руки', 'Marked hands')
+                    : tr('Все руки', 'All hands')}
+              </b>
+              {spotSel ? (
+                <button type="button" className="pd-btn xs" onClick={() => setSpotSel(null)}>
+                  {tr('сбросить спот', 'clear spot')}
+                </button>
+              ) : null}
+              <label style={spotSel ? { opacity: 0.4 } : undefined}>
+                <input
+                  type="checkbox"
+                  checked={onlyMarked}
+                  disabled={!!spotSel}
+                  onChange={(e) => setOnlyMarked(e.target.checked)}
+                />
                 {tr('только помеченные', 'marked only')}
               </label>
               <span className="pd-sess-mark-legend">

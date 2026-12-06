@@ -1,4 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { PlayerNoteEditor } from '../hud/PlayerNoteEditor';
 import {
   AlertTriangle,
   Filter,
@@ -570,6 +571,8 @@ export const DetachedPopupWindow: React.FC = () => {
           ) : null}
         </div>
       </header>
+
+      {subjectInfo.spec.kind === 'player' ? <PlayerNoteEditor name={subjectInfo.label} /> : null}
 
       {dbMismatch ? (
         <div className="dh-warn-banner" role="alert">

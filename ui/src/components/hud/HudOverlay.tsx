@@ -608,6 +608,7 @@ export function HudOverlay() {
                 expanded={hoverSeat === seat.seat_no && !drag}
                 playerId={seat.player_id}
                 placement={hudCardPlacement(pos.x, pos.y)}
+                name={seat.sitting_stats ? null : seat.name}
                 note={
                   seat.sitting_stats
                     ? 'инкогнито: только эта сессия'

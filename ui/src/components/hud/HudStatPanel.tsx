@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
-import { Fish, Flame, Mountain, Rat, Shield, Turtle, Zap, type LucideIcon } from 'lucide-react';
+import { Fish, Flame, Mountain, Rat, Shield, StickyNote, Turtle, Zap, type LucideIcon } from 'lucide-react';
 import { api } from '../../api/client';
-import type { HudArchetype, HudDetailStat, HudPlayerDetail, HudSeatStats } from '../../api/client';
+import type { HudArchetype, HudDetailStat, HudPlayerDetail, HudSeatStats, PlayerNote } from '../../api/client';
+import { NOTE_COLORS, noteColorCss, noteKey, savePlayerNote, usePlayerNotes } from './playerNotes';
 
 /**
  * Contents of one HUD panel (Winamax-like capsule): "VPIP / PFR / 3B  hands", plus a hover card
@@ -54,6 +55,48 @@ export const ARCHETYPES: Record<HudArchetype, { icon: LucideIcon; ru: string; en
   tag: { icon: Shield, ru: 'TAG / рег', en: 'TAG / reg' },
   nit: { icon: Mountain, ru: 'Нит', en: 'Nit' },
   tight_passive: { icon: Rat, ru: 'Тайт-пассивный', en: 'Tight passive' },
+};
+
+/**
+ * Play hints against each archetype (2-3 short lines in the hover card). Draft wording, to be
+ * tuned with the user: general 6-max NL adjustments, not solver output.
+ */
+export const ARCHETYPE_HINTS: Record<HudArchetype, string[]> = {
+  maniac: [
+    'Префлоп: шире 4-бет/колл на вэлью, меньше флэтов без позиции',
+    'Постфлоп: давай ему ставить, чек-колл и чек-рейз сильными',
+    'Не блефуй в лоб — он не фолдит из принципа',
+  ],
+  station: [
+    'Вэлью-бет тоньше и крупнее на всех улицах',
+    'Блефы почти убрать — он доезжает до вскрытия',
+    'Изолируй его лимпы шире, в позиции',
+  ],
+  loose_passive: [
+    'Изолируй лимпы и ставь контбет часто',
+    'Его рейз или донк на тёрне/ривере — почти всегда сила',
+    'Вэлью тоньше, блефов меньше, чем против рега',
+  ],
+  lag: [
+    'Шире защищайся против опенов, больше 3-бета в позиции',
+    'Ловушки: чек-колл сильными, дай ему блефовать',
+    'Не фолди слишком часто на одну агрессию',
+  ],
+  tag: [
+    'Стандартная игра, без больших отклонений',
+    'Крадём блайнды, если он фолдит на 3-бет часто',
+    'Его линии честные: крупная агрессия на ривере — сила',
+  ],
+  nit: [
+    'Воруй блайнды и атакуй его опены с позиции',
+    'Его 3-бет и рейз постфлоп — уважай, фолди маргиналы',
+    'Против его ставок блефуй реже, против чеков — чаще',
+  ],
+  tight_passive: [
+    'Контбеты и баррели проходят часто',
+    'Его ставка или рейз — почти всегда натс-ориентированно',
+    'Вэлью тоньше не нужно: он платит только сильным',
+  ],
 };
 
 /** `"
@@ -177,16 +220,47 @@ function ShowdownBar({ wtsd, wsd }: { wtsd: number | null; wsd: number | null })
   );
 }
 
+/** Note text and colour swatches in the hover card. Swatches work with the mouse only, so they
+ * also work on the live overlay, which never takes keyboard focus; text is typed in the popup window. */
+function CardNote({ name, pnote }: { name: string; pnote: PlayerNote | undefined }) {
+  const stop = (e: React.SyntheticEvent) => e.stopPropagation();
+  return (
+    <span className="hud-card-note" onPointerDown={stop} onMouseDown={stop} onClick={stop}>
+      {pnote?.text ? <span className="hud-card-note-text">{pnote.text}</span> : null}
+      <span className="hud-card-swatches">
+        {NOTE_COLORS.map((c) => (
+          <button
+            key={c.id}
+            type="button"
+            className={`hud-swatch${pnote?.color === c.id ? ' is-on' : ''}`}
+            style={{ background: c.css }}
+            title={pnote?.color === c.id ? 'снять метку' : `метка: ${c.ru}`}
+            onClick={(e) => {
+              e.stopPropagation();
+              void savePlayerNote(name, pnote?.color === c.id ? null : c.id, pnote?.text ?? '').catch(() => {});
+            }}
+          />
+        ))}
+        <span className="hud-card-note-hint">{pnote?.text ? '' : 'текст — в попапе'}</span>
+      </span>
+    </span>
+  );
+}
+
 function HudCard({
   stats,
   detail,
   placement,
   note,
+  name,
+  pnote,
 }: {
   stats: HudSeatStats;
   detail: HudPlayerDetail | null;
   placement: HudCardPlacement;
   note?: string;
+  name?: string;
+  pnote?: PlayerNote;
 }) {
   const arch = stats.archetype ? ARCHETYPES[stats.archetype] : undefined;
   const ArchIcon = arch?.icon;
@@ -210,6 +284,13 @@ function HudCard({
           <span className="hud-card-hands">{fmtHudHands(stats.hands)} рук</span>
         </span>
       </span>
+      {stats.archetype ? (
+        <span className="hud-card-hints">
+          {ARCHETYPE_HINTS[stats.archetype].map((h) => (
+            <span key={h}>{h}</span>
+          ))}
+        </span>
+      ) : null}
       <span className="hud-card-grid">
         <CardCell label="VPIP" stat="vpip" value={stats.vpip} />
         <CardCell label="PFR" stat="pfr" value={stats.pfr} />
@@ -223,6 +304,7 @@ function HudCard({
         <CardCell label="Check/Raise" stat="check_raise" value={pctOf(detail?.check_raise)} opps={detail?.check_raise.opps} />
       </span>
       <ShowdownBar wtsd={stats.wtsd} wsd={stats.wsd} />
+      {name ? <CardNote name={name} pnote={pnote} /> : null}
       <span className="hud-card-foot">
         WWSF <b className={hudTone('wwsf', stats.wwsf)}>{fmtHudPct(stats.wwsf)}</b>
         <span className="hud-card-hint">{note ?? 'клик — попап'}</span>
@@ -237,6 +319,7 @@ export function HudStatPanelBody({
   playerId,
   placement = { vertical: 'below', align: 'center' },
   note,
+  name,
 }: {
   stats: HudSeatStats | null | undefined;
   expanded: boolean;
@@ -245,8 +328,14 @@ export function HudStatPanelBody({
   placement?: HudCardPlacement;
   /** Small grey text in the card footer (hints, incognito marker). */
   note?: string;
+  /** Nickname for the player note (colour tag + text); omit for incognito seats. */
+  name?: string | null;
 }) {
   const detail = useHudDetail(playerId, expanded && !!stats);
+  const notes = usePlayerNotes();
+  const key = playerId != null ? noteKey(name) : '';
+  const pnote = key ? notes[key] : undefined;
+  const tag = noteColorCss(pnote?.color);
   if (!stats) {
     return (
       <span className="hud-row">
@@ -265,6 +354,8 @@ export function HudStatPanelBody({
   return (
     <>
       <span className="hud-row">
+        {tag ? <span className="hud-tag" style={{ background: tag }} /> : null}
+        {pnote?.text ? <StickyNote className="hud-note-ic" strokeWidth={2.4} aria-label="note" /> : null}
         {ArchIcon ? <ArchIcon className="hud-arch" aria-label={arch?.en} strokeWidth={2.4} /> : null}
         <span className={hudTone('vpip', st.vpip)}>{fmtHudPct(st.vpip)}</span>
         <span className="hud-sep">/</span>
@@ -273,7 +364,9 @@ export function HudStatPanelBody({
         <span className={hudTone('three_bet', st.three_bet)}>{fmtHudPct(st.three_bet)}</span>
         <span className="hud-n">{fmtHudHands(st.hands)}</span>
       </span>
-      {expanded && <HudCard stats={st} detail={detail} placement={placement} note={note} />}
+      {expanded && (
+        <HudCard stats={st} detail={detail} placement={placement} note={note} name={key || undefined} pnote={pnote} />
+      )}
     </>
   );
 }

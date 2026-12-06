@@ -297,7 +297,8 @@ export const App: React.FC = () => {
   // Filters (live inside ONE compact popover; active game is ALWAYS strictly isolated — NEVER mixes NLH + PLO!)
   const [roomFilter, setRoomFilter] = useState<Room | ''>('');
   const [gameFilter, setGameFilter] = useState<GameType>('nlh');
-  const [formatFilter, setFormatFilter] = useState<GameFormat | 'all_mtt' | ''>('');
+  // 'cash_6max': cash hands of 6-max tables only (Winamax runs 6-max cash only since Dec 2026).
+  const [formatFilter, setFormatFilter] = useState<GameFormat | 'all_mtt' | 'cash_6max' | ''>('');
   const [dateRange, setDateRangeState] = useState<DateRangeSpec>(() =>
     normalizeDateRangeSpec(getUiPref('global_date_range', EMPTY_DATE_RANGE))
   );
@@ -1102,7 +1103,7 @@ export const App: React.FC = () => {
     };
 
     const opts: Array<{
-      value: GameFormat | 'all_mtt';
+      value: GameFormat | 'all_mtt' | 'cash_6max';
       label: string;
       selectedLabel: string;
       count: number;
@@ -1147,6 +1148,19 @@ export const App: React.FC = () => {
         });
       }
     }
+    const cashAt = opts.findIndex((o) => o.value === 'cash');
+    if (cashAt >= 0) {
+      opts[cashAt] = {
+        ...opts[cashAt],
+        label: `${tr('Cash, все столы', 'Cash, all tables')} (${fmtInt(opts[cashAt].count)})`,
+      };
+      opts.splice(cashAt, 0, {
+        value: 'cash_6max',
+        label: 'Cash 6-max',
+        selectedLabel: 'Cash 6-max',
+        count: opts[cashAt].count,
+      });
+    }
     return opts;
   }, [dbGameFormats, mttFamilyFormats, hasMttSubtypes, mttFamilyTotalHands, tr]);
 
@@ -1187,6 +1201,7 @@ export const App: React.FC = () => {
     } else {
       const validSelection =
         (formatFilter === 'all_mtt' && hasMttSubtypes) ||
+        (formatFilter === 'cash_6max' && dbGameFormats.some((f) => f.game_format === 'cash')) ||
         dbGameFormats.some((f) => f.game_format === formatFilter);
       if (isNewDb || !formatFilter || !validSelection) {
         const maxNonMtt = dbGameFormats
@@ -1200,7 +1215,7 @@ export const App: React.FC = () => {
           const dominantFormat = dbGameFormats.reduce((best, cur) =>
             cur.count > best.count ? cur : best
           ).game_format as GameFormat;
-          setFormatFilter(dominantFormat);
+          setFormatFilter(dominantFormat === 'cash' ? 'cash_6max' : dominantFormat);
         }
       }
     }
@@ -1215,6 +1230,10 @@ export const App: React.FC = () => {
     }
     if (formatFilter === 'all_mtt') {
       f.game_formats = mttFamilyFormats.map((gf) => gf.game_format as GameFormat);
+    } else if (formatFilter === 'cash_6max') {
+      f.game_formats = ['cash'];
+      f.min_table_max = 6;
+      f.max_table_max = 6;
     } else if (formatFilter) {
       f.game_formats = [formatFilter];
     }
@@ -1649,7 +1668,7 @@ export const App: React.FC = () => {
                   label: opt.label,
                   selectedLabel: opt.selectedLabel,
                 }))}
-                onChange={(val) => setFormatFilter(val as GameFormat | 'all_mtt')}
+                onChange={(val) => setFormatFilter(val as GameFormat | 'all_mtt' | 'cash_6max')}
               />
             </div>
           ) : null}

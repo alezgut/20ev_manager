@@ -318,6 +318,15 @@ export function HudOverlay() {
   const regionRaf = useRef<number | null>(null);
   useLayoutEffect(() => {
     if (regionRaf.current !== null) cancelAnimationFrame(regionRaf.current);
+    // While a dynamic table is dragged the clip follows in the frame of the paint (a frame
+    // later leaves a visible trail behind the moving table).
+    if (dynDragRef.current?.moved) {
+      regionRaf.current = requestAnimationFrame(() => {
+        regionRaf.current = null;
+        reportRegion();
+      });
+      return;
+    }
     regionRaf.current = requestAnimationFrame(() => {
       regionRaf.current = requestAnimationFrame(() => {
         regionRaf.current = null;
@@ -590,14 +599,13 @@ export function HudOverlay() {
                   },
                   onPointerDown: (e: ReactPointerEvent<HTMLDivElement>) => {
                     if (e.button !== 0) return;
-                    e.currentTarget.setPointerCapture(e.pointerId);
                     // Start from where the table is drawn now: its unzoomed top-centre relative
                     // to the capsule centre.
                     const r = e.currentTarget.getBoundingClientRect();
                     const w = Math.max(1, window.innerWidth);
                     const h = Math.max(1, window.innerHeight);
                     const top = origin === 'bottom' ? r.bottom - r.height / k : r.top;
-                    dynDragRef.current = {
+                    const d = {
                       id,
                       slot: idx,
                       key: p.key,
@@ -607,38 +615,54 @@ export function HudOverlay() {
                       dy0: top / h - pos.y,
                       moved: false,
                     };
-                  },
-                  onPointerMove: (e: ReactPointerEvent<HTMLDivElement>) => {
-                    const d = dynDragRef.current;
-                    if (!d || d.id !== id) return;
-                    const mx = e.clientX - d.x;
-                    const my = e.clientY - d.y;
-                    if (!d.moved && Math.hypot(mx, my) < 4) return;
-                    d.moved = true;
-                    const w = Math.max(1, window.innerWidth);
-                    const h = Math.max(1, window.innerHeight);
-                    setDynDrag({ id, dx: d.dx0 + mx / w, dy: d.dy0 + my / h });
-                  },
-                  onPointerUp: (e: ReactPointerEvent<HTMLDivElement>) => {
-                    const d = dynDragRef.current;
-                    dynDragRef.current = null;
-                    if (e.currentTarget.hasPointerCapture(e.pointerId)) {
-                      e.currentTarget.releasePointerCapture(e.pointerId);
-                    }
-                    if (d && d.moved) {
-                      const w = Math.max(1, window.innerWidth);
-                      const h = Math.max(1, window.innerHeight);
-                      saveBlkOff(tableMax, d.slot, d.key, {
-                        dx: d.dx0 + (e.clientX - d.x) / w,
-                        dy: d.dy0 + (e.clientY - d.y) / h,
-                      });
-                      setPosVersion((v) => v + 1);
-                    }
-                    setDynDrag(null);
-                  },
-                  onPointerCancel: () => {
-                    dynDragRef.current = null;
-                    setDynDrag(null);
+                    dynDragRef.current = d;
+                    // The table is re-created when it leaves the stack, which would drop a
+                    // capture held by it: the page root holds the capture for the whole drag.
+                    const cap = document.documentElement;
+                    const pid = e.pointerId;
+                    // Captured only once the table really moves: a capture from the press on
+                    // would send the clicks (double-click reset) to the page root.
+                    const grab = () => {
+                      try {
+                        cap.setPointerCapture(pid);
+                      } catch {
+                        /* pointer already gone */
+                      }
+                    };
+                    const move = (ev: PointerEvent) => {
+                      if (ev.pointerId !== pid) return;
+                      const mx = ev.clientX - d.x;
+                      const my = ev.clientY - d.y;
+                      if (!d.moved && Math.hypot(mx, my) < 4) return;
+                      if (!d.moved) {
+                        d.moved = true;
+                        grab();
+                      }
+                      setDynDrag({ id, dx: d.dx0 + mx / w, dy: d.dy0 + my / h });
+                    };
+                    const finish = (ev: PointerEvent) => {
+                      if (ev.pointerId !== pid) return;
+                      window.removeEventListener('pointermove', move);
+                      window.removeEventListener('pointerup', finish);
+                      window.removeEventListener('pointercancel', finish);
+                      try {
+                        if (cap.hasPointerCapture(pid)) cap.releasePointerCapture(pid);
+                      } catch {
+                        /* already released */
+                      }
+                      dynDragRef.current = null;
+                      if (ev.type === 'pointerup' && d.moved) {
+                        saveBlkOff(tableMax, d.slot, d.key, {
+                          dx: d.dx0 + (ev.clientX - d.x) / w,
+                          dy: d.dy0 + (ev.clientY - d.y) / h,
+                        });
+                        setPosVersion((v) => v + 1);
+                      }
+                      setDynDrag(null);
+                    };
+                    window.addEventListener('pointermove', move);
+                    window.addEventListener('pointerup', finish);
+                    window.addEventListener('pointercancel', finish);
                   },
                 };
               };

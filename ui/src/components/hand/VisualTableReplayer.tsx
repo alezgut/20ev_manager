@@ -1122,7 +1122,6 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
                         if (e.button !== 0) return;
                         e.preventDefault();
                         e.stopPropagation();
-                        e.currentTarget.setPointerCapture(e.pointerId);
                         // Where the table is drawn now, unzoomed, in canvas pixels.
                         const cr = canvasRef.current?.getBoundingClientRect();
                         const sx = cr && cr.width > 0 ? cw / cr.width : 1;
@@ -1132,48 +1131,70 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
                         const oy = origin.endsWith('top') ? b.top : origin.endsWith('bottom') ? b.bottom : b.top + b.height / 2;
                         const midX = ox + (b.left + b.width / 2 - ox) / k;
                         const top = oy + (b.top - oy) / k;
-                        const px = (midX - (cr?.left ?? 0)) * sx;
-                        const py = (top - (cr?.top ?? 0)) * sy;
-                        dynDragStart.current = {
+                        const d = {
                           id,
                           x: e.clientX,
                           y: e.clientY,
-                          dx0: (px - cx) / cw,
-                          dy0: (py - cy) / ch,
+                          dx0: ((midX - (cr?.left ?? 0)) * sx - cx) / cw,
+                          dy0: ((top - (cr?.top ?? 0)) * sy - cy) / ch,
                           cw,
                           ch,
                           moved: false,
                         };
-                      },
-                      onPointerMove: (e: React.PointerEvent<HTMLDivElement>) => {
-                        const d = dynDragStart.current;
-                        if (!d || d.id !== id) return;
-                        // Screen pixels to canvas pixels (the canvas may be scaled by the window).
-                        const cr = canvasRef.current?.getBoundingClientRect();
-                        const sx = cr && cr.width > 0 ? d.cw / cr.width : 1;
-                        const sy = cr && cr.height > 0 ? d.ch / cr.height : 1;
-                        const mx = (e.clientX - d.x) * sx;
-                        const my = (e.clientY - d.y) * sy;
-                        if (!d.moved && Math.abs(mx) + Math.abs(my) < 3) return;
-                        d.moved = true;
-                        setDynDrag({ id, dx: d.dx0 + mx / d.cw, dy: d.dy0 + my / d.ch });
-                      },
-                      onPointerUp: (e: React.PointerEvent<HTMLDivElement>) => {
-                        const d = dynDragStart.current;
-                        dynDragStart.current = null;
-                        try {
-                          e.currentTarget.releasePointerCapture(e.pointerId);
-                        } catch {
-                          /* already released */
-                        }
-                        if (d && d.moved && dynDrag && dynDrag.id === id) {
-                          saveDynBlock(id, { dx: dynDrag.dx, dy: dynDrag.dy });
-                        }
-                        setDynDrag(null);
-                      },
-                      onPointerCancel: () => {
-                        dynDragStart.current = null;
-                        setDynDrag(null);
+                        dynDragStart.current = d;
+                        let last = { dx: d.dx0, dy: d.dy0 };
+                        // The table is re-created when it leaves the stack, which would drop a
+                        // capture held by it: the page root holds the capture for the whole drag.
+                        // After the first step the table is moved directly (re-rendering the
+                        // whole replayer on every mouse move made it lag behind the cursor).
+                        const cap = document.documentElement;
+                        const pid = e.pointerId;
+                        // Captured only once the table really moves: a capture from the press on
+                        // would send the clicks (double-click reset) to the page root.
+                        const grab = () => {
+                          try {
+                            cap.setPointerCapture(pid);
+                          } catch {
+                            /* pointer already gone */
+                          }
+                        };
+                        const move = (ev: PointerEvent) => {
+                          if (ev.pointerId !== pid) return;
+                          const mx = (ev.clientX - d.x) * sx;
+                          const my = (ev.clientY - d.y) * sy;
+                          if (!d.moved && Math.abs(mx) + Math.abs(my) < 3) return;
+                          last = { dx: d.dx0 + mx / d.cw, dy: d.dy0 + my / d.ch };
+                          if (!d.moved) {
+                            d.moved = true;
+                            grab();
+                            setDynDrag({ id, ...last });
+                            return;
+                          }
+                          const el = document.querySelector<HTMLElement>(`[data-dyn-id="${CSS.escape(id)}"]`);
+                          if (el) {
+                            el.style.left = `${cx + last.dx * d.cw}px`;
+                            el.style.top = `${cy + last.dy * d.ch}px`;
+                          } else {
+                            setDynDrag({ id, ...last });
+                          }
+                        };
+                        const finish = (ev: PointerEvent) => {
+                          if (ev.pointerId !== pid) return;
+                          window.removeEventListener('pointermove', move);
+                          window.removeEventListener('pointerup', finish);
+                          window.removeEventListener('pointercancel', finish);
+                          try {
+                            if (cap.hasPointerCapture(pid)) cap.releasePointerCapture(pid);
+                          } catch {
+                            /* already released */
+                          }
+                          dynDragStart.current = null;
+                          if (ev.type === 'pointerup' && d.moved) saveDynBlock(id, last);
+                          setDynDrag(null);
+                        };
+                        window.addEventListener('pointermove', move);
+                        window.addEventListener('pointerup', finish);
+                        window.addEventListener('pointercancel', finish);
                       },
                     };
                   };
@@ -1208,6 +1229,7 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
                             key={id}
                             panel={p}
                             className={`hud-dyn-rfree ${className}`}
+                            data-dyn-id={id}
                             style={{
                               left: cx + off.dx * cw,
                               top: cy + off.dy * ch,

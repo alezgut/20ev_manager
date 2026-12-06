@@ -133,7 +133,7 @@ export function HudSettingsSection({
           disabled={saving}
           onChange={(e) => void save({ dynamic_hide_folded: e.target.checked })}
         />
-        {tr('Скрывать динамику у сфолдивших игроков', 'Hide the dynamic HUD of folded players')}
+        {tr('Скрывать динамику у сфолдивших игроков и целиком, когда сфолдил герой', 'Hide the dynamic HUD of folded players, and all of it once the hero folds')}
       </label>
       <label style={{ display: 'grid', gap: 4 }}>
         {tr('Размер шрифта', 'Font size')}: {cfg.scale.toFixed(2)}

@@ -1093,6 +1093,9 @@ async fn evaluate_seats(
     hide_folded: bool,
 ) -> Vec<DynSeatDto> {
     let mut seats = Vec::new();
+    if hide_folded && p.hero_folded {
+        return seats;
+    }
     for s in &p.seats {
         if hide_folded && s.folded {
             continue;
@@ -1145,6 +1148,8 @@ struct Prepared {
     players_dealt: usize,
     players_left: usize,
     hero_position: Option<Position>,
+    /// The hero (viewpoint seat) has folded: the hand no longer concerns the user.
+    hero_folded: bool,
     seats: Vec<PreparedSeat>,
 }
 
@@ -1274,6 +1279,7 @@ fn prepared_from_canonical(
         players_dealt: n,
         players_left: ch.players.iter().filter(|p| p.folded_street.is_none()).count(),
         hero_position,
+        hero_folded: hero_idx.is_some_and(|h| ch.players.get(h).is_some_and(|p| p.folded_street.is_some())),
         seats,
     }
 }

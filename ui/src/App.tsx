@@ -1272,6 +1272,9 @@ export const App: React.FC = () => {
         : ['cash'];
       f.min_table_max = 6;
       f.max_table_max = 6;
+    } else if (formatFilter === 'cash' && dbGameFormats.some((gf) => gf.game_format === 'snap_zoom')) {
+      // "Cash, all tables" covers fast-fold (Winamax Escape) too; snap_zoom alone stays selectable.
+      f.game_formats = ['cash', 'snap_zoom' as GameFormat];
     } else if (formatFilter) {
       f.game_formats = [formatFilter];
     }

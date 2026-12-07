@@ -439,6 +439,8 @@ export function HudOverlay() {
           player_id: seat.player_id,
           subject_label: seat.name,
           title: seat.name,
+          db_path: cfg?.db_path ?? null,
+          db_pinned: !!cfg?.db_path,
         })
         .catch(() => undefined);
     },

@@ -1484,6 +1484,11 @@ impl AppState {
             busy.extend(g.iter().cloned());
         }
         busy.extend(self.compact_jobs.running_db_paths());
+        // The database the table HUD is pinned to stays open, so the HUD keeps working
+        // while another database is browsed in the main window.
+        if let Some(p) = crate::handlers_hud::pinned_hud_db_path(self) {
+            busy.push(Self::normalize_db_path(&p));
+        }
 
         let mut evicted: Vec<Arc<RwLock<Database>>> = Vec::new();
         if let Ok(mut mgr) = self.db_mgr.write() {
@@ -1522,6 +1527,27 @@ impl AppState {
             return Err(ApiError::no_active_db());
         };
         Ok((active.clone(), db))
+    }
+
+    /// An open database by path, opening it (without activating it) when it is not open yet.
+    /// Used for reads that must not follow the main window's active database, such as the
+    /// table HUD pinned to its own database.
+    pub fn db_by_path(&self, path: &Path) -> ApiResult<(PathBuf, Arc<RwLock<Database>>)> {
+        let norm = Self::normalize_db_path(path);
+        {
+            let mgr = self
+                .db_mgr
+                .read()
+                .map_err(|_| ApiError::internal("db manager lock poisoned"))?;
+            if let Some((p, db)) = mgr
+                .databases
+                .iter()
+                .find(|(k, _)| Self::same_db_path(k, &norm))
+            {
+                return Ok((p.clone(), db.clone()));
+            }
+        }
+        self.open_or_create_db(&norm, false, false)
     }
 
     pub fn list_registered_dbs(

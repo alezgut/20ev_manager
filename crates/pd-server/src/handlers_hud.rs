@@ -50,6 +50,10 @@ pub struct HudConfig {
     /// Hide the dynamic HUD of players who have folded in the current hand (whatever the
     /// imported HUD's own `hide_when_player_folded` says).
     pub dynamic_hide_folded: bool,
+    /// Database the table HUD reads (`None` = whichever database is active in the main window).
+    /// Pinning keeps the HUD on the playing database while another one (e.g. a candidate's
+    /// hands) is open in the main window.
+    pub db_path: Option<String>,
 }
 
 impl Default for HudConfig {
@@ -64,6 +68,7 @@ impl Default for HudConfig {
             dynamic_popup_id: None,
             dynamic_min_hands: 5000,
             dynamic_hide_folded: true,
+            db_path: None,
         }
     }
 }
@@ -82,8 +87,41 @@ impl HudConfig {
         self.popup_id = self.popup_id.filter(|&p| p > 0);
         self.dynamic_popup_id = self.dynamic_popup_id.filter(|&p| p > 0);
         self.dynamic_min_hands = self.dynamic_min_hands.min(10_000_000);
+        self.db_path = self
+            .db_path
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty() && s.len() < 1024);
         self
     }
+}
+
+/// Last known pinned HUD database, mirrored from the HUD config so callers that must not take
+/// the global config lock (database eviction) can read it.
+fn pinned_hud_db_cell() -> &'static Mutex<Option<PathBuf>> {
+    static CELL: OnceLock<Mutex<Option<PathBuf>>> = OnceLock::new();
+    CELL.get_or_init(|| Mutex::new(None))
+}
+
+fn remember_pinned_hud_db(cfg: &HudConfig) {
+    if let Ok(mut g) = pinned_hud_db_cell().lock() {
+        *g = cfg.db_path.as_deref().map(PathBuf::from);
+    }
+}
+
+/// The database the HUD is pinned to, as last loaded or saved (no config lock taken).
+pub fn pinned_hud_db_path(_state: &AppState) -> Option<PathBuf> {
+    pinned_hud_db_cell().lock().ok().and_then(|g| g.clone())
+}
+
+/// Database for every table-HUD read: the pinned one when set and openable, else the active one.
+pub fn hud_db(state: &AppState) -> ApiResult<(PathBuf, Arc<std::sync::RwLock<pd_storage::Database>>)> {
+    if let Some(p) = pinned_hud_db_path(state) {
+        match state.db_by_path(&p) {
+            Ok(v) => return Ok(v),
+            Err(e) => tracing::warn!("pinned HUD database {} unavailable: {e:?}", p.display()),
+        }
+    }
+    state.active_db()
 }
 
 pub fn load_hud_config(state: &AppState) -> HudConfig {
@@ -92,9 +130,12 @@ pub fn load_hud_config(state: &AppState) -> HudConfig {
         .lock()
         .ok()
         .and_then(|cfg| cfg.get_setting(SETTING_HUD_CONFIG).ok().flatten());
-    raw.and_then(|r| serde_json::from_str::<HudConfig>(&r).ok())
+    let cfg = raw
+        .and_then(|r| serde_json::from_str::<HudConfig>(&r).ok())
         .unwrap_or_default()
-        .sanitized()
+        .sanitized();
+    remember_pinned_hud_db(&cfg);
+    cfg
 }
 
 pub async fn get_hud_config(State(state): State<Arc<AppState>>) -> ApiResult<Json<HudConfig>> {
@@ -115,6 +156,7 @@ pub async fn put_hud_config(
             .map_err(|_| ApiError::internal("config lock poisoned"))?;
         cfg.set_setting(SETTING_HUD_CONFIG, &raw)?;
     }
+    remember_pinned_hud_db(&cfg_val);
     Ok(Json(cfg_val))
 }
 
@@ -645,7 +687,7 @@ pub fn request_afq(state: &Arc<AppState>, pids: &[u64]) {
     if todo.is_empty() {
         return;
     }
-    let Ok((_, db)) = state.active_db() else {
+    let Ok((_, db)) = hud_db(&state) else {
         if let Ok(mut c) = afq_cache().lock() {
             for pid in &todo {
                 c.1.remove(pid);
@@ -795,7 +837,7 @@ pub async fn hud_table(
             live.hero_name.as_deref() != Some(s.name.as_str()) && is_anonymous_name(&s.name)
         });
         let incognito_hands = if incognito { incognito_hands(&path).ok() } else { None };
-        let db_arc = state_cl.active_db().ok().map(|(_, db)| db);
+        let db_arc = hud_db(&state_cl).ok().map(|(_, db)| db);
         let db_guard = db_arc.as_ref().and_then(|d| d.read().ok());
         let mut seats = Vec::with_capacity(live.seats.len());
         let mut hero_seat = None;
@@ -894,7 +936,7 @@ fn fast_fold_response(state: &AppState, table_name: &str, dirs: &[PathBuf]) -> O
         return Some(HudTableResponse::not_found(table_name, "fast-fold table: no seating yet"));
     };
     let hero = log_hero.or_else(|| hero_from_history(dirs));
-    let db_arc = state.active_db().ok().map(|(_, db)| db);
+    let db_arc = hud_db(&state).ok().map(|(_, db)| db);
     let db_guard = db_arc.as_ref().and_then(|d| d.read().ok());
     let mut seats = Vec::with_capacity(st.seats.len());
     let mut hero_seat = None;
@@ -1135,7 +1177,7 @@ pub async fn hud_players(
     if req.player_ids.len() > 32 {
         return Err(ApiError::bad_request("at most 32 player_ids"));
     }
-    let (_, db) = state.active_db()?;
+    let (_, db) = hud_db(&state)?;
     let ids = req.player_ids;
     let resp = tokio::task::spawn_blocking(move || -> ApiResult<HudPlayersResponse> {
         let db = db
@@ -1243,7 +1285,7 @@ pub async fn hud_player_detail(
             }
         }
     }
-    let (_, db) = state.active_db()?;
+    let (_, db) = hud_db(&state)?;
     let registry = state.default_registry.clone();
     let gto_template = crate::gto_preflop::active_template(&state);
     let resp = tokio::task::spawn_blocking(move || -> ApiResult<HudDetailResponse> {

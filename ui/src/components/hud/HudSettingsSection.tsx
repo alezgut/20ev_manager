@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import { api } from '../../api/client';
 import type { HudConfig } from '../../api/client';
+import type { DatabaseInfo } from '../../api/types';
 import type { PopupSummaryDto } from '../../api/types';
 import { useI18n } from '../../i18n';
 
@@ -13,6 +14,7 @@ export function HudSettingsSection({
   const { tr } = useI18n();
   const [cfg, setCfg] = useState<HudConfig | null>(null);
   const [popups, setPopups] = useState<PopupSummaryDto[]>([]);
+  const [dbs, setDbs] = useState<DatabaseInfo[]>([]);
   const [saving, setSaving] = useState(false);
 
   useEffect(() => {
@@ -24,6 +26,10 @@ export function HudSettingsSection({
     api
       .listPopups()
       .then((r) => alive && setPopups(r.popups))
+      .catch(() => undefined);
+    api
+      .listDatabases()
+      .then((r) => alive && setDbs(r.databases))
       .catch(() => undefined);
     return () => {
       alive = false;
@@ -57,10 +63,34 @@ export function HudSettingsSection({
         />
         {tr('Показывать HUD поверх открытых столов', 'Show HUD over open tables')}
       </label>
+      <label style={{ display: 'grid', gap: 4 }}>
+        {tr('База для HUD', 'HUD database')}
+        <select
+          value={cfg.db_path ?? ''}
+          disabled={saving}
+          onChange={(e) => void save({ db_path: e.target.value || null })}
+        >
+          <option value="">{tr('Активная база основного окна', 'Active database of the main window')}</option>
+          {cfg.db_path && !dbs.some((d) => d.path === cfg.db_path) ? (
+            <option value={cfg.db_path}>{cfg.db_path}</option>
+          ) : null}
+          {dbs.map((d) => (
+            <option key={d.path} value={d.path}>
+              {d.name} — {d.total_hands.toLocaleString()} {tr('рук', 'hands')}
+            </option>
+          ))}
+        </select>
+        <span style={{ fontSize: 12, opacity: 0.75 }}>
+          {tr(
+            'Закреплённая база: HUD, карточка игрока, динамика и попап по клику берут статы из неё, даже если в основном окне открыта другая база (например, руки кандидата).',
+            'Pinned database: the HUD, player card, dynamic HUD and click popup read it even while another database (e.g. a candidate’s hands) is open in the main window.'
+          )}
+        </span>
+      </label>
       <div style={{ fontSize: 12, opacity: 0.75 }}>
         {tr(
-          'Рассадка берётся из файла рук стола, статы — из активной базы. Для свежих статов включите автоимпорт папки Winamax. На инкогнито-столах статы недоступны. Встроенный HUD Winamax рисует статы в том же месте — его можно отключить в настройках клиента.',
-          'Seating comes from the table hand-history file, stats from the active database. Enable auto-import of the Winamax folder for fresh stats. Incognito tables have no stats. Winamax built-in HUD draws in the same spot; you can turn it off in the client.'
+          'Рассадка берётся из файла рук стола, статы — из базы HUD (ниже). Для свежих статов включите автоимпорт папки Winamax. На инкогнито-столах статы недоступны. Встроенный HUD Winamax рисует статы в том же месте — его можно отключить в настройках клиента.',
+          'Seating comes from the table hand-history file, stats from the HUD database (below). Enable auto-import of the Winamax folder for fresh stats. Incognito tables have no stats. Winamax built-in HUD draws in the same spot; you can turn it off in the client.'
         )}
       </div>
       <label style={{ display: 'grid', gap: 4 }}>

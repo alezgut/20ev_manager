@@ -781,6 +781,8 @@ async fn player_values(
         subject: crate::dto::SubjectSpec::Player { player_id },
         filter: None,
         page_ids: None,
+        db_path: crate::handlers_hud::pinned_hud_db_path(&state)
+            .map(|p| p.display().to_string()),
     };
     let Json(ev) = crate::handlers_popups::evaluate_popup(
         State(state.clone()),
@@ -796,7 +798,7 @@ async fn player_values(
             if model.opp_stat_ids.is_empty() {
                 return Some(HashMap::new());
             }
-            let (_, db) = state.active_db().ok()?;
+            let (_, db) = crate::handlers_hud::hud_db(&state).ok()?;
             let db = db.read().ok()?;
             let refs: Vec<&str> = model.opp_stat_ids.iter().map(String::as_str).collect();
             let res = StatEngine::compute(
@@ -1281,7 +1283,7 @@ fn prepare(
     let hero_idx = hero_name
         .as_deref()
         .and_then(|h| ch.players.iter().position(|p| p.player_name == h));
-    let db_arc = state.active_db().ok().map(|(_, db)| db);
+    let db_arc = crate::handlers_hud::hud_db(&state).ok().map(|(_, db)| db);
     let db_guard = db_arc.as_ref().and_then(|d| d.read().ok());
     let resolve = |_seat_no: u8, name: &str| -> Option<u64> {
         if is_anonymous_name(name) {
@@ -1452,7 +1454,7 @@ pub async fn hud_dynamic_replay(
     let (min_hands, hide_folded) = (cfg.dynamic_min_hands, cfg.dynamic_hide_folded);
     let st = state.clone();
     let prepared = tokio::task::spawn_blocking(move || -> ApiResult<Result<Prepared, String>> {
-        let (_p, db_arc) = st.active_db()?;
+        let (_p, db_arc) = crate::handlers_hud::hud_db(&st)?;
         let db = db_arc.read().map_err(|_| ApiError::internal("db lock poisoned"))?;
         let Some(stored) = db.get_hand_by_uid(req.hand_uid)? else {
             return Ok(Err("hand not found".into()));

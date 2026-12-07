@@ -2121,6 +2121,10 @@ pub struct OpenPopupWindowApiRequest {
     pub filter_json: Option<String>,
     #[serde(default)]
     pub db_path: Option<String>,
+    /// The window evaluates on `db_path` even when the main window has another database
+    /// active (popup opened from the table HUD pinned to its database).
+    #[serde(default)]
+    pub db_pinned: bool,
     #[serde(default)]
     pub zoom: Option<u32>,
     #[serde(default)]
@@ -2314,6 +2318,9 @@ pub async fn open_popup_window(
     if let Some(ref dp) = resolved_db_path {
         q.push_str("&db_path=");
         q.push_str(&url_encode_win_param(dp));
+        if req.db_pinned {
+            q.push_str("&db_pinned=1");
+        }
     }
     if let Some(z) = req.zoom {
         q.push_str(&format!("&zoom={}", z.clamp(50, 200)));

@@ -889,6 +889,8 @@ pub async fn start_server_with_config_path(
 ) -> anyhow::Result<()> {
     let addr: SocketAddr = format!("{}:{}", config.host, config.port).parse()?;
     let state = AppState::new_with_config_path(config, config_path)?;
+    // Load the HUD config once so its pinned database is known before any database switch.
+    let _ = handlers_hud::load_hud_config(&state);
     handlers_auto_import::spawn_auto_import_worker(state.clone());
 
     let listener = tokio::net::TcpListener::bind(addr).await?;

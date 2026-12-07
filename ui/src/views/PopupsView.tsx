@@ -65,6 +65,8 @@ interface PopupsViewProps {
   initialPageId?: string | null;
   initialZoom?: ZoomMode | null;
   activeDbPath?: string | null;
+  /** Evaluate cells on this database instead of the active one (popup window of the pinned HUD). */
+  evalDbPath?: string | null;
   onDetachPopup?: (ctx: { popupId: number; pageId: string | null; zoom: ZoomMode }) => void;
   dbLoaded?: boolean;
   subjectReady?: boolean;
@@ -1418,6 +1420,7 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
   initialPageId = null,
   initialZoom = null,
   activeDbPath = null,
+  evalDbPath = null,
   onDetachPopup,
   dbLoaded = true,
   subjectReady = true,
@@ -2044,8 +2047,9 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
         subjectsRev,
         subject,
         filter,
+        evalDbPath,
       }),
-    [dbKey, activePopupId, popupsRev, localPopupRev, subjectsRev, subject, filter]
+    [dbKey, activePopupId, popupsRev, localPopupRev, subjectsRev, subject, filter, evalDbPath]
   );
 
   const handleStatSaved = useCallback(() => {
@@ -2234,6 +2238,7 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
           subject,
           filter,
           page_ids: [activePage.id],
+          db_path: evalDbPath,
         },
         ac.signal
       )
@@ -2278,6 +2283,7 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
     activePage,
     subject,
     filter,
+    evalDbPath,
   ]);
 
   const isH2nNative = popupDetail?.source === 'h2n3';

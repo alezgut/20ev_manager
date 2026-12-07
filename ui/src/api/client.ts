@@ -598,7 +598,12 @@ export const api = {
 
   evaluatePopup: (
     popupId: number,
-    payload: { subject: SubjectSpec; filter?: FilterSpec | null; page_ids?: string[] | null },
+    payload: {
+      subject: SubjectSpec;
+      filter?: FilterSpec | null;
+      page_ids?: string[] | null;
+      db_path?: string | null;
+    },
     signal?: AbortSignal
   ) =>
     requestJson<PopupEvaluateResponse>(`/api/popups/${popupId}/evaluate`, {
@@ -814,6 +819,8 @@ export const api = {
     subject_label?: string | null;
     filter_json?: string | null;
     db_path?: string | null;
+    /** Evaluate on `db_path` even when the main window has another database active. */
+    db_pinned?: boolean;
     zoom?: number | null;
     title?: string | null;
   }) =>
@@ -1598,6 +1605,8 @@ export interface HudConfig {
   dynamic_popup_id: number | null;
   dynamic_min_hands: number;
   dynamic_hide_folded: boolean;
+  /** Database the HUD reads; `null` = the active database of the main window. */
+  db_path?: string | null;
 }
 
 /** One cell of a dynamic HUD table (hidden rows / columns already removed). */

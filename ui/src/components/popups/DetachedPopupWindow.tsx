@@ -89,6 +89,8 @@ interface ParsedPopupParams {
   subjectLabel: string;
   initialFilter: FilterSpec | null;
   dbPath: string | null;
+  /** Evaluate on `dbPath` whatever the active database (popup opened from the pinned HUD). */
+  dbPinned: boolean;
   initialZoom: ZoomMode | null;
   windowId: number | null;
 }
@@ -114,6 +116,7 @@ function parseInitialParams(): ParsedPopupParams {
   const subjectLabel = sp.get('subject_label')?.trim() || '';
   const windowId = parsePositiveInt(sp.get('win_id'));
   const dbPath = sp.get('db_path')?.trim() || null;
+  const dbPinned = !!dbPath && sp.get('db_pinned') === '1';
 
   let initialFilter: FilterSpec | null = null;
   const filterRaw = sp.get('filter_json');
@@ -147,6 +150,7 @@ function parseInitialParams(): ParsedPopupParams {
     subjectLabel,
     initialFilter,
     dbPath,
+    dbPinned,
     initialZoom,
     windowId,
   };
@@ -370,8 +374,8 @@ export const DetachedPopupWindow: React.FC = () => {
   const dbMismatch = useMemo(() => {
     const orig = normalizeDbPath(initial.dbPath);
     const cur = normalizeDbPath(healthDbPath);
-    return Boolean(orig && cur && orig !== cur);
-  }, [initial.dbPath, healthDbPath]);
+    return !initial.dbPinned && Boolean(orig && cur && orig !== cur);
+  }, [initial.dbPath, initial.dbPinned, healthDbPath]);
 
   const togglePin = useCallback(() => {
     if (initial.windowId == null) return;
@@ -604,6 +608,7 @@ export const DetachedPopupWindow: React.FC = () => {
           initialPageId={initial.pageId}
           initialZoom={initial.initialZoom}
           activeDbPath={healthDbPath}
+          evalDbPath={initial.dbPinned ? initial.dbPath : null}
           dbLoaded
           subjectReady
           dbKey={dbKey}

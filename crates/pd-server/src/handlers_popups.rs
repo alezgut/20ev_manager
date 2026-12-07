@@ -21,7 +21,7 @@ use pd_h2n::{
 use pd_stats::{StatDef, StatEngine, StatRegistry, StatResult};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -2317,6 +2317,10 @@ pub struct EvaluatePopupRequest {
     pub filter: Option<FilterSpec>,
     #[serde(default)]
     pub page_ids: Option<Vec<String>>,
+    /// Evaluate against this database instead of the active one (the table HUD's pinned DB,
+    /// or a popup window opened from it).
+    #[serde(default)]
+    pub db_path: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -2880,7 +2884,10 @@ pub async fn evaluate_popup(
     use std::sync::atomic::Ordering;
 
     let req = body.map(|Json(r)| r).unwrap_or_default();
-    let (db_path, db_arc) = state.active_db()?;
+    let (db_path, db_arc) = match req.db_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => state.db_by_path(Path::new(p))?,
+        None => state.active_db()?,
+    };
     let client_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let _drop_guard = CancelOnDrop(client_cancelled.clone());
 

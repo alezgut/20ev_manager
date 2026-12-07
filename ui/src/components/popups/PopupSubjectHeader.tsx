@@ -3,7 +3,6 @@ import { api } from '../../api/client';
 import type { SubjectInfoResponse, SubjectSpec } from '../../api/types';
 import { useI18n } from '../../i18n';
 import { fmtInt } from '../../utils/format';
-import { PopupWinGraph } from './PopupWinGraph';
 
 function fmtDate(ts: number | null): string {
   if (ts == null || ts <= 0) return '';
@@ -100,7 +99,6 @@ export const PopupSubjectHeader: React.FC<{
               {from === to ? from : `${from} – ${to}`}
             </span>
           ) : null}
-          <PopupWinGraph subject={subject} dbPath={dbPath} refreshKey={refreshKey} />
         </span>
       </div>
       {!single && info.members.length > 0 ? (

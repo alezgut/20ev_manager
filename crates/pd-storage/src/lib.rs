@@ -764,6 +764,20 @@ impl Database {
                 max_ts = Some(max_ts.map_or(hdr.max_timestamp_utc, |m| m.max(hdr.max_timestamp_utc)));
 
                 let gmask = hdr.game_mask;
+                let fmask = hdr.format_mask;
+                // Mixed segment: the header only has bitmasks, so count per hand once
+                // (cached next to the segment) instead of splitting evenly across bits.
+                if gmask.count_ones() > 1 || fmask.count_ones() > 1 {
+                    if let Some((g, f)) = segment_mix_counts(&dir, hdr.n_hands) {
+                        for (dst, src) in gt_counts.iter_mut().zip(g.iter()) {
+                            *dst += *src;
+                        }
+                        for (dst, src) in fmt_counts.iter_mut().zip(f.iter()) {
+                            *dst += *src;
+                        }
+                        continue;
+                    }
+                }
                 if gmask.count_ones() == 1 {
                     let idx = gmask.trailing_zeros() as usize;
                     if idx < gt_counts.len() {
@@ -781,7 +795,6 @@ impl Database {
                     }
                 }
 
-                let fmask = hdr.format_mask;
                 if fmask.count_ones() == 1 {
                     let idx = fmask.trailing_zeros() as usize;
                     if idx < fmt_counts.len() {
@@ -4120,6 +4133,7 @@ impl Database {
             let removed = self.segments.remove(seg_idx);
             drop(removed);
 
+            let _ = fs::remove_file(seg_dir.join(MIX_COUNTS_FILE));
             let rename_res = fs::rename(&hands_tmp, seg_dir.join("hands.bin"))
                 .and_then(|()| fs::rename(&hdr_tmp, seg_dir.join("header.bin")));
             if let Err(err) = rename_res {
@@ -4289,6 +4303,7 @@ impl Database {
             let removed = self.segments.remove(seg_idx);
             drop(removed);
 
+            let _ = fs::remove_file(seg_dir.join(MIX_COUNTS_FILE));
             let rename_res = fs::rename(&hands_tmp, seg_dir.join("hands.bin"))
                 .and_then(|()| fs::rename(&hdr_tmp, seg_dir.join("header.bin")));
             if let Err(err) = rename_res {
@@ -5442,6 +5457,83 @@ fn extract_tournament_id_from_raw(room: Room, raw_text: &str) -> Option<String> 
     }
 
     None
+}
+
+const MIX_COUNTS_FILE: &str = "mix_counts.bin";
+const MIX_COUNTS_MAGIC: [u8; 8] = *b"PDMIXC01";
+const MIX_GAMES: usize = 5;
+const MIX_FORMATS: usize = 11;
+const MIX_COUNTS_LEN: usize = 8 + 3 * 8 + (MIX_GAMES + MIX_FORMATS) * 8;
+
+/// Exact per-hand game / format counts of one segment for the lightweight DB card.
+/// Reads `hands.bin` once and caches the result in `mix_counts.bin` next to it, keyed by
+/// the size and mtime of `hands.bin` (so in-place reclassification invalidates it).
+/// Returns `None` when `hands.bin` is missing or does not hold `n_hands` records.
+fn segment_mix_counts(seg_dir: &Path, n_hands: u64) -> Option<([u64; MIX_GAMES], [u64; MIX_FORMATS])> {
+    let hands_path = seg_dir.join("hands.bin");
+    let md = fs::metadata(&hands_path).ok()?;
+    let rec = std::mem::size_of::<HandRec>() as u64;
+    if md.len() < n_hands.checked_mul(rec)? {
+        return None;
+    }
+    let mtime = md
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    let key = [md.len(), mtime, n_hands];
+    let cache_path = seg_dir.join(MIX_COUNTS_FILE);
+
+    let u64_at = |b: &[u8], i: usize| u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap());
+    if let Ok(b) = fs::read(&cache_path) {
+        if b.len() == MIX_COUNTS_LEN && b[..8] == MIX_COUNTS_MAGIC {
+            let body = &b[8..];
+            if (0..3).all(|i| u64_at(body, i) == key[i]) {
+                let mut g = [0u64; MIX_GAMES];
+                let mut f = [0u64; MIX_FORMATS];
+                for (i, v) in g.iter_mut().enumerate() {
+                    *v = u64_at(body, 3 + i);
+                }
+                for (i, v) in f.iter_mut().enumerate() {
+                    *v = u64_at(body, 3 + MIX_GAMES + i);
+                }
+                return Some((g, f));
+            }
+        }
+    }
+
+    let gt_off = std::mem::offset_of!(HandRec, game_type);
+    let fmt_off = std::mem::offset_of!(HandRec, format);
+    let rec = rec as usize;
+    let mut g = [0u64; MIX_GAMES];
+    let mut f = [0u64; MIX_FORMATS];
+    let mut file = File::open(&hands_path).ok()?;
+    let mut buf = vec![0u8; rec * 32_768];
+    let mut left = n_hands as usize;
+    while left > 0 {
+        let take = left.min(buf.len() / rec);
+        let chunk = &mut buf[..take * rec];
+        file.read_exact(chunk).ok()?;
+        for r in chunk.chunks_exact(rec) {
+            if let Some(c) = g.get_mut(r[gt_off] as usize) {
+                *c += 1;
+            }
+            if let Some(c) = f.get_mut(r[fmt_off] as usize) {
+                *c += 1;
+            }
+        }
+        left -= take;
+    }
+
+    let mut out = Vec::with_capacity(MIX_COUNTS_LEN);
+    out.extend_from_slice(&MIX_COUNTS_MAGIC);
+    for v in key.iter().chain(g.iter()).chain(f.iter()) {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    // Best effort: a read-only location just means recounting next time.
+    let _ = atomic_write_file(&cache_path, &out);
+    Some((g, f))
 }
 
 fn dir_disk_bytes(dir: &Path) -> std::io::Result<u64> {
@@ -8455,6 +8547,45 @@ mod tests {
 
         let inspected = Database::read_lightweight_summary(tmp.path()).unwrap();
         assert_eq!(inspected.stats.unique_players, 3);
+    }
+
+    #[test]
+    fn lightweight_summary_counts_mixed_segment_exactly() {
+        let tmp = TempDbDir::new("pd_storage_mixed_counts");
+        let mut db = Database::open_or_create(tmp.path()).unwrap();
+        let mut hands = Vec::new();
+        for i in 0..3u32 {
+            let id = format!("MX-{i}");
+            let mut h = make_sample_hand(
+                Room::PokerStars,
+                &id,
+                1_700_000_100 + i64::from(i),
+                "MixA",
+                "As Ad",
+                "MixB",
+                "",
+                "MixC",
+                "",
+                format!("PokerStars Hand #{id}\n"),
+            );
+            if i == 0 {
+                h.hand_rec.game_type = GameType::Plo4 as u8;
+            }
+            hands.push(h);
+        }
+        db.ingest_hands("mixed.txt", hands, vec![]).unwrap();
+        drop(db);
+
+        for _ in 0..2 {
+            // the second pass reads the mix_counts.bin cache
+            let lw = Database::read_lightweight_summary(tmp.path()).unwrap();
+            let mut gt = lw.game_type_counts.clone();
+            gt.sort();
+            assert_eq!(gt, vec![(GameType::Nlh as u8, 2), (GameType::Plo4 as u8, 1)]);
+            assert_eq!(lw.game_format_counts, vec![(GameFormat::Cash as u8, 3)]);
+        }
+        let seg = tmp.path().join("segments").join("seg_000001");
+        assert!(seg.join(MIX_COUNTS_FILE).is_file());
     }
 
     #[test]

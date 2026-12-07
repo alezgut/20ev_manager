@@ -314,9 +314,12 @@ fn db_dir_stamp(p: &Path) -> u64 {
             .unwrap_or(0);
         len.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ mtime
     }
+    // Bump when the cached card numbers change meaning (2: exact counts for mixed segments).
+    const SUMMARY_CACHE_EPOCH: u64 = 2;
     file_stamp(&p.join("manifest.json"))
         ^ file_stamp(&p.join("meta.sqlite")).rotate_left(17)
         ^ file_stamp(&p.join("meta.sqlite-wal")).rotate_left(31)
+        ^ SUMMARY_CACHE_EPOCH.wrapping_mul(0xD6E8_FEB8_6659_FD93)
 }
 
 fn summarize_lightweight_db(

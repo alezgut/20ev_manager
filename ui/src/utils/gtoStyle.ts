@@ -1,13 +1,22 @@
 import type { GtoGroup, GtoStyle } from '../api/client';
 
-/** Deviation from the GTO template: blue nit, yellow ~GTO, red aggro, green super aggro. */
-export const GTO_STYLE: Record<GtoStyle, { color: string; ru: string; hint: string }> = {
-  nit: { color: '#4a8fe0', ru: 'Нит', hint: 'Рейзит реже и/или фолдит чаще, чем GTO' },
-  passive: { color: '#4a8fe0', ru: 'Пассив', hint: 'Рейзит реже GTO, но и фолдит реже: коллирует вместо рейза' },
-  gto: { color: '#e0b432', ru: 'GTO', hint: 'Частоты близки к шаблону' },
-  aggro: { color: '#e05555', ru: 'Агро', hint: 'Рейзит чаще GTO' },
-  super_aggro: { color: '#38b060', ru: 'Супер-агро', hint: 'Рейзит намного чаще GTO' },
-  low: { color: '#7d8590', ru: 'Мало рук', hint: 'Меньше 15 решений — цвет не ставим' },
+/**
+ * Deviation from the GTO template: blue nit / passive, gold ~GTO, red aggro, green super aggro.
+ * `color` is a design-system token so every theme gets its own shade; `badge` is the
+ * matching `pd-badge` variant.
+ */
+export const GTO_STYLE: Record<GtoStyle, { color: string; badge: string; ru: string; hint: string }> = {
+  nit: { color: 'var(--info)', badge: 'blue', ru: 'Нит', hint: 'Рейзит реже и/или фолдит чаще, чем GTO' },
+  passive: {
+    color: 'var(--info)',
+    badge: 'blue',
+    ru: 'Пассив',
+    hint: 'Рейзит реже GTO, но и фолдит реже: коллирует вместо рейза',
+  },
+  gto: { color: 'var(--accent)', badge: 'gold', ru: 'GTO', hint: 'Частоты близки к шаблону' },
+  aggro: { color: 'var(--bad)', badge: 'red', ru: 'Агро', hint: 'Рейзит чаще GTO' },
+  super_aggro: { color: 'var(--good)', badge: 'green', ru: 'Супер-агро', hint: 'Рейзит намного чаще GTO' },
+  low: { color: 'var(--faint)', badge: '', ru: 'Мало рук', hint: 'Меньше 15 решений — цвет не ставим' },
 };
 
 export const GTO_GROUP_RU: Record<GtoGroup, string> = {
@@ -33,10 +42,21 @@ export function gtoHandAt(row: number, col: number): string {
   return row < col ? `${a}${b}s` : `${b}${a}o`;
 }
 
-/** Colour of a template action by its kind (fold / call / raise). */
-export function gtoActionColor(kind: string, idx: number, nRaises: number): string {
-  if (kind === 'F') return '#5b6b86';
-  if (kind === 'C') return '#4caf6a';
-  // Bigger raises darker red when a node has several.
-  return nRaises > 1 && idx > 1 ? '#a8323a' : '#e05555';
+/** Two sample cards of a hand class for card tiles: `AKs` -> As Ks, `AKo` -> As Kh, `QQ` -> Qs Qh. */
+export function gtoHandCards(hand: string): string[] {
+  const a = hand[0];
+  const b = hand[1];
+  if (hand.length === 2) return [`${a}s`, `${b}h`];
+  return hand[2] === 's' ? [`${a}s`, `${b}s`] : [`${a}s`, `${b}h`];
+}
+
+/** Actions outside the template (limps, flats where the pack only raises). */
+export const GTO_OTHER_COLOR = 'var(--a-check)';
+
+/** Colour of a template action: fold / call / raise, all-in sized raises in the all-in colour. */
+export function gtoActionColor(kind: string, size?: number | null): string {
+  if (kind === 'F') return 'var(--a-fold)';
+  if (kind === 'C') return 'var(--a-call)';
+  if (kind === 'X') return 'var(--a-check)';
+  return size != null && size >= 60 ? 'var(--a-allin)' : 'var(--a-raise)';
 }

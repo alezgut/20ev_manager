@@ -5,11 +5,20 @@ import {
   type GtoNodeData,
   type GtoNodeReport,
   type GtoReport,
+  type GtoStyle,
   type GtoTemplateData,
   type GtoTemplatesResponse,
 } from '../api/client';
 import type { FilterSpec, SubjectSpec } from '../api/types';
-import { GTO_GROUP_RU, GTO_STYLE, gtoActionColor, gtoHandAt } from '../utils/gtoStyle';
+import { CardRow } from '../components/CardTile';
+import {
+  GTO_GROUP_RU,
+  GTO_OTHER_COLOR,
+  GTO_STYLE,
+  gtoActionColor,
+  gtoHandAt,
+  gtoHandCards,
+} from '../utils/gtoStyle';
 
 interface GtoViewProps {
   visible: boolean;
@@ -26,60 +35,64 @@ const SKIP_RU: Record<string, string> = {
   positions: 'не удалось определить позиции',
 };
 
+const GROUPS = ['all', 'open', 'vs_open', 'vs_3bet', 'other'] as const;
+
 function pct(v: number | null | undefined, d = 0): string {
   return v == null || !Number.isFinite(v) ? '--' : `${v.toFixed(d)}%`;
 }
 
-function nRaises(kinds: string[]): number {
-  return kinds.filter((k) => k === 'R').length;
+/** Colour of each action of a node (template kinds + sizes). */
+function nodeColors(kinds: string[], sizes: (number | null)[]): string[] {
+  return kinds.map((k, i) => gtoActionColor(k, sizes[i]));
 }
 
-/** Horizontal stacked bar of action frequencies (%), `other` in grey at the end. */
-function MixBar({ mix, kinds, other }: { mix: number[]; kinds: string[]; other?: number }) {
-  const nr = nRaises(kinds);
+/** Horizontal stacked bar of action frequencies (%); `other` (outside the template) last. */
+function MixBar({ mix, colors, other }: { mix: number[]; colors: string[]; other?: number }) {
   return (
     <span className="gto-bar">
-      {mix.map((m, i) =>
-        m > 0.05 ? (
-          <span key={i} style={{ width: `${m}%`, background: gtoActionColor(kinds[i], i, nr) }} />
-        ) : null
-      )}
-      {other && other > 0.05 ? <span style={{ width: `${other}%`, background: '#9a7fd1' }} /> : null}
+      {mix.map((m, i) => (m > 0.05 ? <span key={i} style={{ width: `${m}%`, background: colors[i] }} /> : null))}
+      {other && other > 0.05 ? <span style={{ width: `${other}%`, background: GTO_OTHER_COLOR }} /> : null}
     </span>
   );
 }
 
-function StyleChip({ style }: { style: GtoNodeReport['style'] }) {
+function StyleBadge({ style }: { style: GtoStyle }) {
   const st = GTO_STYLE[style];
   return (
-    <span className="gto-chip" style={{ color: st.color, borderColor: st.color }} title={st.hint}>
+    <span className={`pd-badge ${st.badge}`} title={st.hint} style={{ fontSize: 10.5 }}>
       {st.ru}
     </span>
   );
 }
 
-/** Background of a matrix cell: frequencies as vertical stripes, left to right. */
-function cellBackground(freqs: number[], kinds: string[], otherShare = 0): string {
-  const nr = nRaises(kinds);
+function PosBadge({ pos }: { pos: string }) {
+  return (
+    <span className="pd-badge gto-posb" style={{ fontSize: 10 }}>
+      {pos}
+    </span>
+  );
+}
+
+/**
+ * Fill of a matrix cell: playing actions as horizontal stripes over the cell's width, fold left
+ * empty (the cell's own dark sheet), so a mostly-folded hand reads as an empty cell.
+ */
+function fillGradient(shares: number[], colors: string[], kinds: string[], other = 0): string | null {
   const parts: string[] = [];
   let acc = 0;
-  const total = freqs.reduce((a, b) => a + b, 0) + otherShare;
-  if (total <= 0) return 'transparent';
   const push = (share: number, color: string) => {
-    if (share <= 0) return;
-    const from = (acc / total) * 100;
+    if (share <= 0.001) return;
+    const from = acc * 100;
     acc += share;
-    const to = (acc / total) * 100;
-    parts.push(`${color} ${from.toFixed(2)}% ${to.toFixed(2)}%`);
+    parts.push(`${color} ${from.toFixed(2)}% ${(acc * 100).toFixed(2)}%`);
   };
-  // Fold last so the playing actions read first.
-  freqs.forEach((f, i) => {
-    if (kinds[i] !== 'F') push(f, gtoActionColor(kinds[i], i, nr));
-  });
-  if (otherShare > 0) push(otherShare, '#9a7fd1');
-  freqs.forEach((f, i) => {
-    if (kinds[i] === 'F') push(f, gtoActionColor('F', i, nr));
-  });
+  // Biggest action first so the main line starts at the left edge.
+  const order = shares.map((_, i) => i).filter((i) => kinds[i] !== 'F');
+  order.sort((a, b) => (kinds[b] === 'R' ? 1 : 0) - (kinds[a] === 'R' ? 1 : 0));
+  order.forEach((i) => push(shares[i], colors[i]));
+  push(other, GTO_OTHER_COLOR);
+  if (!parts.length) return null;
+  if (acc < 0.999) parts.push(`transparent ${(acc * 100).toFixed(2)}% 100%`);
   return `linear-gradient(90deg, ${parts.join(', ')})`;
 }
 
@@ -99,51 +112,59 @@ function GtoMatrix({
   onSelect: (h: string) => void;
 }) {
   const kinds = node?.kinds ?? report?.kinds ?? [];
+  const colors = nodeColors(kinds, node?.sizes ?? report?.gto_sizes ?? []);
+  const foldIdx = kinds.indexOf('F');
   const cells = [];
   for (let r = 0; r < 13; r++) {
     for (let c = 0; c < 13; c++) {
       const h = gtoHandAt(r, c);
-      let bg = 'transparent';
-      let dim = false;
+      let fill: string | null = null;
+      let height = 0;
+      let sub = '';
+      let empty = true;
       let leak = false;
-      let label2 = '';
       if (mode === 'gto') {
         const g = node?.hands[h];
         if (g && g.w > 0.002) {
-          bg = cellBackground(g.f, kinds);
-          dim = g.w < 0.25;
-        } else {
-          dim = true;
+          empty = false;
+          fill = fillGradient(g.f, colors, kinds);
+          height = Math.max(8, g.w * 100);
+          const play = 1 - (foldIdx >= 0 ? g.f[foldIdx] : 0);
+          sub = play > 0.005 ? `${Math.round(play * 100)}%` : '';
         }
       } else {
         const row = report?.hands[h];
         if (row) {
           const n = row.cnt.reduce((a, b) => a + b, 0);
-          const shares = row.cnt.slice(0, kinds.length).map((x) => x / n);
-          bg = cellBackground(shares, kinds, row.cnt[kinds.length] / n);
-          label2 = String(n);
-          leak = row.ev_loss >= 0.5;
-        } else {
-          dim = true;
+          if (n > 0) {
+            empty = false;
+            const shares = row.cnt.slice(0, kinds.length).map((x) => x / n);
+            fill = fillGradient(shares, colors, kinds, row.cnt[kinds.length] / n);
+            height = 100;
+            sub = `×${n}`;
+            leak = row.ev_loss >= 0.5;
+          }
         }
       }
       cells.push(
         <button
           key={h}
           type="button"
-          className={`gto-cell${dim ? ' is-dim' : ''}${leak ? ' is-leak' : ''}${selectedHand === h ? ' is-sel' : ''}`}
-          style={{ background: bg }}
+          className={`m-cell${empty ? ' empty' : ''}${selectedHand === h ? ' active' : ''}${leak ? ' gto-leak' : ''}`}
           onMouseEnter={() => onHover(h)}
           onMouseLeave={() => onHover(null)}
           onClick={() => onSelect(h)}
         >
-          <span>{h}</span>
-          {label2 ? <small>{label2}</small> : null}
+          {fill ? (
+            <span className="m-cell-fill" aria-hidden="true" style={{ height: `${height.toFixed(1)}%`, background: fill }} />
+          ) : null}
+          <span className="m-cell-lbl">{h}</span>
+          {sub ? <span className="m-cell-sub">{sub}</span> : null}
         </button>
       );
     }
   }
-  return <div className="gto-matrix">{cells}</div>;
+  return <div className="matrix-grid">{cells}</div>;
 }
 
 function HandInfo({
@@ -155,51 +176,60 @@ function HandInfo({
   node: GtoNodeData | undefined;
   report: GtoNodeReport | undefined;
 }) {
-  if (!hand || !node) return <div className="gto-handinfo is-empty">Наведите на руку в матрице</div>;
+  if (!hand || !node) {
+    return <div className="gto-handinfo faint">Наведите на руку в матрице — частоты, EV и сколько раз сыграно</div>;
+  }
   const g = node.hands[hand];
   const row = report?.hands[hand];
   const n = row ? row.cnt.reduce((a, b) => a + b, 0) : 0;
+  const colors = nodeColors(node.kinds, node.sizes);
+  const bestEv = g ? Math.max(...g.ev) : 0;
   return (
     <div className="gto-handinfo">
-      <b>{hand}</b>
-      <table>
+      <div className="gto-handinfo-head">
+        <CardRow cards={gtoHandCards(hand)} width={24} flat tight />
+        <b>{hand}</b>
+        <span className="dim">
+          {g ? `доходит до спота ${(g.w * 100).toFixed(0)}% комбо` : 'нет в диапазоне шаблона'}
+          {n > 0 ? ` · сыграно ${n} раз · потери EV ${row!.ev_loss.toFixed(2)} bb` : ''}
+        </span>
+      </div>
+      <table className="pd-table gto-mini">
         <thead>
           <tr>
-            <th />
-            <th>GTO</th>
-            <th>EV</th>
-            <th>Сыграно</th>
+            <th>Действие</th>
+            <th className="num">GTO</th>
+            <th className="num">EV, bb</th>
+            <th className="num">Сыграно</th>
           </tr>
         </thead>
         <tbody>
           {node.actions.map((a, i) => (
             <tr key={a}>
               <td>
-                <span className="gto-dot" style={{ background: gtoActionColor(node.kinds[i], i, nRaises(node.kinds)) }} />
+                <span className="gto-dot" style={{ background: colors[i] }} />
                 {a}
               </td>
-              <td>{g ? pct(g.f[i] * 100) : '--'}</td>
-              <td>{g ? g.ev[i].toFixed(2) : '--'}</td>
-              <td>{row ? `${row.cnt[i]}` : '--'}</td>
+              <td className="num">{g ? pct(g.f[i] * 100) : '--'}</td>
+              <td className="num" style={g && g.ev[i] === bestEv ? { color: 'var(--good)', fontWeight: 700 } : undefined}>
+                {g ? g.ev[i].toFixed(2) : '--'}
+              </td>
+              <td className="num">{row && row.cnt[i] > 0 ? row.cnt[i] : <span className="faint">--</span>}</td>
             </tr>
           ))}
           {row && row.cnt[node.actions.length] > 0 ? (
             <tr>
               <td>
-                <span className="gto-dot" style={{ background: '#9a7fd1' }} />
+                <span className="gto-dot" style={{ background: GTO_OTHER_COLOR }} />
                 Вне шаблона
               </td>
-              <td>--</td>
-              <td>--</td>
-              <td>{row.cnt[node.actions.length]}</td>
+              <td className="num faint">--</td>
+              <td className="num faint">--</td>
+              <td className="num">{row.cnt[node.actions.length]}</td>
             </tr>
           ) : null}
         </tbody>
       </table>
-      <div className="gto-handinfo-foot">
-        {g ? `Доходит до спота: ${(g.w * 100).toFixed(0)}% комбо` : 'Нет в диапазоне шаблона'}
-        {n > 0 ? ` · потери EV ${row!.ev_loss.toFixed(2)} bb за ${n} раз` : ''}
-      </div>
     </div>
   );
 }
@@ -213,7 +243,7 @@ export function GtoView({ visible, dbLoaded, dbKey, subject, subjectLabel, filte
   const [selKey, setSelKey] = useState<string | null>(null);
   const [hoverHand, setHoverHand] = useState<string | null>(null);
   const [selHand, setSelHand] = useState<string | null>(null);
-  const [groupFilter, setGroupFilter] = useState<string>('all');
+  const [groupFilter, setGroupFilter] = useState<(typeof GROUPS)[number]>('all');
   const [minN, setMinN] = useState(0);
   const fileRef = useRef<HTMLInputElement>(null);
   const reqRef = useRef<AbortController | null>(null);
@@ -335,6 +365,8 @@ export function GtoView({ visible, dbLoaded, dbKey, subject, subjectLabel, filte
   const selReport = report?.nodes.find((n) => n.key === selKey);
   const selNode = selKey ? nodeByKey.get(selKey) : undefined;
   const shownHand = hoverHand ?? selHand;
+  const selColors = selReport ? nodeColors(selReport.kinds, selReport.gto_sizes) : [];
+  const skippedTotal = report ? Object.values(report.skipped).reduce((a, b) => a + b, 0) : 0;
 
   if (!dbLoaded) {
     return <div className="gto-view gto-empty">Откройте базу.</div>;
@@ -345,6 +377,7 @@ export function GtoView({ visible, dbLoaded, dbKey, subject, subjectLabel, filte
       <div className="gto-toolbar">
         <span className="gto-title">GTO префлоп</span>
         <select
+          className="pd-select"
           value={activeId ?? ''}
           onChange={(e) => void onActivate(e.target.value)}
           disabled={!templates || templates.templates.length === 0}
@@ -361,7 +394,7 @@ export function GtoView({ visible, dbLoaded, dbKey, subject, subjectLabel, filte
         </button>
         <input ref={fileRef} type="file" accept=".fbrange2,.fbrange" hidden onChange={onFile} />
         {activeId ? (
-          <button type="button" className="pd-btn" onClick={() => void onDelete()} title="Удалить шаблон">
+          <button type="button" className="pd-btn icon-only" onClick={() => void onDelete()} title="Удалить шаблон">
             <Trash2 size={14} />
           </button>
         ) : null}
@@ -374,154 +407,191 @@ export function GtoView({ visible, dbLoaded, dbKey, subject, subjectLabel, filte
       {error ? <div className="gto-error">{error}</div> : null}
       {!activeId ? (
         <div className="gto-empty">
-          Загрузите GTO-шаблон FreeBetRange (.fbrange2, 6-max). Раздачи сопоставляются со спотами шаблона по
-          типу действия (фолд / колл / рейз), размер ставки показывается отдельно.
+          Загрузите GTO-шаблон FreeBetRange (.fbrange2, 6-max). Раздачи сопоставляются со спотами шаблона по типу
+          действия (фолд / колл / рейз), размер ставки показывается отдельно.
         </div>
       ) : null}
 
       {report ? (
         <>
-          <div className="gto-kpis">
-            <div>
-              <b>{report.decisions - report.off_template}</b>
-              <span>решений в шаблоне</span>
+          <div className="pd-sess-kpis">
+            <div className="kpi">
+              <span>Решений в шаблоне</span>
+              <b>{(report.decisions - report.off_template).toLocaleString('ru-RU')}</b>
+              <i>
+                в {report.hands_matched.toLocaleString('ru-RU')} из {report.hands_scanned.toLocaleString('ru-RU')} раздач
+              </i>
             </div>
-            <div>
-              <b>{report.hands_matched}</b>
-              <span>из {report.hands_scanned} раздач</span>
+            <div
+              className="kpi"
+              title={Object.entries(report.skipped)
+                .map(([k, v]) => `${SKIP_RU[k] ?? k}: ${v}`)
+                .join('\n')}
+            >
+              <span>Вне шаблона</span>
+              <b>{(report.off_template + skippedTotal).toLocaleString('ru-RU')}</b>
+              <i>лимпы, коллы, мало игроков…</i>
             </div>
-            <div title={Object.entries(report.skipped).map(([k, v]) => `${SKIP_RU[k] ?? k}: ${v}`).join('\n')}>
-              <b>{report.off_template + Object.values(report.skipped).reduce((a, b) => a + b, 0)}</b>
-              <span>вне шаблона (лимпы, коллы, мало игроков…)</span>
-            </div>
-            <div>
+            <div className="kpi">
+              <span>Потери EV</span>
               <b className="neg-val">−{report.ev_loss_total.toFixed(1)} bb</b>
-              <span>
-                потери EV · {report.hands_matched > 0 ? ((report.ev_loss_total * 100) / report.hands_matched).toFixed(2) : '--'}{' '}
-                bb/100
-              </span>
+              <i>
+                {report.hands_matched > 0 ? ((report.ev_loss_total * 100) / report.hands_matched).toFixed(2) : '--'} bb/100
+              </i>
             </div>
             {report.groups.map((g) => (
-              <div key={g.group} className="gto-kpi-group" style={{ borderColor: GTO_STYLE[g.style].color }}>
-                <b style={{ color: GTO_STYLE[g.style].color }}>
-                  {g.raise_pct.toFixed(1)}% <small>/ {g.gto_raise_pct.toFixed(1)}%</small>
-                </b>
+              <div key={g.group} className="kpi" style={{ borderColor: GTO_STYLE[g.style].color }}>
                 <span>
-                  {GTO_GROUP_RU[g.group]}: рейз · {GTO_STYLE[g.style].ru} · {g.n}
+                  {GTO_GROUP_RU[g.group]} · рейз
                 </span>
+                <b style={{ color: GTO_STYLE[g.style].color }}>
+                  {g.raise_pct.toFixed(1)}% <small className="faint">/ {g.gto_raise_pct.toFixed(1)}%</small>
+                </b>
+                <i>
+                  {GTO_STYLE[g.style].ru} · {g.n} решений
+                </i>
               </div>
             ))}
           </div>
 
           <div className="gto-main">
-            <div className="gto-table-wrap">
-              <div className="gto-filters">
-                {['all', 'open', 'vs_open', 'vs_3bet', 'other'].map((g) => (
-                  <button
-                    key={g}
-                    type="button"
-                    className={`gto-tab${groupFilter === g ? ' is-on' : ''}`}
-                    onClick={() => setGroupFilter(g)}
-                  >
-                    {g === 'all' ? 'Все' : GTO_GROUP_RU[g as keyof typeof GTO_GROUP_RU]}
-                  </button>
-                ))}
-                <label>
-                  от{' '}
-                  <select value={minN} onChange={(e) => setMinN(Number(e.target.value))}>
+            <div className="pd-panel gto-panel">
+              <div className="gto-panel-head">
+                <div className="pd-seg" role="group" aria-label="Группа спотов">
+                  {GROUPS.map((g) => (
+                    <button key={g} type="button" aria-pressed={groupFilter === g} onClick={() => setGroupFilter(g)}>
+                      {g === 'all' ? 'Все' : GTO_GROUP_RU[g]}
+                    </button>
+                  ))}
+                </div>
+                <label className="gto-minn">
+                  от
+                  <select className="pd-select" value={minN} onChange={(e) => setMinN(Number(e.target.value))}>
                     {[0, 5, 15, 50].map((v) => (
                       <option key={v} value={v}>
                         {v}
                       </option>
                     ))}
-                  </select>{' '}
+                  </select>
                   решений
                 </label>
               </div>
-              <table className="gto-table">
-                <thead>
-                  <tr>
-                    <th>Поз.</th>
-                    <th>Спот</th>
-                    <th className="num">Раз</th>
-                    <th>GTO</th>
-                    <th>Игрок</th>
-                    <th>Стиль</th>
-                    <th className="num">Размер</th>
-                    <th className="num">EV −bb</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {rows.map((n) => {
-                    const ri = n.kinds.indexOf('R');
-                    const gSize = ri >= 0 ? n.gto_sizes[ri] : null;
-                    const sizeOff = n.avg_size_bb != null && gSize ? Math.abs(n.avg_size_bb / gSize - 1) > 0.2 : false;
-                    return (
-                      <tr
-                        key={n.key}
-                        className={n.key === selKey ? 'is-sel' : undefined}
-                        onClick={() => {
-                          setSelKey(n.key);
-                          setSelHand(null);
-                        }}
-                      >
-                        <td className="gto-pos">{n.hero}</td>
-                        <td title={n.key}>
-                          <span className="gto-path">{n.path}</span> {n.name}
-                        </td>
-                        <td className="num">{n.n}</td>
-                        <td title={n.actions.map((a, i) => `${a} ${pct(n.gto_mix[i], 1)}`).join(' · ')}>
-                          <MixBar mix={n.gto_mix} kinds={n.kinds} />
-                        </td>
-                        <td
-                          title={
-                            n.actions.map((a, i) => `${a} ${pct(n.player_mix[i], 1)}`).join(' · ') +
-                            (n.player_mix[n.actions.length] > 0 ? ` · вне шаблона ${pct(n.player_mix[n.actions.length], 1)}` : '')
-                          }
+              <div className="gto-table-scroll">
+                <table className="pd-table gto-table">
+                  <thead>
+                    <tr>
+                      <th>Поз.</th>
+                      <th>Спот</th>
+                      <th className="num">Раз</th>
+                      <th>GTO</th>
+                      <th>Игрок</th>
+                      <th>Стиль</th>
+                      <th className="num">Размер</th>
+                      <th className="num">EV −bb</th>
+                    </tr>
+                  </thead>
+                  <tbody>
+                    {rows.map((n) => {
+                      const colors = nodeColors(n.kinds, n.gto_sizes);
+                      const ri = n.kinds.indexOf('R');
+                      const gSize = ri >= 0 ? n.gto_sizes[ri] : null;
+                      const sizeOff =
+                        n.avg_size_bb != null && gSize ? Math.abs(n.avg_size_bb / gSize - 1) > 0.2 : false;
+                      return (
+                        <tr
+                          key={n.key}
+                          className={`clickable${n.key === selKey ? ' gto-row-sel' : ''}`}
+                          onClick={() => {
+                            setSelKey(n.key);
+                            setSelHand(null);
+                          }}
                         >
-                          <MixBar mix={n.player_mix.slice(0, n.actions.length)} kinds={n.kinds} other={n.player_mix[n.actions.length]} />
-                        </td>
-                        <td>
-                          <StyleChip style={n.style} />
-                        </td>
-                        <td className={`num${sizeOff ? ' gto-size-off' : ''}`} title={gSize ? `в шаблоне ${gSize} bb` : undefined}>
-                          {n.avg_size_bb != null ? n.avg_size_bb.toFixed(1) : '--'}
-                          {gSize ? <small> /{gSize}</small> : null}
-                        </td>
-                        <td className="num">{n.ev_loss > 0.005 ? n.ev_loss.toFixed(1) : '--'}</td>
-                      </tr>
-                    );
-                  })}
-                </tbody>
-              </table>
+                          <td>
+                            <PosBadge pos={n.hero} />
+                          </td>
+                          <td className="gto-spot" title={n.key}>
+                            <span className="faint">{n.path.split(' / ').slice(1).join(' / ')}</span>{' '}
+                            {n.name}
+                          </td>
+                          <td className="num">{n.n}</td>
+                          <td title={n.actions.map((a, i) => `${a} ${pct(n.gto_mix[i], 1)}`).join(' · ')}>
+                            <MixBar mix={n.gto_mix} colors={colors} />
+                          </td>
+                          <td
+                            title={
+                              n.actions.map((a, i) => `${a} ${pct(n.player_mix[i], 1)}`).join(' · ') +
+                              (n.player_mix[n.actions.length] > 0
+                                ? ` · вне шаблона ${pct(n.player_mix[n.actions.length], 1)}`
+                                : '')
+                            }
+                          >
+                            <MixBar
+                              mix={n.player_mix.slice(0, n.actions.length)}
+                              colors={colors}
+                              other={n.player_mix[n.actions.length]}
+                            />
+                          </td>
+                          <td>
+                            <StyleBadge style={n.style} />
+                          </td>
+                          <td
+                            className="num"
+                            style={sizeOff ? { color: 'var(--warn)', fontWeight: 700 } : undefined}
+                            title={gSize ? `в шаблоне ${gSize} bb` : undefined}
+                          >
+                            {n.avg_size_bb != null ? n.avg_size_bb.toFixed(1) : <span className="faint">--</span>}
+                            {gSize ? <small className="faint"> /{gSize}</small> : null}
+                          </td>
+                          <td className="num">
+                            {n.ev_loss > 0.005 ? (
+                              <span className="neg-val">{n.ev_loss.toFixed(1)}</span>
+                            ) : (
+                              <span className="faint">--</span>
+                            )}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
             </div>
 
-            <div className="gto-detail">
+            <div className="pd-panel gto-panel gto-detail">
               {selReport ? (
                 <>
-                  <div className="gto-detail-head">
-                    <b>
-                      {selReport.hero} · {selReport.path} · {selReport.name}
-                    </b>
-                    <StyleChip style={selReport.style} />
+                  <div className="ins-sec-head">
+                    <span className="ins-sec-title gto-detail-title">
+                      <PosBadge pos={selReport.hero} />
+                      {selReport.path.split(' / ').slice(1).join(' / ')}
+                      <span className="dim">·</span>
+                      {selReport.name}
+                      <span className="dim" style={{ fontWeight: 500 }}>
+                        · {selReport.n} решений
+                      </span>
+                    </span>
+                    <StyleBadge style={selReport.style} />
                   </div>
                   <div className="gto-legend">
                     {selReport.actions.map((a, i) => (
                       <span key={a}>
-                        <span className="gto-dot" style={{ background: gtoActionColor(selReport.kinds[i], i, nRaises(selReport.kinds)) }} />
-                        {a}: <b>{pct(selReport.player_mix[i], 1)}</b> <small>GTO {pct(selReport.gto_mix[i], 1)}</small>
+                        <span className="gto-dot" style={{ background: selColors[i] }} />
+                        {a} <b>{pct(selReport.player_mix[i], 1)}</b>
+                        <small className="faint"> GTO {pct(selReport.gto_mix[i], 1)}</small>
                       </span>
                     ))}
                     {selReport.player_mix[selReport.actions.length] > 0 ? (
                       <span>
-                        <span className="gto-dot" style={{ background: '#9a7fd1' }} />
-                        Вне шаблона: <b>{pct(selReport.player_mix[selReport.actions.length], 1)}</b>
+                        <span className="gto-dot" style={{ background: GTO_OTHER_COLOR }} />
+                        Вне шаблона <b>{pct(selReport.player_mix[selReport.actions.length], 1)}</b>
                       </span>
                     ) : null}
                   </div>
                   <div className="gto-matrices">
-                    <div>
-                      <div className="gto-mtitle">GTO</div>
+                    <div className="matrix-wrap">
+                      <div className="gto-mtitle">
+                        GTO <span className="faint">· высота — доля руки в диапазоне, подпись — % игры</span>
+                      </div>
                       <GtoMatrix
                         node={selNode}
                         report={selReport}
@@ -531,9 +601,13 @@ export function GtoView({ visible, dbLoaded, dbKey, subject, subjectLabel, filte
                         onSelect={setSelHand}
                       />
                     </div>
-                    <div>
+                    <div className="matrix-wrap">
                       <div className="gto-mtitle">
-                        Сыграно ({selReport.known} рук с известными картами из {selReport.n})
+                        Сыграно{' '}
+                        <span className="faint">
+                          · {selReport.known} рук с картами из {selReport.n} · <span className="gto-leak-key" /> потери
+                          ≥ 0.5 bb
+                        </span>
                       </div>
                       <GtoMatrix
                         node={selNode}
@@ -554,48 +628,68 @@ export function GtoView({ visible, dbLoaded, dbKey, subject, subjectLabel, filte
           </div>
 
           {report.leaks.length > 0 ? (
-            <div className="gto-leaks">
-              <div className="gto-mtitle">Самые дорогие отклонения (по EV солвера, bb)</div>
-              <table className="gto-table">
-                <thead>
-                  <tr>
-                    <th>Спот</th>
-                    <th>Рука</th>
-                    <th className="num">Раз</th>
-                    <th>Сыграно</th>
-                    <th className="num">GTO частота</th>
-                    <th className="num">EV −bb</th>
-                  </tr>
-                </thead>
-                <tbody>
-                  {report.leaks.map((l) => (
-                    <tr
-                      key={`${l.key}|${l.hand}`}
-                      onClick={() => {
-                        setSelKey(l.key);
-                        setSelHand(l.hand);
-                        setGroupFilter('all');
-                        setMinN(0);
-                      }}
-                    >
-                      <td>{l.spot}</td>
-                      <td>
-                        <b>{l.hand}</b>
-                      </td>
-                      <td className="num">{l.n}</td>
-                      <td>{l.played}</td>
-                      <td className="num">{pct(l.gto_freq, 0)}</td>
-                      <td className="num neg-val">{l.ev_loss.toFixed(2)}</td>
+            <div className="pd-panel gto-panel">
+              <div className="ins-sec-head gto-panel-head">
+                <span className="ins-sec-title">Самые дорогие отклонения</span>
+                <span className="faint" style={{ fontSize: 11.5 }}>
+                  по EV солвера, bb · клик — открыть спот
+                </span>
+              </div>
+              <div className="gto-table-scroll" style={{ maxHeight: 420 }}>
+                <table className="pd-table gto-table">
+                  <thead>
+                    <tr>
+                      <th>Поз.</th>
+                      <th>Спот</th>
+                      <th>Рука</th>
+                      <th className="num">Раз</th>
+                      <th>Сыграно</th>
+                      <th className="num">GTO частота</th>
+                      <th className="num">EV −bb</th>
                     </tr>
-                  ))}
-                </tbody>
-              </table>
+                  </thead>
+                  <tbody>
+                    {report.leaks.map((l) => {
+                      const [pos, ...rest] = l.spot.split(' / ');
+                      return (
+                        <tr
+                          key={`${l.key}|${l.hand}`}
+                          className="clickable"
+                          onClick={() => {
+                            setSelKey(l.key);
+                            setSelHand(l.hand);
+                            setGroupFilter('all');
+                            setMinN(0);
+                          }}
+                        >
+                          <td>
+                            <PosBadge pos={pos} />
+                          </td>
+                          <td className="gto-spot">{rest.join(' / ')}</td>
+                          <td>
+                            <span className="gto-hand">
+                              <CardRow cards={gtoHandCards(l.hand)} width={19} flat tight />
+                              <b>{l.hand}</b>
+                            </span>
+                          </td>
+                          <td className="num">{l.n}</td>
+                          <td>{l.played}</td>
+                          <td className="num">{pct(l.gto_freq, 0)}</td>
+                          <td className="num neg-val" style={{ fontWeight: 700 }}>
+                            {l.ev_loss.toFixed(2)}
+                          </td>
+                        </tr>
+                      );
+                    })}
+                  </tbody>
+                </table>
+              </div>
             </div>
           ) : null}
           <div className="gto-foot">
-            Шаблон: {report.template_name}. Посчитано за {Math.round(report.eval_ms)} мс. Сопоставление по типу действия,
-            5-max раздачи — как будто LJ сфолдил. Цвет: синий — нит/пассив, жёлтый — около GTO, красный — агро, зелёный —
-            супер-агро, серый — меньше 15 решений. EV — из данных солвера (шаблон под рейк и сайзинги PokerStars, 100bb).
+            Шаблон: {report.template_name} · {Math.round(report.eval_ms)} мс. Сопоставление по типу действия, 5-max
+            раздачи — как будто LJ сфолдил. Стиль: синий — нит/пассив, жёлтый — около GTO, красный — агро, зелёный —
+            супер-агро, серый — меньше 15 решений. EV — из данных солвера (рейк и сайзинги PokerStars, 100bb).
           </div>
         </>
       ) : loading ? (

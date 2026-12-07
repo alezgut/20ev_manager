@@ -56,7 +56,6 @@ import {
 import { EtalonBuilderModal } from '../components/popups/EtalonBuilderModal';
 import { PopupConflictModal } from '../components/popups/PopupConflictModal';
 import { PopupSubjectHeader } from '../components/popups/PopupSubjectHeader';
-import { isIconRowLabel, rowLabelIcon, rowLabelTitle } from '../components/popups/rowLabelIcons';
 import { PopupEditor, type PopupTemplateKind } from '../components/popups/PopupEditor';
 import { useI18n } from '../i18n';
 import { StatBuilderView } from './StatBuilderView';
@@ -1264,7 +1263,7 @@ const PopupSheetGrid = React.memo<PopupSheetGridProps>(
     onCellMouseMove,
     onCellMouseLeave,
   }) => {
-    const { lang, tr } = useI18n();
+    const { tr } = useI18n();
     // Coach target captions sit right under their stat: map caption cell → corridor of that stat.
     const etalonCaptions = useMemo(() => {
       const out = new Map<string, string>();
@@ -1280,36 +1279,6 @@ const PopupSheetGrid = React.memo<PopupSheetGridProps>(
       }
       return out;
     }, [cells, etalon]);
-    // Row labels shown as icons: the leftmost cell of a block's row (nothing filled just left of it)
-    // with stat values to its right. Blocks can sit anywhere on the page, so page column 0 is not enough.
-    const iconLabelCells = useMemo(() => {
-      const out = new Set<string>();
-      const filled = new Set<string>();
-      const statRows = new Map<string, number[]>();
-      for (const c of cells) {
-        const p = c.panel_idx ?? 0;
-        if (isNonEmptyCell(c)) {
-          for (let k = 0; k < Math.max(1, c.col_span || 1); k++) filled.add(`${p}:${c.row}:${c.col + k}`);
-        }
-        if (isStatLikeCell(c)) {
-          const key = `${p}:${c.row}`;
-          const list = statRows.get(key) ?? [];
-          list.push(c.col);
-          statRows.set(key, list);
-        }
-      }
-      for (const c of cells) {
-        if (c.kind !== 'text') continue;
-        const txt = cleanText(c.text ?? c.label);
-        if (!txt || !isIconRowLabel(txt)) continue;
-        const p = c.panel_idx ?? 0;
-        if (filled.has(`${p}:${c.row}:${c.col - 1}`)) continue;
-        const right = c.col + Math.max(1, c.col_span || 1);
-        const stats = statRows.get(`${p}:${c.row}`) ?? [];
-        if (stats.some((col) => col >= right && col - right <= 12)) out.add(c.cell_id);
-      }
-      return out;
-    }, [cells]);
     return (
       <div
         className={`pop-grid${isH2nNative ? ' h2n-native' : ''}${grid.panelIsDense ? ' dense-pad' : ''}`}
@@ -1414,16 +1383,9 @@ const PopupSheetGrid = React.memo<PopupSheetGridProps>(
             cell.assigned_popup_id != null && popupIdsSet.has(cell.assigned_popup_id);
           const isClickable = canInspect || hasAssignedPopup;
 
-          // First-column row labels (SD, PF, F, BB vs STL…) are drawn as monochrome icons.
-          const rowIcon =
-            iconLabelCells.has(cell.cell_id) && !etalonCaption
-              ? rowLabelIcon(displayLabel, 17)
-              : null;
-
           const cls = [
             'pop-cell',
             alignCls,
-            rowIcon ? 'row-icon-cell' : '',
             statLike
               ? 'stat-cell'
               : cell.kind === 'empty' || isEmptyFiller
@@ -1446,9 +1408,7 @@ const PopupSheetGrid = React.memo<PopupSheetGridProps>(
               style={customStyle}
               role={isClickable ? 'button' : undefined}
               tabIndex={isClickable ? 0 : undefined}
-              title={
-                rowIcon ? rowLabelTitle(displayLabel, lang) : !statLike && displayLabel ? displayLabel : undefined
-              }
+              title={!statLike && displayLabel ? displayLabel : undefined}
               onClick={
                 isClickable
                   ? () => onActivateCell(cell, resolvedStatId, canInspect, hasAssignedPopup)
@@ -1501,13 +1461,7 @@ const PopupSheetGrid = React.memo<PopupSheetGridProps>(
                   {cell.kind === 'diagram_preflop' ? '13×13' : tr('Постфлоп', 'Postflop')}
                 </span>
               ) : (
-                rowIcon ? (
-                  <span className="pop-cell-icon" aria-label={displayLabel}>
-                    {rowIcon}
-                  </span>
-                ) : (
-                  <span className="pop-cell-text">{etalonCaption ?? displayLabel}</span>
-                )
+                <span className="pop-cell-text">{etalonCaption ?? displayLabel}</span>
               )}
             </div>
           );

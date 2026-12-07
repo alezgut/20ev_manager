@@ -113,6 +113,30 @@ function cellPalette(theme: string, filled: boolean, h: number) {
   return { bg: '#1b1f25', fg: '#f6f2ea', sub: '#e8dec9', shadow: '0 1px 2px rgba(0, 0, 0, 0.9)' };
 }
 
+/** EV cell colours of the popup matrix: green for a won result, red for a lost one, alpha by size. */
+function evCellStyle(theme: string, mean: number, scale: number) {
+  const norm = Math.min(1, Math.abs(mean) / scale);
+  const alpha = 0.14 + norm * 0.74;
+  if (theme === 'light') {
+    const bg = mean >= 0 ? `rgba(21, 128, 82, ${alpha.toFixed(2)})` : `rgba(207, 52, 62, ${alpha.toFixed(2)})`;
+    return alpha >= 0.5
+      ? { bg, fg: '#ffffff', sub: 'rgba(255, 255, 255, 0.88)' }
+      : { bg, fg: '#17191c', sub: 'rgba(23, 25, 28, 0.75)' };
+  }
+  if (theme === 'neon') {
+    const bg = mean >= 0 ? `rgba(0, 245, 160, ${alpha.toFixed(2)})` : `rgba(255, 61, 129, ${alpha.toFixed(2)})`;
+    return alpha >= 0.58
+      ? { bg, fg: '#041218', sub: 'rgba(4, 18, 24, 0.86)' }
+      : { bg, fg: '#edf3ff', sub: 'rgba(237, 243, 255, 0.84)' };
+  }
+  const bg = mean >= 0 ? `rgba(47, 174, 122, ${alpha.toFixed(2)})` : `rgba(242, 119, 122, ${alpha.toFixed(2)})`;
+  return alpha >= 0.64
+    ? { bg, fg: '#0d1512', sub: 'rgba(13, 21, 18, 0.85)' }
+    : { bg, fg: '#f4f1ea', sub: 'rgba(244, 241, 234, 0.84)' };
+}
+
+type MatrixMode = 'gto' | 'player' | 'all' | 'ev';
+
 function GtoMatrix({
   node,
   report,
@@ -123,7 +147,7 @@ function GtoMatrix({
 }: {
   node: GtoNodeData | undefined;
   report: GtoNodeReport | undefined;
-  mode: 'gto' | 'player';
+  mode: MatrixMode;
   selectedHand: string | null;
   onHover: (h: string | null) => void;
   onSelect: (h: string) => void;
@@ -132,57 +156,116 @@ function GtoMatrix({
   const kinds = node?.kinds ?? report?.kinds ?? [];
   const colors = nodeColors(kinds, node?.sizes ?? report?.gto_sizes ?? []);
   const foldIdx = kinds.indexOf('F');
+  // EV colour scale: the 90th percentile of |mean result| over played hands, as in the popup matrix.
+  const evScale = useMemo(() => {
+    const vals = Object.values(report?.hands ?? {})
+      .map((r) => {
+        const n = r.cnt.reduce((x, y) => x + y, 0);
+        return n > 0 ? Math.abs(r.ev_bb / n) : 0;
+      })
+      .filter((v) => v > 0)
+      .sort((x, y) => x - y);
+    return vals.length ? Math.max(1, vals[Math.floor(vals.length * 0.9)] ?? vals[vals.length - 1]) : 1;
+  }, [report]);
   const cells = [];
   for (let r = 0; r < 13; r++) {
     for (let c = 0; c < 13; c++) {
       const h = gtoHandAt(r, c);
-      let fill: string | null = null;
-      let height = 0;
-      let sub = '';
-      let present = false;
-      let leak = false;
-      let title = h;
-      if (mode === 'gto') {
-        const g = node?.hands[h];
-        if (g && g.w > 0.002) {
-          present = true;
-          const play = 1 - (foldIdx >= 0 ? g.f[foldIdx] : 0);
-          height = play * 100;
-          fill = playGradient(g.f, colors, kinds);
-          sub = `${Math.round(play * 100)}%`;
-          title = `${h}: ${kinds.map((_, i) => `${node!.actions[i]} ${Math.round(g.f[i] * 100)}%`).join(' · ')} · в диапазоне ${Math.round(g.w * 100)}%`;
-        }
-      } else {
-        const row = report?.hands[h];
-        const n = row ? row.cnt.reduce((a, b) => a + b, 0) : 0;
-        if (row && n > 0) {
-          present = true;
-          const shares = row.cnt.slice(0, kinds.length).map((x) => x / n);
-          const other = row.cnt[kinds.length] / n;
-          const play = 1 - (foldIdx >= 0 ? shares[foldIdx] : 0);
-          height = play * 100;
-          fill = playGradient(shares, colors, kinds, other);
-          sub = `${Math.round(play * 100)}% ×${n}`;
-          leak = row.ev_loss >= 0.5;
-          title = `${h}: сыграно ${n} раз · игра ${Math.round(play * 100)}% · потери EV ${row.ev_loss.toFixed(2)} bb`;
-        }
+      // GTO side
+      const g = node?.hands[h];
+      const gPresent = !!g && g.w > 0.002;
+      const gPlay = gPresent ? 1 - (foldIdx >= 0 ? g!.f[foldIdx] : 0) : 0;
+      const gFill = gPresent ? playGradient(g!.f, colors, kinds) : null;
+      // Played side
+      const row = report?.hands[h];
+      const n = row ? row.cnt.reduce((x, y) => x + y, 0) : 0;
+      const pPresent = !!row && n > 0;
+      let pPlay = 0;
+      let pFill: string | null = null;
+      if (pPresent) {
+        const shares = row!.cnt.slice(0, kinds.length).map((x) => x / n);
+        pPlay = 1 - (foldIdx >= 0 ? shares[foldIdx] : 0);
+        pFill = playGradient(shares, colors, kinds, row!.cnt[kinds.length] / n);
       }
-      const pal = cellPalette(theme, present && height >= 25, height / 100);
-      const base = cellPalette(theme, present, 0);
+      const gTitle = gPresent
+        ? `GTO: ${kinds.map((_, i) => `${node!.actions[i]} ${Math.round(g!.f[i] * 100)}%`).join(' · ')} · в диапазоне ${Math.round(g!.w * 100)}%`
+        : 'GTO: нет в диапазоне';
+      const pTitle = pPresent
+        ? `сыграно ${n} раз · игра ${Math.round(pPlay * 100)}% · потери EV ${row!.ev_loss.toFixed(2)} bb`
+        : 'не сыграно';
+
+      let present: boolean;
+      let height: number;
+      let sub = '';
+      let extraCls = '';
+      let fills: React.ReactNode = null;
+      let title: string;
+      let evCell: { bg: string; fg: string; sub: string } | null = null;
+      if (mode === 'gto') {
+        present = gPresent;
+        height = gPlay * 100;
+        if (gPresent) sub = `${Math.round(gPlay * 100)}%`;
+        if (gFill && height > 0.5) fills = <span className="m-cell-fill" aria-hidden="true" style={{ height: `${height.toFixed(1)}%`, background: gFill }} />;
+        title = `${h} · ${gTitle}`;
+      } else if (mode === 'player') {
+        present = pPresent;
+        height = pPlay * 100;
+        if (pPresent) sub = `${Math.round(pPlay * 100)}% ×${n}`;
+        if (pFill && height > 0.5) fills = <span className="m-cell-fill" aria-hidden="true" style={{ height: `${height.toFixed(1)}%`, background: pFill }} />;
+        if (pPresent && row!.ev_loss >= 0.5) extraCls = ' gto-leak';
+        title = `${h} · ${pTitle}`;
+      } else if (mode === 'ev') {
+        present = pPresent;
+        height = 0;
+        extraCls = '';
+        if (pPresent) {
+          const mean = row!.ev_bb / n;
+          sub = `${mean > 0 ? '+' : mean < 0 ? '−' : ''}${Math.abs(mean) >= 10 ? Math.abs(mean).toFixed(0) : Math.abs(mean).toFixed(1)}`;
+          evCell = evCellStyle(theme, mean, evScale);
+        }
+        title = `${h} · ${pTitle}${pPresent ? ` · средний результат ${(row!.ev_bb / n).toFixed(2)} bb (EV олл-инов)` : ''}`;
+      } else {
+        // Both: left half GTO, right half played; outline = played clearly more (red) or less (blue).
+        present = gPresent || pPresent;
+        height = Math.max(gPlay, pPlay) * 100;
+        sub = pPresent ? `${Math.round(gPlay * 100)}→${Math.round(pPlay * 100)}` : gPresent ? `${Math.round(gPlay * 100)}` : '';
+        fills = (
+          <>
+            {gFill && gPlay > 0.005 ? (
+              <span className="m-cell-fill gto-half is-gto" aria-hidden="true" style={{ height: `${(gPlay * 100).toFixed(1)}%`, background: gFill }} />
+            ) : null}
+            {pFill && pPlay > 0.005 ? (
+              <span className="m-cell-fill gto-half is-played" aria-hidden="true" style={{ height: `${(pPlay * 100).toFixed(1)}%`, background: pFill }} />
+            ) : null}
+            {pPresent ? <span className="gto-half-split" aria-hidden="true" /> : null}
+          </>
+        );
+        if (pPresent && n >= 2) {
+          const d = pPlay - gPlay;
+          if (d >= 0.4) extraCls = ' gto-more';
+          else if (d <= -0.4) extraCls = ' gto-less';
+        }
+        title = `${h} · ${gTitle}
+${pTitle}`;
+      }
+      let pal = cellPalette(theme, present && height >= 25, mode === 'all' ? Math.min(height, 84) / 100 : height / 100);
+      let base = cellPalette(theme, present, 0);
+      if (evCell) {
+        pal = { bg: evCell.bg, fg: evCell.fg, sub: evCell.sub, shadow: undefined };
+        base = pal;
+      }
       cells.push(
         <button
           key={h}
           type="button"
           title={title}
-          className={`m-cell${present ? '' : ' empty'}${selectedHand === h ? ' active' : ''}${leak ? ' gto-leak' : ''}`}
+          className={`m-cell${present ? '' : ' empty'}${selectedHand === h ? ' active' : ''}${extraCls}`}
           style={{ background: present ? base.bg : pal.bg, color: pal.fg }}
           onMouseEnter={() => onHover(h)}
           onMouseLeave={() => onHover(null)}
           onClick={() => onSelect(h)}
         >
-          {fill && height > 0.5 ? (
-            <span className="m-cell-fill" aria-hidden="true" style={{ height: `${Math.min(100, height).toFixed(1)}%`, background: fill }} />
-          ) : null}
+          {fills}
           <span className="m-cell-lbl" style={pal.shadow ? { textShadow: pal.shadow } : undefined}>
             {h}
           </span>
@@ -222,7 +305,9 @@ function HandInfo({
         <b>{hand}</b>
         <span className="dim">
           {g ? `доходит до спота ${(g.w * 100).toFixed(0)}% комбо` : 'нет в диапазоне шаблона'}
-          {n > 0 ? ` · сыграно ${n} раз · потери EV ${row!.ev_loss.toFixed(2)} bb` : ''}
+          {n > 0
+            ? ` · сыграно ${n} раз · результат ${(row!.ev_bb / n >= 0 ? '+' : '')}${(row!.ev_bb / n).toFixed(2)} bb/раздачу · потери EV по солверу ${row!.ev_loss.toFixed(2)} bb`
+            : ''}
         </span>
       </div>
       <table className="pd-table gto-mini">
@@ -276,7 +361,7 @@ export function GtoView({ visible, dbLoaded, dbKey, subject, subjectLabel, filte
   const [selHand, setSelHand] = useState<string | null>(null);
   const [groupFilter, setGroupFilter] = useState<(typeof GROUPS)[number]>('all');
   const [minN, setMinN] = useState(0);
-  const [matrixMode, setMatrixMode] = useState<'gto' | 'player'>('player');
+  const [matrixMode, setMatrixMode] = useState<MatrixMode>('player');
   const fileRef = useRef<HTMLInputElement>(null);
   const reqRef = useRef<AbortController | null>(null);
 
@@ -625,7 +710,11 @@ export function GtoView({ visible, dbLoaded, dbKey, subject, subjectLabel, filte
                       <span className="dim" style={{ fontWeight: 500 }}>
                         {matrixMode === 'gto'
                           ? '· высота — частота игры в GTO'
-                          : `· ${selReport.known} рук с картами из ${selReport.n} · высота — как часто играл`}
+                          : matrixMode === 'player'
+                            ? `· ${selReport.known} рук с картами из ${selReport.n} · высота — как часто играл`
+                            : matrixMode === 'all'
+                              ? '· слева GTO, справа сыграно · подпись — % игры GTO→сыграно'
+                              : '· средний результат сыгранных рук, bb (олл-ины по EV)'}
                       </span>
                     </span>
                     <div className="pd-seg" role="group" aria-label="Матрица">
@@ -634,6 +723,22 @@ export function GtoView({ visible, dbLoaded, dbKey, subject, subjectLabel, filte
                       </button>
                       <button type="button" aria-pressed={matrixMode === 'player'} onClick={() => setMatrixMode('player')}>
                         Сыграно
+                      </button>
+                      <button
+                        type="button"
+                        aria-pressed={matrixMode === 'all'}
+                        onClick={() => setMatrixMode('all')}
+                        title="В каждой ячейке: слева GTO, справа сыграно"
+                      >
+                        Все
+                      </button>
+                      <button
+                        type="button"
+                        aria-pressed={matrixMode === 'ev'}
+                        onClick={() => setMatrixMode('ev')}
+                        title="Средний результат сыгранных рук в bb (олл-ины по EV)"
+                      >
+                        EV
                       </button>
                     </div>
                   </div>
@@ -650,6 +755,22 @@ export function GtoView({ visible, dbLoaded, dbKey, subject, subjectLabel, filte
                       <div className="matrix-footer">
                         <span>
                           <span className="gto-leak-key" /> потери EV ≥ 0.5 bb
+                        </span>
+                        <span className="faint">клик по руке — закрепить</span>
+                      </div>
+                    ) : matrixMode === 'ev' ? (
+                      <div className="matrix-footer">
+                        <span className="gto-legend-row">
+                          Результат: <span className="matrix-scale-bar ev" /> <span className="faint">− / +</span>
+                        </span>
+                        <span className="faint">мало рук — результат шумный</span>
+                      </div>
+                    ) : matrixMode === 'all' ? (
+                      <div className="matrix-footer">
+                        <span className="gto-legend-row">
+                          <span className="gto-key is-more" /> играл заметно чаще GTO
+                          <span className="gto-key is-less" /> заметно реже
+                          <span className="faint">(разница ≥ 40 п.п., от 2 раз)</span>
                         </span>
                         <span className="faint">клик по руке — закрепить</span>
                       </div>

@@ -3852,3 +3852,13 @@
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
 }
+/* GTO matrix, "All" mode: GTO on the left half, played on the right half of each cell */
+.m-cell-fill.gto-half.is-gto { right: 50%; }
+.m-cell-fill.gto-half.is-played { left: 50%; }
+.gto-half-split { position: absolute; top: 0; bottom: 0; left: 50%; width: 1px; background: rgba(0, 0, 0, 0.45); z-index: 0; pointer-events: none; }
+.m-cell.gto-more { border-color: var(--bad); box-shadow: inset 0 0 0 1px var(--bad); }
+.m-cell.gto-less { border-color: var(--info); box-shadow: inset 0 0 0 1px var(--info); }
+.gto-legend-row { display: inline-flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.gto-key { display: inline-block; width: 9px; height: 9px; border: 1.5px solid; border-radius: 2px; }
+.gto-key.is-more { border-color: var(--bad); }
+.gto-key.is-less { border-color: var(--info); margin-left: 8px; }

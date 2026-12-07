@@ -1761,6 +1761,8 @@ export interface GtoHandRow {
   /** Count per template action, then `other`. */
   cnt: number[];
   ev_loss: number;
+  /** Sum of the hands' all-in adjusted results (bb); mean = ev_bb / count. */
+  ev_bb: number;
 }
 
 export interface GtoNodeReport {

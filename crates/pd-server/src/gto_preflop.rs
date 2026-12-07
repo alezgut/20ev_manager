@@ -495,6 +495,8 @@ struct HandAgg {
     /// Count per template action, then `other` (an action the template does not have).
     cnt: Vec<u32>,
     ev_loss: f64,
+    /// Sum of the hands' all-in adjusted results, bb.
+    ev_bb: f64,
 }
 
 #[derive(Default, Clone)]
@@ -563,8 +565,12 @@ fn add_hand(
         }
         if let Some(l) = &label {
             a.known += 1;
-            let h = a.hands.entry(l.clone()).or_insert_with(|| HandAgg { cnt: vec![0; na + 1], ev_loss: 0.0 });
+            let h = a
+                .hands
+                .entry(l.clone())
+                .or_insert_with(|| HandAgg { cnt: vec![0; na + 1], ev_loss: 0.0, ev_bb: 0.0 });
             h.cnt[idx] += 1;
+            h.ev_bb += rec.ev_net_units as f64 / hand.bb_units.max(1) as f64;
             if idx < na {
                 if let Some(g) = node.hands.get(l) {
                     let best = g.ev.iter().cloned().fold(f32::MIN, f32::max) as f64;
@@ -589,6 +595,8 @@ pub struct HandRow {
     /// Per template action, then `other`.
     pub cnt: Vec<u32>,
     pub ev_loss: f64,
+    /// Sum of the hands' all-in adjusted results (bb); divide by the count for the mean.
+    pub ev_bb: f64,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -736,7 +744,7 @@ fn build_report(t: &GtoTemplate, agg: ScanAgg, subject_label: String, t0: Instan
                     ev_loss: ha.ev_loss,
                 });
             }
-            hands.insert(h, HandRow { cnt: ha.cnt, ev_loss: ha.ev_loss });
+            hands.insert(h, HandRow { cnt: ha.cnt, ev_loss: ha.ev_loss, ev_bb: ha.ev_bb });
         }
         nodes.push(NodeReport {
             key: node.key.clone(),
@@ -1021,6 +1029,7 @@ fn merge(into: &mut ScanAgg, from: ScanAgg) {
                                 hb.cnt[i] += c;
                             }
                             hb.ev_loss += ha.ev_loss;
+                            hb.ev_bb += ha.ev_bb;
                         }
                     }
                 }

@@ -3803,7 +3803,6 @@
 .gto-handinfo-foot { color: var(--dim); margin-top: 4px; }
 .gto-leaks { border: 1px solid var(--line); border-radius: 8px; padding: 8px; max-height: 420px; overflow: auto; }
 .gto-foot { font-size: 11px; color: var(--faint); }
-=======
 /* Spins Analytics layout (KPI strip + 3-max/HU phase cards, responsive at 390px) */
 .spin-kpi-grid {
   display: grid;

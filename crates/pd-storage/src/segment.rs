@@ -1104,6 +1104,12 @@ impl SegmentWriter {
             )?;
         }
 
+        // Exact game/format counts for the lightweight DB card: the header only keeps bitmasks.
+        let mix = crate::mix_counts_of(&self.hands);
+        if crate::mix_counts_is_mixed(&mix) {
+            crate::store_segment_mix_counts(&self.segment_dir, self.hands.len() as u64, &mix);
+        }
+
         // Write header.bin last as segment commit marker
         write_pod_slice(
             &self.segment_dir.join("header.bin"),

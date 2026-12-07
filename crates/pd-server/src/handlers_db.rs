@@ -154,6 +154,9 @@ pub struct DatabaseInfoDto {
     pub game_types: Vec<GameTypeCountDto>,
     pub game_formats: Vec<GameFormatCountDto>,
     pub summary_dirty: bool,
+    /// Game/format counts are partly estimated (an inactive DB whose older mixed segments
+    /// are still being counted); the card shows them with "≈".
+    pub game_counts_approx: bool,
 }
 
 fn count_db_game_types_and_formats(
@@ -285,6 +288,7 @@ fn summarize_db(db: &Database, path: &Path, is_active: bool) -> ApiResult<Databa
         game_types,
         game_formats,
         summary_dirty: db.is_summary_dirty(),
+        game_counts_approx: false,
     })
 }
 
@@ -372,6 +376,7 @@ fn summarize_lightweight_db(
         game_types,
         game_formats,
         summary_dirty: lw.summary_dirty,
+        game_counts_approx: lw.counts_approx,
     }
 }
 
@@ -499,6 +504,7 @@ impl PersistedDbSummaryEntry {
                 })
                 .collect(),
             summary_dirty: self.summary_dirty,
+            game_counts_approx: false,
         }
     }
 }
@@ -569,7 +575,7 @@ pub async fn list_databases(
         }
 
         // 2. Saved inactive databases from `config.sqlite::recent_dbs`:
-        //    RAM cache -> persistent `config.sqlite` cache -> zero-mmap `read_lightweight_summary` (< 5 ms!)
+        //    RAM cache -> persistent `config.sqlite` cache -> `read_lightweight_summary` (headers + mix_counts.bin)
         //    NEVER calls `Database::open_read_only` (avoids opening 200+ MB dedup.idx & 100k players on cold boot!).
         for p in &saved_recents {
             let key = db_path_key(p);
@@ -594,9 +600,13 @@ pub async fn list_databases(
             }
             if let Ok(lw) = Database::read_lightweight_summary(p) {
                 let dto = summarize_lightweight_db(lw, p, false);
-                state_cl.cache_inactive_db_summary(p.clone(), stamp, dto.clone());
-                persisted_cache.insert(key.clone(), PersistedDbSummaryEntry::from_dto(stamp, &dto));
-                persisted_dirty = true;
+                // An estimate is not cached: the next listing continues counting.
+                if !dto.game_counts_approx {
+                    state_cl.cache_inactive_db_summary(p.clone(), stamp, dto.clone());
+                    persisted_cache
+                        .insert(key.clone(), PersistedDbSummaryEntry::from_dto(stamp, &dto));
+                    persisted_dirty = true;
+                }
                 by_key.insert(key, dto);
             }
         }

@@ -171,6 +171,8 @@ export interface DatabaseInfo {
   game_types?: GameTypeCountDto[];
   game_formats?: GameFormatCountDto[];
   summary_dirty?: boolean;
+  /** Game/format counts are partly estimated (older mixed segments still being counted). */
+  game_counts_approx?: boolean;
 }
 
 export interface SizingBucketsConfig {

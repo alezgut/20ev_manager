@@ -1413,9 +1413,23 @@ export const DatabaseView: React.FC<DatabaseViewProps> = ({
                   {db.game_types && db.game_types.length > 0 ? (
                     <div className="db-game-pills">
                       {db.game_types.map((gt) => (
-                        <span key={gt.game_type} className="db-game-pill">
+                        <span
+                          key={gt.game_type}
+                          className="db-game-pill"
+                          title={
+                            db.game_counts_approx
+                              ? tr(
+                                  'Примерно: часть сегментов ещё не пересчитана, уточнится при следующем открытии списка',
+                                  'Approximate: some segments are not counted yet; refines on the next list refresh',
+                                )
+                              : undefined
+                          }
+                        >
                           <b>{shortGameTag(gt.game_type)}</b>
-                          <span>{fmtInt(gt.count)}</span>
+                          <span>
+                            {db.game_counts_approx ? '≈ ' : ''}
+                            {fmtInt(gt.count)}
+                          </span>
                         </span>
                       ))}
                     </div>

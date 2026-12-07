@@ -586,6 +586,11 @@ pub struct LightweightDbSummary {
     pub game_format_counts: Vec<(u8, u64)>,
     #[serde(default)]
     pub summary_dirty: bool,
+    /// Some mixed segments were not counted yet (read budget spent): `game_type_counts` /
+    /// `game_format_counts` are partly estimated. Do not cache such a summary; the next call
+    /// continues counting.
+    #[serde(default)]
+    pub counts_approx: bool,
 }
 
 /// Zero-copy borrowed view of one player's participation in a live hand,
@@ -691,10 +696,13 @@ impl Database {
         Self::open_internal_with_progress(path.as_ref(), true, None)
     }
 
-    /// Ultra-fast summary for inactive databases on disk (< 5 ms even on 500M-hand / 200+ segment DBs).
-    /// Reads ONLY `manifest.json`, 128-byte `header.bin` of each active segment, and 3 `COUNT(*)` SQL
-    /// queries from `meta.sqlite` (strictly read-only). NEVER opens `dedup.idx`, NEVER calls
-    /// `load_all_players()`, and NEVER `mmap`s `events.zst` / `player_hands.zst` / `raw_blocks.zst`.
+    /// Fast summary for inactive databases on disk. Reads `manifest.json`, the `header.bin` of each
+    /// active segment, 3 `COUNT(*)` SQL queries from `meta.sqlite` (read-only) and, for segments that
+    /// mix games or formats, their small `mix_counts.bin`. Never opens `dedup.idx`, never calls
+    /// `load_all_players()`, never touches `events.zst` / `player_hands.zst` / `raw_blocks.zst`.
+    /// Mixed segments sealed before `mix_counts.bin` existed are counted once from `hands.bin`
+    /// (at most `MIX_SCAN_BUDGET_BYTES` per call, the result is saved next to the segment);
+    /// past the budget the counts are estimated and `counts_approx` is set.
     pub fn read_lightweight_summary(path: impl AsRef<Path>) -> Result<LightweightDbSummary> {
         let root = path.as_ref();
         let manifest_path = root.join("manifest.json");
@@ -732,6 +740,8 @@ impl Database {
         let mut max_ts: Option<i64> = None;
         let mut gt_counts = [0u64; 5];
         let mut fmt_counts = [0u64; 11];
+        let mut scan_budget = MIX_SCAN_BUDGET_BYTES;
+        let mut counts_approx = false;
 
         let mut sig_buf = Vec::with_capacity(80 + manifest.active_segments.len() * 32);
         sig_buf.extend_from_slice(&manifest.format_version.to_le_bytes());
@@ -753,9 +763,8 @@ impl Database {
                 tombstoned_hands += hdr.n_hands;
                 continue;
             }
-            // Fast O(1) header path whenever the segment is intact (zero file scans!).
-            // Even when a compacted segment (`upload_id == 0`) has mixed game/format bits,
-            // attribute its bitmask cleanly without mapping multi-GB `hands.bin` on startup!
+            // Header path for totals; per-game/format counts of mixed segments come from
+            // `mix_counts.bin` (see below).
             total_hands += hdr.n_hands;
             total_events += hdr.n_events;
             total_player_hands += hdr.n_player_hands;
@@ -765,10 +774,23 @@ impl Database {
 
                 let gmask = hdr.game_mask;
                 let fmask = hdr.format_mask;
-                // Mixed segment: the header only has bitmasks, so count per hand once
-                // (cached next to the segment) instead of splitting evenly across bits.
+                // Mixed segment: the header only has bitmasks. Use the exact counts saved in
+                // `mix_counts.bin` (written when the segment is sealed); older segments are
+                // counted from `hands.bin` within a per-call read budget, the rest is estimated
+                // below and flagged so the caller does not cache the estimate.
                 if gmask.count_ones() > 1 || fmask.count_ones() > 1 {
-                    if let Some((g, f)) = segment_mix_counts(&dir, hdr.n_hands) {
+                    let exact = load_segment_mix_counts(&dir, hdr.n_hands).or_else(|| {
+                        let need = hdr
+                            .n_hands
+                            .saturating_mul(std::mem::size_of::<HandRec>() as u64);
+                        if need <= scan_budget || scan_budget == MIX_SCAN_BUDGET_BYTES {
+                            scan_budget = scan_budget.saturating_sub(need);
+                            scan_segment_mix_counts(&dir, hdr.n_hands)
+                        } else {
+                            None
+                        }
+                    });
+                    if let Some((g, f)) = exact {
                         for (dst, src) in gt_counts.iter_mut().zip(g.iter()) {
                             *dst += *src;
                         }
@@ -777,6 +799,7 @@ impl Database {
                         }
                         continue;
                     }
+                    counts_approx = true;
                 }
                 if gmask.count_ones() == 1 {
                     let idx = gmask.trailing_zeros() as usize;
@@ -784,8 +807,8 @@ impl Database {
                         gt_counts[idx] += hdr.n_hands;
                     }
                 } else if gmask != 0 {
-                    // Mixed-game segment: split evenly across present game bits for card preview
-                    // (exact per-hand counts are computed once the DB is opened/activated).
+                    // Mixed segment not counted yet: split evenly across present game bits
+                    // (an estimate, flagged by `counts_approx`).
                     let bits = gmask.count_ones() as u64;
                     let share = (hdr.n_hands / bits).max(1);
                     for i in 0..gt_counts.len() {
@@ -867,6 +890,7 @@ impl Database {
             game_type_counts,
             game_format_counts,
             summary_dirty: manifest.summary_dirty,
+            counts_approx,
         })
     }
 
@@ -5464,14 +5488,17 @@ const MIX_COUNTS_MAGIC: [u8; 8] = *b"PDMIXC01";
 const MIX_GAMES: usize = 5;
 const MIX_FORMATS: usize = 11;
 const MIX_COUNTS_LEN: usize = 8 + 3 * 8 + (MIX_GAMES + MIX_FORMATS) * 8;
+/// How much of `hands.bin` one lightweight summary may read to count mixed segments
+/// that have no `mix_counts.bin` yet (older segments). The rest is counted on later calls.
+const MIX_SCAN_BUDGET_BYTES: u64 = 512 << 20;
 
-/// Exact per-hand game / format counts of one segment for the lightweight DB card.
-/// Reads `hands.bin` once and caches the result in `mix_counts.bin` next to it, keyed by
-/// the size and mtime of `hands.bin` (so in-place reclassification invalidates it).
-/// Returns `None` when `hands.bin` is missing or does not hold `n_hands` records.
-fn segment_mix_counts(seg_dir: &Path, n_hands: u64) -> Option<([u64; MIX_GAMES], [u64; MIX_FORMATS])> {
-    let hands_path = seg_dir.join("hands.bin");
-    let md = fs::metadata(&hands_path).ok()?;
+/// Exact per-segment hand counts by game type and by format.
+pub(crate) type MixCounts = ([u64; MIX_GAMES], [u64; MIX_FORMATS]);
+
+/// `(len, mtime_ns, n_hands)` of `hands.bin`: the cache key of `mix_counts.bin`, so a rewritten
+/// `hands.bin` invalidates it. `None` when `hands.bin` is missing or shorter than `n_hands` records.
+fn mix_counts_key(seg_dir: &Path, n_hands: u64) -> Option<[u64; 3]> {
+    let md = fs::metadata(seg_dir.join("hands.bin")).ok()?;
     let rec = std::mem::size_of::<HandRec>() as u64;
     if md.len() < n_hands.checked_mul(rec)? {
         return None;
@@ -5482,33 +5509,75 @@ fn segment_mix_counts(seg_dir: &Path, n_hands: u64) -> Option<([u64; MIX_GAMES],
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_nanos() as u64)
         .unwrap_or(0);
-    let key = [md.len(), mtime, n_hands];
-    let cache_path = seg_dir.join(MIX_COUNTS_FILE);
+    Some([md.len(), mtime, n_hands])
+}
 
-    let u64_at = |b: &[u8], i: usize| u64::from_le_bytes(b[i * 8..i * 8 + 8].try_into().unwrap());
-    if let Ok(b) = fs::read(&cache_path) {
-        if b.len() == MIX_COUNTS_LEN && b[..8] == MIX_COUNTS_MAGIC {
-            let body = &b[8..];
-            if (0..3).all(|i| u64_at(body, i) == key[i]) {
-                let mut g = [0u64; MIX_GAMES];
-                let mut f = [0u64; MIX_FORMATS];
-                for (i, v) in g.iter_mut().enumerate() {
-                    *v = u64_at(body, 3 + i);
-                }
-                for (i, v) in f.iter_mut().enumerate() {
-                    *v = u64_at(body, 3 + MIX_GAMES + i);
-                }
-                return Some((g, f));
-            }
-        }
-    }
-
-    let gt_off = std::mem::offset_of!(HandRec, game_type);
-    let fmt_off = std::mem::offset_of!(HandRec, format);
-    let rec = rec as usize;
+/// Counts game types and formats of the given hands.
+pub(crate) fn mix_counts_of(hands: &[HandRec]) -> MixCounts {
     let mut g = [0u64; MIX_GAMES];
     let mut f = [0u64; MIX_FORMATS];
-    let mut file = File::open(&hands_path).ok()?;
+    for h in hands {
+        if let Some(c) = g.get_mut(h.game_type as usize) {
+            *c += 1;
+        }
+        if let Some(c) = f.get_mut(h.format as usize) {
+            *c += 1;
+        }
+    }
+    (g, f)
+}
+
+/// True when the hands hold more than one game type or more than one format,
+/// i.e. when the segment header bitmasks cannot give per-game counts.
+pub(crate) fn mix_counts_is_mixed(c: &MixCounts) -> bool {
+    c.0.iter().filter(|&&n| n > 0).count() > 1 || c.1.iter().filter(|&&n| n > 0).count() > 1
+}
+
+/// Saves `mix_counts.bin` for a segment whose `hands.bin` is already on disk.
+/// Best effort: a read-only location only means the counts are recomputed later.
+pub(crate) fn store_segment_mix_counts(seg_dir: &Path, n_hands: u64, counts: &MixCounts) {
+    let Some(key) = mix_counts_key(seg_dir, n_hands) else {
+        return;
+    };
+    let mut out = Vec::with_capacity(MIX_COUNTS_LEN);
+    out.extend_from_slice(&MIX_COUNTS_MAGIC);
+    for v in key.iter().chain(counts.0.iter()).chain(counts.1.iter()) {
+        out.extend_from_slice(&v.to_le_bytes());
+    }
+    let _ = atomic_write_file(&seg_dir.join(MIX_COUNTS_FILE), &out);
+}
+
+/// Reads `mix_counts.bin` if it still matches the segment's `hands.bin`.
+fn load_segment_mix_counts(seg_dir: &Path, n_hands: u64) -> Option<MixCounts> {
+    let key = mix_counts_key(seg_dir, n_hands)?;
+    let b = fs::read(seg_dir.join(MIX_COUNTS_FILE)).ok()?;
+    if b.len() != MIX_COUNTS_LEN || b[..8] != MIX_COUNTS_MAGIC {
+        return None;
+    }
+    let body = &b[8..];
+    let u64_at = |i: usize| u64::from_le_bytes(body[i * 8..i * 8 + 8].try_into().unwrap());
+    if (0..3).any(|i| u64_at(i) != key[i]) {
+        return None;
+    }
+    let mut c: MixCounts = ([0; MIX_GAMES], [0; MIX_FORMATS]);
+    for (i, v) in c.0.iter_mut().enumerate() {
+        *v = u64_at(3 + i);
+    }
+    for (i, v) in c.1.iter_mut().enumerate() {
+        *v = u64_at(3 + MIX_GAMES + i);
+    }
+    Some(c)
+}
+
+/// Counts a segment from its `hands.bin` (one sequential read of the game/format bytes)
+/// and caches the result in `mix_counts.bin`.
+fn scan_segment_mix_counts(seg_dir: &Path, n_hands: u64) -> Option<MixCounts> {
+    mix_counts_key(seg_dir, n_hands)?;
+    let gt_off = std::mem::offset_of!(HandRec, game_type);
+    let fmt_off = std::mem::offset_of!(HandRec, format);
+    let rec = std::mem::size_of::<HandRec>();
+    let mut c: MixCounts = ([0; MIX_GAMES], [0; MIX_FORMATS]);
+    let mut file = File::open(seg_dir.join("hands.bin")).ok()?;
     let mut buf = vec![0u8; rec * 32_768];
     let mut left = n_hands as usize;
     while left > 0 {
@@ -5516,24 +5585,18 @@ fn segment_mix_counts(seg_dir: &Path, n_hands: u64) -> Option<([u64; MIX_GAMES],
         let chunk = &mut buf[..take * rec];
         file.read_exact(chunk).ok()?;
         for r in chunk.chunks_exact(rec) {
-            if let Some(c) = g.get_mut(r[gt_off] as usize) {
-                *c += 1;
+            if let Some(n) = c.0.get_mut(r[gt_off] as usize) {
+                *n += 1;
             }
-            if let Some(c) = f.get_mut(r[fmt_off] as usize) {
-                *c += 1;
+            if let Some(n) = c.1.get_mut(r[fmt_off] as usize) {
+                *n += 1;
             }
         }
         left -= take;
     }
-
-    let mut out = Vec::with_capacity(MIX_COUNTS_LEN);
-    out.extend_from_slice(&MIX_COUNTS_MAGIC);
-    for v in key.iter().chain(g.iter()).chain(f.iter()) {
-        out.extend_from_slice(&v.to_le_bytes());
-    }
-    // Best effort: a read-only location just means recounting next time.
-    let _ = atomic_write_file(&cache_path, &out);
-    Some((g, f))
+    drop(file);
+    store_segment_mix_counts(seg_dir, n_hands, &c);
+    Some(c)
 }
 
 fn dir_disk_bytes(dir: &Path) -> std::io::Result<u64> {
@@ -8576,16 +8639,24 @@ mod tests {
         db.ingest_hands("mixed.txt", hands, vec![]).unwrap();
         drop(db);
 
-        for _ in 0..2 {
-            // the second pass reads the mix_counts.bin cache
+        // Written when the segment is sealed.
+        let cache = tmp.path().join("segments").join("seg_000001").join(MIX_COUNTS_FILE);
+        assert!(cache.is_file());
+
+        // pass 0: from the sealed cache; pass 1: cache removed, counted from hands.bin;
+        // pass 2: from the cache that pass 1 saved again.
+        for pass in 0..3 {
+            if pass == 1 {
+                fs::remove_file(&cache).unwrap();
+            }
             let lw = Database::read_lightweight_summary(tmp.path()).unwrap();
             let mut gt = lw.game_type_counts.clone();
             gt.sort();
             assert_eq!(gt, vec![(GameType::Nlh as u8, 2), (GameType::Plo4 as u8, 1)]);
             assert_eq!(lw.game_format_counts, vec![(GameFormat::Cash as u8, 3)]);
+            assert!(!lw.counts_approx);
+            assert!(cache.is_file());
         }
-        let seg = tmp.path().join("segments").join("seg_000001");
-        assert!(seg.join(MIX_COUNTS_FILE).is_file());
     }
 
     #[test]

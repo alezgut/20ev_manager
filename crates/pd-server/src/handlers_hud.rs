@@ -1174,8 +1174,18 @@ pub async fn hud_players(
 // ---------------------------------------------------------------------------------------------
 
 /// Stat ids from the built-in canonical pack shown on the hover card, in response field order.
-const HUD_DETAIL_STATS: [&str; 5] =
-    ["FOLD_TO_3BET", "CBET_FLOP", "FOLD_TO_CBET_FLOP", "STEAL", "CHECK_RAISE_FLOP"];
+const HUD_DETAIL_STATS: [&str; 10] = [
+    "FOLD_TO_3BET",
+    "CBET_FLOP",
+    "FOLD_TO_CBET_FLOP",
+    "STEAL",
+    "CHECK_RAISE_FLOP",
+    "DONK_FLOP",
+    "FOURBET",
+    "RFI_BTN",
+    "BB_FOLD_VS_BTN_STEAL",
+    "BB_3BET_VS_BTN_STEAL",
+];
 
 const HUD_DETAIL_TTL_SECS: u64 = 30;
 
@@ -1199,6 +1209,11 @@ pub struct HudDetailResponse {
     pub fold_to_cbet: HudDetailStat,
     pub steal: HudDetailStat,
     pub check_raise: HudDetailStat,
+    pub donk: HudDetailStat,
+    pub four_bet: HudDetailStat,
+    pub btn_steal: HudDetailStat,
+    pub bb_fold_vs_btn: HudDetailStat,
+    pub bb_3bet_vs_btn: HudDetailStat,
     /// Preflop against the active GTO template: open / vs open / vs 3-bet (empty without one).
     pub gto: Vec<crate::gto_preflop::GroupSummary>,
 }
@@ -1254,6 +1269,11 @@ pub async fn hud_player_detail(
             fold_to_cbet: get(HUD_DETAIL_STATS[2]),
             steal: get(HUD_DETAIL_STATS[3]),
             check_raise: get(HUD_DETAIL_STATS[4]),
+            donk: get(HUD_DETAIL_STATS[5]),
+            four_bet: get(HUD_DETAIL_STATS[6]),
+            btn_steal: get(HUD_DETAIL_STATS[7]),
+            bb_fold_vs_btn: get(HUD_DETAIL_STATS[8]),
+            bb_3bet_vs_btn: get(HUD_DETAIL_STATS[9]),
             gto: gto_template
                 .as_deref()
                 .map(|t| crate::gto_preflop::player_groups_cached(&db, t, pid))

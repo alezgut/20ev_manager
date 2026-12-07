@@ -1095,6 +1095,33 @@ pub fn canonical_pack() -> StatRegistry {
         )
         .with_group("Preflop"),
     );
+    // Same spots against the button only (the HUD card's BB-vs-BTN pair).
+    let bb_vs_btn = Pred::and(vec![
+        Pred::not(Pred::IsHuTable),
+        Pred::HeroPosIn(pos_bit(Position::Bb)),
+        p.vs_open_first_opp.clone(),
+        Pred::OpenerPosIn(pos_bit(Position::Btn)),
+    ]);
+    reg.register_plain(
+        PlainStatDef::freq(
+            "BB_FOLD_VS_BTN_STEAL",
+            StatScope::Preflop,
+            bb_vs_btn.clone(),
+            act_fold.clone(),
+            "BB faces a first-in raise from the BTN with no callers (3..9m), folds.",
+        )
+        .with_group("Preflop"),
+    );
+    reg.register_plain(
+        PlainStatDef::freq(
+            "BB_3BET_VS_BTN_STEAL",
+            StatScope::Preflop,
+            Pred::and(vec![bb_vs_btn, Pred::RaiseAvail]),
+            act_raise.clone(),
+            "BB faces a BTN steal with no callers (3..9m), 3-bets (own raise_avail denominator).",
+        )
+        .with_group("Preflop"),
+    );
 
     let sb_vs_steal = Pred::and(vec![
         Pred::not(Pred::IsHuTable),

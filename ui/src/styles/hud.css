@@ -131,7 +131,7 @@
   display: flex;
   flex-direction: column;
   gap: 0.45em;
-  width: 19em;
+  width: 20.5em;
   box-sizing: border-box;
   padding: 0.55em 0.7em 0.5em;
   border-radius: 0.6em;
@@ -160,7 +160,22 @@
 .hud-card-arch { color: #d8d8d8; font-weight: 700; }
 .hud-card-meta { margin-left: auto; display: flex; align-items: baseline; gap: 0.2em; }
 .hud-card-meta small { color: #8b8f98; font-weight: 500; font-size: 0.8em; }
-.hud-card-hands { margin-left: 0.6em; color: #8b8f98; font-weight: 500; }
+.hud-card-hands { color: #8b8f98; font-weight: 600; font-variant-numeric: tabular-nums; }
+.hud-card-hands small { font-weight: 500; color: #5f636b; }
+
+/* WWSF pill next to the archetype name: archetype icon, colour by the WWSF band. */
+.hud-wwsf {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.2em;
+  padding: 0.05em 0.45em;
+  border: 1px solid currentColor;
+  border-radius: 0.8em;
+  background: color-mix(in srgb, currentColor 16%, transparent);
+}
+.hud-wwsf small { font-size: 0.68em; font-weight: 600; opacity: 0.8; }
+.hud-wwsf b { font-size: 1.2em; font-weight: 800; font-variant-numeric: tabular-nums; }
+.hud-wwsf-ic { width: 0.95em; height: 0.95em; flex: none; }
 
 .hud-card-grid {
   display: grid;
@@ -178,7 +193,7 @@
 .hud-card-cell + .hud-card-cell { border-left: 1px solid #2a2c31; }
 .hud-card-val { font-size: 1.45em; font-weight: 700; font-variant-numeric: tabular-nums; }
 .hud-card-val small { font-size: 0.6em; font-weight: 600; margin-left: 0.05em; opacity: 0.8; }
-.hud-card-lbl { font-size: 0.72em; font-weight: 500; color: #8b8f98; }
+.hud-card-lbl { font-size: 0.68em; font-weight: 500; color: #8b8f98; white-space: normal; text-align: center; line-height: 1.1; }
 .hud-card-cell.is-thin .hud-card-val { opacity: 0.45; }
 
 /* WTSD / W$SD bar */
@@ -211,28 +226,39 @@
 
 .hud-card-foot {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   gap: 0.3em;
   font-size: 0.75em;
   color: #8b8f98;
   font-weight: 500;
 }
 .hud-card-foot b { font-weight: 700; }
-.hud-card-hint { margin-left: auto; }
+.hud-card-hint { margin-left: auto; color: #5f636b; }
+/* Small icon toggles (hints, fish lines) in the footer: quiet until hovered or open. */
+.hud-card-ib {
+  all: unset;
+  display: inline-flex;
+  align-items: center;
+  padding: 0.1em 0.2em;
+  border-radius: 0.3em;
+  color: #5f636b;
+  cursor: pointer;
+}
+.hud-card-ib svg { width: 1.25em; height: 1.25em; }
+.hud-card-ib svg + svg { width: 0.95em; height: 0.95em; }
+.hud-card-ib:hover, .hud-card-ib.is-on { color: #a3a7af; background: #23252a; }
 
 /* Archetype play hints in the card. */
-.hud-card-hints { display: flex; flex-direction: column; gap: 0.15em; font-size: 0.8em; font-weight: 500; color: #c9c4b8; white-space: normal; line-height: 1.25; }
-.hud-card-hints span::before { content: '•'; color: #8b8f98; margin-right: 0.35em; }
+.hud-card-hints { display: flex; flex-direction: column; gap: 0.1em; font-size: 0.7em; font-weight: 500; color: #8b8f98; white-space: normal; line-height: 1.25; cursor: default; }
+.hud-card-hints span::before { content: '•'; color: #5f636b; margin-right: 0.35em; }
 .hud-card-hints.is-fish span::before { content: none; }
-.hud-card-hints b { font-weight: 700; margin-right: 0.4em; }
-.hud-fish { display: flex; flex-direction: column; gap: 0.35em; cursor: default; }
-.hud-fish-toggle { all: unset; cursor: pointer; font-size: 0.78em; font-weight: 600; color: #b9b3a6; }
-.hud-fish-toggle:hover { color: #ffffff; }
-.hud-fish-toggle small { font-weight: 500; color: #6f737c; }
-.hud-fish-grid { display: grid; grid-template-columns: minmax(0, 1fr) auto auto auto; column-gap: 0.5em; row-gap: 0.15em; font-size: 0.72em; font-weight: 500; color: #d8d3c8; line-height: 1.2; }
+.hud-card-hints b { font-weight: 700; color: #b3b7be; margin-right: 0.4em; }
+.hud-fish { display: flex; flex-direction: column; gap: 0.3em; cursor: default; }
+.hud-fish-sub { font-size: 0.66em; font-weight: 500; color: #5f636b; }
+.hud-fish-grid { display: grid; grid-template-columns: minmax(0, 1fr) auto auto auto; column-gap: 0.5em; row-gap: 0.12em; font-size: 0.68em; font-weight: 500; color: #a3a7af; line-height: 1.2; white-space: normal; }
 .hud-fish-grid .n, .hud-fish-grid .h { white-space: nowrap; }
 .hud-fish-grid .h { color: #6f737c; font-weight: 600; }
-.hud-fish-grid .n { text-align: right; font-variant-numeric: tabular-nums; color: #ffffff; font-weight: 700; }
+.hud-fish-grid .n { text-align: right; font-variant-numeric: tabular-nums; color: #d8d8d8; font-weight: 700; }
 
 /* Player notes: colour tag + note icon in the capsule, text and swatches in the card. */
 .hud-tag { width: 0.55em; height: 0.55em; border-radius: 50%; flex: none; align-self: center; margin-right: 0.1em; }

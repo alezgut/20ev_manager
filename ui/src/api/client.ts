@@ -1637,6 +1637,13 @@ export interface HudPlayerDetail {
   fold_to_cbet: HudDetailStat;
   steal: HudDetailStat;
   check_raise: HudDetailStat;
+  donk: HudDetailStat;
+  four_bet: HudDetailStat;
+  /** Open-raise from the button (RFI BTN). */
+  btn_steal: HudDetailStat;
+  /** BB against a button open with no callers. */
+  bb_fold_vs_btn: HudDetailStat;
+  bb_3bet_vs_btn: HudDetailStat;
   /** Preflop against the active GTO template (empty without one). */
   gto?: GtoGroupSummary[];
 }

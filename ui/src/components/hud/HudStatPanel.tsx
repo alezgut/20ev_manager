@@ -1,8 +1,27 @@
 import React, { useEffect, useState } from 'react';
-import { Flame, Mountain, Phone, PhoneCall, Rat, Shield, StickyNote, Swords, Turtle, Zap, type LucideIcon } from 'lucide-react';
+import {
+  ChevronDown,
+  ChevronUp,
+  ChevronsDown,
+  ChevronsUp,
+  Crosshair,
+  Flame,
+  Lightbulb,
+  Mountain,
+  Phone,
+  PhoneCall,
+  Rat,
+  Route,
+  Shield,
+  StickyNote,
+  Swords,
+  Turtle,
+  Zap,
+  type LucideIcon,
+} from 'lucide-react';
 import { api } from '../../api/client';
 import type { GtoGroupSummary, HudArchetype, HudDetailStat, HudLineHint, HudPlayerDetail, HudSeatStats, PlayerNote } from '../../api/client';
-import { GTO_GROUP_RU, GTO_GROUP_SHORT, GTO_STYLE } from '../../utils/gtoStyle';
+import { GTO_GROUP_RU, GTO_STYLE } from '../../utils/gtoStyle';
 import { NOTE_COLORS, noteColorCss, noteKey, savePlayerNote, usePlayerNotes } from './playerNotes';
 
 /**
@@ -27,6 +46,11 @@ const BANDS: Record<string, [number, number, number]> = {
   fold_to_cbet: [35, 48, 60],
   steal: [25, 38, 50],
   check_raise: [5, 9, 14],
+  donk: [5, 10, 20],
+  four_bet: [5, 9, 14],
+  btn_steal: [35, 45, 55],
+  bb_fold_vs_btn: [30, 45, 60],
+  bb_3bet_vs_btn: [8, 12, 18],
 };
 
 /** Below this many opportunities a hover-card value is dimmed (too small a sample to trust). */
@@ -293,50 +317,30 @@ export function LineHintBody({ line }: { line: HudLineHint }) {
   );
 }
 
-/** Collapsible cheat sheet (line sizes + preflop) in a fish's card; mouse-only. */
+/** Cheat sheet against a fish (line sizes + preflop), opened from the card's bottom icons. */
 function FishLines({ afq }: { afq?: number | null }) {
-  const [open, setOpen] = useState(false);
-  const stop = (e: React.SyntheticEvent) => e.stopPropagation();
-  useEffect(() => {
-    // The live overlay clips its window to the card: let it re-measure after the resize.
-    window.dispatchEvent(new Event('hud-region-dirty'));
-  }, [open]);
   return (
-    <span className="hud-fish" onPointerDown={stop} onMouseDown={stop} onClick={stop}>
-      <button
-        type="button"
-        className="hud-fish-toggle"
-        onClick={(e) => {
-          e.stopPropagation();
-          setOpen((v) => !v);
-        }}
-      >
-        {open ? '▾' : '▸'} Линии и префлоп против фиша
-        {afq != null ? <small> · AFQ {Math.round(afq)}%</small> : <small> · подтип по PFR</small>}
-      </button>
-      {open ? (
-        <>
-          <span className="hud-fish-grid">
-            <span className="h">Спот</span>
-            <span className="h">Флоп</span>
-            <span className="h">Тёрн</span>
-            <span className="h">Ривер</span>
-            {FISH_LINES.map((r) => (
-              <React.Fragment key={r[0]}>
-                <span>{r[0]}</span>
-                <span className="n">{r[1]}</span>
-                <span className="n">{r[2]}</span>
-                <span className="n">{r[3]}</span>
-              </React.Fragment>
-            ))}
-          </span>
-          <span className="hud-card-hints">
-            {FISH_PREFLOP.map((t) => (
-              <span key={t}>{t}</span>
-            ))}
-          </span>
-        </>
-      ) : null}
+    <span className="hud-fish">
+      <span className="hud-fish-sub">{afq != null ? `AFQ ${Math.round(afq)}%` : 'подтип по PFR'}</span>
+      <span className="hud-fish-grid">
+        <span className="h">Спот</span>
+        <span className="h">Флоп</span>
+        <span className="h">Тёрн</span>
+        <span className="h">Ривер</span>
+        {FISH_LINES.map((r) => (
+          <React.Fragment key={r[0]}>
+            <span>{r[0]}</span>
+            <span className="n">{r[1]}</span>
+            <span className="n">{r[2]}</span>
+            <span className="n">{r[3]}</span>
+          </React.Fragment>
+        ))}
+      </span>
+      <span className="hud-card-hints">
+        {FISH_PREFLOP.map((x) => (
+          <span key={x}>{x}</span>
+        ))}
+      </span>
     </span>
   );
 }
@@ -385,6 +389,18 @@ function HudCard({
 }) {
   const arch = stats.archetype ? ARCHETYPES[stats.archetype] : undefined;
   const ArchIcon = arch?.icon;
+  const WwsfIcon = ArchIcon ?? Crosshair;
+  const [open, setOpen] = useState<'hints' | 'lines' | null>(null);
+  useEffect(() => {
+    // The live overlay clips its window to the card: let it re-measure after the resize.
+    window.dispatchEvent(new Event('hud-region-dirty'));
+  }, [open]);
+  const hints = stats.archetype ? ARCHETYPE_HINTS[stats.archetype] : undefined;
+  const stop = (e: React.SyntheticEvent) => e.stopPropagation();
+  const toggle = (what: 'hints' | 'lines') => (e: React.MouseEvent) => {
+    e.stopPropagation();
+    setOpen((v) => (v === what ? null : what));
+  };
   return (
     // data-hud-*: on the live overlay the card is its own clip rectangle (see HudOverlay).
     <span
@@ -397,49 +413,99 @@ function HudCard({
         <span className="hud-card-arch" style={arch?.fish ? { color: arch.fish } : undefined}>
           {arch ? arch.ru : 'Без типа'}
         </span>
+        <span
+          className={`hud-wwsf ${hudTone('wwsf', stats.wwsf)}`}
+          title="WWSF: выигрывает банк, увидев флоп (норма 6-max ~46%)"
+        >
+          <WwsfIcon className="hud-wwsf-ic" strokeWidth={2.4} />
+          <small>WWSF</small>
+          <b>{fmtHudPct(stats.wwsf)}</b>
+        </span>
         <span className="hud-card-meta">
-          <span className={bbTone(stats.bb_per_100)}>
+          <span className={bbTone(stats.bb_per_100)} title="bb/100">
             {stats.bb_per_100 === null || !Number.isFinite(stats.bb_per_100)
               ? '--'
               : `${stats.bb_per_100 > 0 ? '+' : ''}${stats.bb_per_100.toFixed(1)}`}
           </span>
           <small> bb/100</small>
-          <span className="hud-card-hands">{fmtHudHands(stats.hands)} рук</span>
         </span>
       </span>
-      {stats.archetype && ARCHETYPE_HINTS[stats.archetype] ? (
+      <span className="hud-card-grid">
+        <CardCell label="VPIP" stat="vpip" value={stats.vpip} />
+        <CardCell label="PFR" stat="pfr" value={stats.pfr} />
+        <CardCell label="3-Bet" stat="three_bet" value={stats.three_bet} />
+        <CardCell label="Fold 3B" stat="fold_to_3bet" value={pctOf(detail?.fold_to_3bet)} opps={detail?.fold_to_3bet.opps} />
+      </span>
+      <span className="hud-card-grid">
+        <CardCell label="C-Bet" stat="cbet" value={pctOf(detail?.cbet)} opps={detail?.cbet.opps} />
+        <CardCell label="Fold CB" stat="fold_to_cbet" value={pctOf(detail?.fold_to_cbet)} opps={detail?.fold_to_cbet.opps} />
+        <CardCell label="Donk" stat="donk" value={pctOf(detail?.donk)} opps={detail?.donk?.opps} />
+        <CardCell label="Check/ Raise" stat="check_raise" value={pctOf(detail?.check_raise)} opps={detail?.check_raise.opps} />
+      </span>
+      <span className="hud-card-grid">
+        <CardCell label="4-Bet" stat="four_bet" value={pctOf(detail?.four_bet)} opps={detail?.four_bet?.opps} />
+        <CardCell label="BTN Steal" stat="btn_steal" value={pctOf(detail?.btn_steal)} opps={detail?.btn_steal?.opps} />
+        <CardCell
+          label="BB Fold vs BTN"
+          stat="bb_fold_vs_btn"
+          value={pctOf(detail?.bb_fold_vs_btn)}
+          opps={detail?.bb_fold_vs_btn?.opps}
+        />
+        <CardCell
+          label="BB 3B vs BTN"
+          stat="bb_3bet_vs_btn"
+          value={pctOf(detail?.bb_3bet_vs_btn)}
+          opps={detail?.bb_3bet_vs_btn?.opps}
+        />
+      </span>
+      {detail?.gto && detail.gto.length > 0 ? <GtoCardRow groups={detail.gto} /> : null}
+      <ShowdownBar wtsd={stats.wtsd} wsd={stats.wsd} />
+      {name ? <CardNote name={name} pnote={pnote} /> : null}
+      <span className="hud-card-foot" onPointerDown={stop} onMouseDown={stop} onClick={stop}>
+        {hints ? (
+          <button
+            type="button"
+            className={`hud-card-ib${open === 'hints' ? ' is-on' : ''}`}
+            title="Подсказки против типа"
+            onClick={toggle('hints')}
+          >
+            <Lightbulb strokeWidth={2.2} />
+            {open === 'hints' ? <ChevronUp strokeWidth={2.4} /> : <ChevronDown strokeWidth={2.4} />}
+          </button>
+        ) : null}
+        {arch?.fish ? (
+          <button
+            type="button"
+            className={`hud-card-ib${open === 'lines' ? ' is-on' : ''}`}
+            title="Линии и префлоп против фиша"
+            onClick={toggle('lines')}
+          >
+            <Route strokeWidth={2.2} />
+            {open === 'lines' ? <ChevronsUp strokeWidth={2.4} /> : <ChevronsDown strokeWidth={2.4} />}
+          </button>
+        ) : null}
+        <span className="hud-card-hands">
+          {fmtHudHands(stats.hands)} <small>рук</small>
+        </span>
+        <span className="hud-card-hint">{note ?? 'клик — попап'}</span>
+      </span>
+      {open === 'hints' && hints ? (
         <span className={`hud-card-hints${arch?.fish ? ' is-fish' : ''}`}>
-          {ARCHETYPE_HINTS[stats.archetype].map((h) => (
+          {hints.map((h) => (
             <span key={h.t}>
-              {h.k ? <b style={{ color: arch?.fish }}>{h.k}</b> : null}
+              {h.k ? <b>{h.k}</b> : null}
               {h.t}
             </span>
           ))}
         </span>
       ) : null}
-      {arch?.fish ? <FishLines afq={stats.afq} /> : null}
-      <span className="hud-card-grid">
-        <CardCell label="VPIP" stat="vpip" value={stats.vpip} />
-        <CardCell label="PFR" stat="pfr" value={stats.pfr} />
-        <CardCell label="3-Bet" stat="three_bet" value={stats.three_bet} />
-        <CardCell label="Fold to 3B" stat="fold_to_3bet" value={pctOf(detail?.fold_to_3bet)} opps={detail?.fold_to_3bet.opps} />
-      </span>
-      <span className="hud-card-grid">
-        <CardCell label="C-Bet" stat="cbet" value={pctOf(detail?.cbet)} opps={detail?.cbet.opps} />
-        <CardCell label="Fold to CB" stat="fold_to_cbet" value={pctOf(detail?.fold_to_cbet)} opps={detail?.fold_to_cbet.opps} />
-        <CardCell label="Steal" stat="steal" value={pctOf(detail?.steal)} opps={detail?.steal.opps} />
-        <CardCell label="Check/Raise" stat="check_raise" value={pctOf(detail?.check_raise)} opps={detail?.check_raise.opps} />
-      </span>
-      {detail?.gto && detail.gto.length > 0 ? <GtoCardRow groups={detail.gto} /> : null}
-      <ShowdownBar wtsd={stats.wtsd} wsd={stats.wsd} />
-      {name ? <CardNote name={name} pnote={pnote} /> : null}
-      <span className="hud-card-foot">
-        WWSF <b className={hudTone('wwsf', stats.wwsf)}>{fmtHudPct(stats.wwsf)}</b>
-        <span className="hud-card-hint">{note ?? 'клик — попап'}</span>
-      </span>
+      {open === 'lines' && arch?.fish ? <FishLines afq={stats.afq} /> : null}
     </span>
   );
 }
+
+/** Chip labels in the card: what the player does in that preflop spot (player % / GTO %). */
+const GTO_CHIP: Record<string, string> = { open: 'Open', vs_open: '3B vs open', vs_3bet: 'vs 3B', other: '' };
 
 /** Preflop against the GTO template: opens, 3-bets vs an open, play vs a 3-bet; colour = style. */
 function GtoCardRow({ groups }: { groups: GtoGroupSummary[] }) {
@@ -455,7 +521,7 @@ function GtoCardRow({ groups }: { groups: GtoGroupSummary[] }) {
             style={{ borderColor: st.color, color: st.color }}
             title={`${GTO_GROUP_RU[g.group]}: рейз ${g.raise_pct.toFixed(0)}% (GTO ${g.gto_raise_pct.toFixed(0)}%), фолд ${g.fold_pct.toFixed(0)}% (GTO ${g.gto_fold_pct.toFixed(0)}%), ${g.n} решений — ${st.ru}`}
           >
-            <small>{GTO_GROUP_SHORT[g.group]}</small>
+            <small>{GTO_CHIP[g.group]}</small>
             {g.raise_pct.toFixed(0)}
             <small>/{g.gto_raise_pct.toFixed(0)}</small>
           </span>

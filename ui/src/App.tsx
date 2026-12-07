@@ -25,6 +25,7 @@ import type {
   GameFormat,
   GameType,
   HandBookmarkDto,
+  HandBookmarkFolderDto,
   HandListPager,
   HandPreviewItemDto,
   ImportJobStatus,
@@ -200,6 +201,7 @@ export const App: React.FC = () => {
   const [graphOpen, setGraphOpen] = useState(false);
   const [starredModalOpen, setStarredModalOpen] = useState(false);
   const [starredMap, setStarredMap] = useState<Map<number, HandBookmarkDto>>(() => new Map());
+  const [starredFolders, setStarredFolders] = useState<HandBookmarkFolderDto[]>([]);
   const [starredRev, setStarredRev] = useState(0);
   const [popupsRev, setPopupsRev] = useState(0);
   const [sizingRev, setSizingRev] = useState(0);
@@ -430,6 +432,17 @@ export const App: React.FC = () => {
       tone === 'bad' ? 4500 : 3000
     );
   }, []);
+
+  const handleOpenStarterSpinPopup = useCallback(async () => {
+    const created = await api.createStarterSpinPopup();
+    setPendingPopupSelectId(created.popup_id);
+    setPopupsRev((r) => r + 1);
+    setNav('popups');
+    notify(
+      'good',
+      tr(`Открыт попап «${created.name}»`, `Opened popup "${created.name}"`)
+    );
+  }, [notify, tr]);
 
   // Hoisted streaming import job state (survives tab switches, refreshes DB/subject on completion!)
   const [activeImportJob, setActiveImportJob] = useState<ImportJobStatus | null>(null);
@@ -1135,7 +1148,7 @@ export const App: React.FC = () => {
         case 'mystery_bounty':
           return 'Mystery';
         case 'blast_spin':
-          return 'Spin';
+          return tr('Спины', 'Spins');
         case 'sng':
           return 'SNG';
         case 'snap_zoom':
@@ -1153,6 +1166,30 @@ export const App: React.FC = () => {
       }
     };
 
+    const disciplineRank = (fmt: string): number => {
+      switch (fmt) {
+        case 'cash':
+        case 'snap_zoom':
+        case 'allin_or_fold':
+          return 0;
+        case 'mtt':
+        case 'pko':
+        case 'mystery_bounty':
+          return 1;
+        case 'blast_spin':
+          return 2;
+        case 'sng':
+          return 3;
+        default:
+          return 4;
+      }
+    };
+    const sortByDiscipline = <T extends { game_format: string; count: number }>(arr: T[]): T[] =>
+      [...arr].sort(
+        (a, b) =>
+          disciplineRank(a.game_format) - disciplineRank(b.game_format) || b.count - a.count
+      );
+
     const opts: Array<{
       value: GameFormat | 'all_mtt' | 'cash_6max';
       label: string;
@@ -1161,6 +1198,15 @@ export const App: React.FC = () => {
     }> = [];
 
     if (hasMttSubtypes) {
+      for (const gf of sortByDiscipline(nonMtt.filter((g) => disciplineRank(g.game_format) === 0))) {
+        const s = shortNameOf(gf.game_format, false);
+        opts.push({
+          value: gf.game_format as GameFormat,
+          label: `${s} (${fmtInt(gf.count)})`,
+          selectedLabel: s,
+          count: gf.count,
+        });
+      }
       const mttAllLbl = tr('MTT (все)', 'MTT (All)');
       opts.push({
         value: 'all_mtt',
@@ -1179,7 +1225,7 @@ export const App: React.FC = () => {
           count: gf.count,
         });
       }
-      for (const gf of [...nonMtt].sort((a, b) => b.count - a.count)) {
+      for (const gf of sortByDiscipline(nonMtt.filter((g) => disciplineRank(g.game_format) !== 0))) {
         const s = shortNameOf(gf.game_format, false);
         opts.push({
           value: gf.game_format as GameFormat,
@@ -1189,7 +1235,7 @@ export const App: React.FC = () => {
         });
       }
     } else {
-      for (const gf of [...dbGameFormats].sort((a, b) => b.count - a.count)) {
+      for (const gf of sortByDiscipline(dbGameFormats)) {
         const s = shortNameOf(gf.game_format, false);
         opts.push({
           value: gf.game_format as GameFormat,
@@ -1315,6 +1361,15 @@ export const App: React.FC = () => {
     const key = filtersPrefKey(curPath);
     if (JSON.stringify(getUiPref(key, null)) !== JSON.stringify(next)) setUiPref(key, next);
   }, [activeDb?.path, roomFilter, gameFilter, formatFilter, stackMinBb, stackMaxBb, buyinMinUsd, buyinMaxUsd, onlyUnknownBuyin]);
+
+  const isSpinScope = useMemo(
+    () =>
+      formatFilter === 'blast_spin' ||
+      (formatFilter === '' &&
+        dbGameFormats.length === 1 &&
+        dbGameFormats[0].game_format === 'blast_spin'),
+    [formatFilter, dbGameFormats]
+  );
 
   const isCashOnlyScope = useMemo(
     () =>
@@ -1715,10 +1770,11 @@ export const App: React.FC = () => {
   const dbIdentity = activeDbPath ? normalizeDbKeyPath(activeDbPath) : 'none';
   const dbKey = `${activeDbPath ?? 'none'}:${activeDb?.db_snapshot_sig ?? '0'}`;
 
-  // Persist Starred Hands per active `.pddb` in `meta.sqlite::hand_bookmarks`
+  // Persist Starred Hands per active `.pddb` in `meta.sqlite::hand_bookmarks` & folders
   const refreshStarredIds = useCallback(async () => {
     if (!activeDbPath) {
       setStarredMap(new Map());
+      setStarredFolders([]);
       return;
     }
     try {
@@ -1726,6 +1782,7 @@ export const App: React.FC = () => {
       const m = new Map<number, HandBookmarkDto>();
       for (const item of res.items) m.set(item.hand_uid, item);
       setStarredMap(m);
+      setStarredFolders(res.folders ?? []);
     } catch {
       // Keep prior state on transient network hiccup
     }
@@ -1733,11 +1790,14 @@ export const App: React.FC = () => {
 
   useEffect(() => {
     setStarredMap(new Map());
+    setStarredFolders([]);
     void refreshStarredIds();
   }, [refreshStarredIds, dbIdentity]);
 
   const starredMapRef = useRef(starredMap);
   starredMapRef.current = starredMap;
+  const starredFoldersRef = useRef(starredFolders);
+  starredFoldersRef.current = starredFolders;
 
   const handleToggleStar = useCallback(
     async (handUid: number, targetPid?: number | null) => {
@@ -1753,6 +1813,7 @@ export const App: React.FC = () => {
         try {
           const res = await api.deleteStarredHand(handUid);
           setStarredRev((r) => r + 1);
+          void refreshStarredIds();
           notify(
             'info',
             trRef.current(
@@ -1783,6 +1844,8 @@ export const App: React.FC = () => {
         hand_uid: handUid,
         target_player_id: targetPid ?? null,
         note: '',
+        folder_id: null,
+        folder_name: null,
         created_at: now,
         updated_at: now,
       };
@@ -1801,6 +1864,7 @@ export const App: React.FC = () => {
           return next;
         });
         setStarredRev((r) => r + 1);
+        void refreshStarredIds();
         notify(
           'good',
           trRef.current(
@@ -1822,7 +1886,7 @@ export const App: React.FC = () => {
         );
       }
     },
-    [activeDbPath, notify]
+    [activeDbPath, notify, refreshStarredIds]
   );
 
   const handleUpdateStarNote = useCallback(
@@ -1859,12 +1923,102 @@ export const App: React.FC = () => {
     [activeDbPath, notify]
   );
 
+  const handleAssignStarFolder = useCallback(
+    async (handUid: number, folderId: number | null) => {
+      if (!activeDbPath) return;
+      const existing = starredMapRef.current.get(handUid);
+      try {
+        const res = await api.upsertStarredHand(handUid, {
+          target_player_id: existing?.target_player_id ?? null,
+          folder_id: folderId,
+        });
+        setStarredMap((prev) => {
+          const next = new Map(prev);
+          next.set(handUid, res.bookmark);
+          return next;
+        });
+        setStarredRev((r) => r + 1);
+        void refreshStarredIds();
+        const folderLabel =
+          folderId == null
+            ? trRef.current('Без папки', 'Unfiled')
+            : res.bookmark.folder_name ??
+              starredFoldersRef.current.find((f) => f.folder_id === folderId)?.name ??
+              trRef.current('Папка', 'Folder');
+        notify(
+          'good',
+          trRef.current(
+            `Раздача #${handUid} → «${folderLabel}»`,
+            `Hand #${handUid} → "${folderLabel}"`
+          )
+        );
+      } catch (err: unknown) {
+        notify(
+          'bad',
+          err instanceof Error
+            ? err.message
+            : trRef.current('Не удалось сменить папку', 'Failed to assign folder')
+        );
+      }
+    },
+    [activeDbPath, notify, refreshStarredIds]
+  );
+
+  const handleCreateStarFolder = useCallback(
+    async (name: string, assignHandUid?: number | null): Promise<HandBookmarkFolderDto | null> => {
+      if (!activeDbPath) return null;
+      const trimmed = name.trim();
+      if (!trimmed) return null;
+      try {
+        const createdRes = await api.createStarredFolder(trimmed);
+        setStarredFolders(createdRes.folders);
+        if (assignHandUid != null) {
+          const existing = starredMapRef.current.get(assignHandUid);
+          const up = await api.upsertStarredHand(assignHandUid, {
+            target_player_id: existing?.target_player_id ?? null,
+            folder_id: createdRes.folder.folder_id,
+          });
+          setStarredMap((prev) => {
+            const next = new Map(prev);
+            next.set(assignHandUid, up.bookmark);
+            return next;
+          });
+        }
+        setStarredRev((r) => r + 1);
+        void refreshStarredIds();
+        notify(
+          'good',
+          assignHandUid != null
+            ? trRef.current(
+                `Создана папка «${createdRes.folder.name}» и добавлена #${assignHandUid}`,
+                `Created "${createdRes.folder.name}" & added #${assignHandUid}`
+              )
+            : trRef.current(
+                `Создана папка «${createdRes.folder.name}»`,
+                `Created folder "${createdRes.folder.name}"`
+              )
+        );
+        return createdRes.folder;
+      } catch (err: unknown) {
+        notify(
+          'bad',
+          err instanceof Error
+            ? err.message
+            : trRef.current('Не удалось создать папку', 'Failed to create folder')
+        );
+        return null;
+      }
+    },
+    [activeDbPath, notify, refreshStarredIds]
+  );
+
   const handleClearAllStars = useCallback(async () => {
     if (!activeDbPath) return;
     try {
       const res = await api.clearStarredHands();
       setStarredMap(new Map());
       setStarredRev((r) => r + 1);
+      void refreshStarredIds();
       notify(
         'info',
         trRef.current(
@@ -1880,7 +2034,7 @@ export const App: React.FC = () => {
           : trRef.current('Не удалось очистить избранные раздачи', 'Failed to clear starred hands')
       );
     }
-  }, [activeDbPath, notify]);
+  }, [activeDbPath, notify, refreshStarredIds]);
 
   const handleDetachSubject = useCallback(
     async (info: ActiveSubjectInfo) => {
@@ -2717,6 +2871,7 @@ export const App: React.FC = () => {
               subject={subjectInfo.spec}
               subjectLabel={subjectInfo.spec.kind === 'all' ? tr('Вся база', 'All Hands') : subjectInfo.label}
               filter={activeFilter}
+              isSpinScope={isSpinScope}
               bulochkaStatus={bulochkaStatus}
               pendingInnerTab={pendingResearchTab}
               onConsumedPendingInnerTab={() => setPendingResearchTab(null)}
@@ -2733,6 +2888,8 @@ export const App: React.FC = () => {
               onOpenStudySet={openVychitkaStudySet}
               onBulochkaChanged={() => void refreshBulochkaStatus(true)}
               onOpenSettings={() => setSettingsOpen(true)}
+              onOpenGraph={() => setGraphOpen(true)}
+              onOpenStarterSpinPopup={handleOpenStarterSpinPopup}
               onOpenHand={openHand}
               onPresetsChanged={() => setPresetsRev((r) => r + 1)}
               onSubjectsChanged={refreshSubjects}
@@ -2839,6 +2996,7 @@ export const App: React.FC = () => {
         subject={subjectInfo.spec}
         subjectLabel={subjectInfo.label}
         filter={activeFilter}
+        isSpinScope={isSpinScope}
         onPickSubject={() => setSubjectPickerOpen(true)}
       />
 
@@ -2895,6 +3053,11 @@ export const App: React.FC = () => {
           openHand(handUid, handList, previews, overrideTargetPlayerId);
         }}
         onUpdateStarNote={handleUpdateStarNote}
+        onAssignStarFolder={handleAssignStarFolder}
+        onFoldersChanged={() => {
+          setStarredRev((r) => r + 1);
+          void refreshStarredIds();
+        }}
         onUnstar={(uid) => handleToggleStar(uid)}
         onClearAll={handleClearAllStars}
         onSendToVychitka={(uids, spotLbl) => {
@@ -2926,9 +3089,12 @@ export const App: React.FC = () => {
         onBulochkaChanged={() => void refreshBulochkaStatus(true)}
         onOpenVychitka={() => openVychitkaTab()}
         starredMap={starredMap}
+        starredFolders={starredFolders}
         starredCount={starredMap.size}
         onToggleStar={handleToggleStar}
         onUpdateStarNote={handleUpdateStarNote}
+        onAssignStarFolder={handleAssignStarFolder}
+        onCreateStarFolder={handleCreateStarFolder}
         onOpenStarredModal={() => setStarredModalOpen(true)}
         onNavigateHand={(uid) =>
           setViewerHand((prev) =>

@@ -505,7 +505,7 @@ function HudCard({
 }
 
 /** Chip labels in the card: what the player does in that preflop spot (player % / GTO %). */
-const GTO_CHIP: Record<string, string> = { open: 'Open', vs_open: '3B vs open', vs_3bet: 'vs 3B', other: '' };
+const GTO_CHIP: Record<string, string> = { open: 'RFI', vs_open: '3B', vs_3bet: 'vs3B', other: '' };
 
 /** Preflop against the GTO template: opens, 3-bets vs an open, play vs a 3-bet; colour = style. */
 function GtoCardRow({ groups }: { groups: GtoGroupSummary[] }) {

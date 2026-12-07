@@ -6685,6 +6685,42 @@ mod tests {
     }
 
     #[test]
+    fn player_summaries_hide_winamax_incognito_seats() {
+        let tmp = TempDbDir::new("summary_incognito");
+        let mut db = Database::open_or_create(tmp.path()).unwrap();
+        let names: Vec<(u8, String)> = vec![
+            (Room::Winamax as u8, "Incognito 1".to_string()),
+            (Room::Winamax as u8, "Incognito 3".to_string()),
+            (Room::Winamax as u8, "Poker.EXP".to_string()),
+            (Room::Winamax as u8, "Incognito Fan".to_string()),
+            (Room::Poker888 as u8, "Incognito 2".to_string()),
+        ];
+        let resolved = db.meta.ensure_players_batch(&names).unwrap();
+        let rows: Vec<(u64, PlayerSummaryDelta)> = resolved
+            .iter()
+            .map(|&(_, _, pid)| (pid, PlayerSummaryDelta { hands: 100, ..Default::default() }))
+            .collect();
+        db.meta.replace_all_player_summaries(&rows).unwrap();
+
+        let all = db.query_player_summaries(&PlayerSummaryQuery::default()).unwrap();
+        let mut got: Vec<String> = all.rows.iter().map(|r| r.name.clone()).collect();
+        got.sort();
+        assert_eq!(got, ["Incognito 2", "Incognito Fan", "Poker.EXP"]);
+        assert_eq!(all.total, 3);
+
+        let min = db
+            .query_player_summaries(&PlayerSummaryQuery { min_hands: Some(50), ..Default::default() })
+            .unwrap();
+        assert_eq!((min.total, min.rows.len()), (3, 3));
+
+        let search = db
+            .query_player_summaries(&PlayerSummaryQuery { name_contains: Some("incog"), ..Default::default() })
+            .unwrap();
+        assert_eq!(search.total, 2);
+        assert!(search.rows.iter().all(|r| r.name != "Incognito 1" && r.name != "Incognito 3"));
+    }
+
+    #[test]
     fn player_summary_100k_players_query_under_5ms() {
         let tmp = TempDbDir::new("summary_100k");
         let mut db = Database::open_or_create(tmp.path()).unwrap();

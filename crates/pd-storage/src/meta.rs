@@ -124,6 +124,12 @@ pub struct PlayerSummaryDelta {
     pub ev_bb_sum: f64,
 }
 
+/// Winamax incognito tables name each opponent `Incognito N` after the seat number, so one such
+/// "player" is everybody who ever sat in that seat: never a real opponent. Player lists, search and
+/// reports leave them out (their hands stay: the hero played every one of them).
+pub(crate) const HIDDEN_PSEUDO_PLAYER_SQL: &str =
+    "NOT (p.room_id = 6 AND (p.name GLOB 'Incognito [0-9]' OR p.name GLOB 'Incognito [0-9][0-9]'))";
+
 /// Filter & pagination parameters for querying `player_summary`.
 #[derive(Clone, Debug)]
 pub struct PlayerSummaryQuery<'a> {
@@ -2262,15 +2268,32 @@ impl MetaStore {
 
         // Fast-path when no room/name filter is present (avoids joining all rows for COUNT!)
         if q.room_id.is_none() && name_filter.is_none() {
-            let total: i64 = if min_hands == 0 {
-                self.count_player_summaries()? as i64
-            } else {
-                let conn = self.conn();
-                conn.query_row(
-                    "SELECT COUNT(*) FROM player_summary WHERE hands >= ?1",
+            let total: i64 = {
+                let all: i64 = if min_hands == 0 {
+                    self.count_player_summaries()? as i64
+                } else {
+                    let conn = self.conn();
+                    conn.query_row(
+                        "SELECT COUNT(*) FROM player_summary WHERE hands >= ?1",
+                        params![min_hands as i64],
+                        |r| r.get(0),
+                    )?
+                };
+                // Exact names (`Incognito 0`..`Incognito 99`) so the lookup uses the (room, name) index.
+                let names = (0..100)
+                    .map(|n| format!("'Incognito {n}'"))
+                    .collect::<Vec<_>>()
+                    .join(",");
+                let hidden: i64 = self.conn().query_row(
+                    &format!(
+                        "SELECT COUNT(*) FROM players p
+                         INNER JOIN player_summary ps ON ps.player_id = p.player_id
+                         WHERE p.room_id = 6 AND p.name IN ({names}) AND ps.hands >= ?1"
+                    ),
                     params![min_hands as i64],
                     |r| r.get(0),
-                )?
+                )?;
+                all - hidden
             };
             let conn = self.conn();
 
@@ -2283,6 +2306,7 @@ impl MetaStore {
                             ps.net_bb_sum, ps.ev_bb_sum
                      FROM player_summary ps
                      INNER JOIN players p ON p.player_id = ps.player_id
+                     WHERE {HIDDEN_PSEUDO_PLAYER_SQL}
                      ORDER BY {order_clause}
                      LIMIT ?1 OFFSET ?2"
                 )
@@ -2295,7 +2319,7 @@ impl MetaStore {
                             ps.net_bb_sum, ps.ev_bb_sum
                      FROM player_summary ps
                      INNER JOIN players p ON p.player_id = ps.player_id
-                     WHERE ps.hands >= ?1
+                     WHERE ps.hands >= ?1 AND {HIDDEN_PSEUDO_PLAYER_SQL}
                      ORDER BY {order_clause}
                      LIMIT ?2 OFFSET ?3"
                 )
@@ -2325,7 +2349,7 @@ impl MetaStore {
 
         // Filtered query (room_id and/or name_contains and/or min_hands)
         let conn = self.conn();
-        let mut where_parts: Vec<String> = Vec::new();
+        let mut where_parts: Vec<String> = vec![HIDDEN_PSEUDO_PLAYER_SQL.to_string()];
         let mut bind_vals: Vec<rusqlite::types::Value> = Vec::new();
         if let Some(rid) = q.room_id {
             bind_vals.push(rusqlite::types::Value::Integer(rid as i64));
@@ -2346,11 +2370,7 @@ impl MetaStore {
             bind_vals.push(rusqlite::types::Value::Integer(min_hands as i64));
             where_parts.push(format!("ps.hands >= ?{}", bind_vals.len()));
         }
-        let where_sql = if where_parts.is_empty() {
-            String::new()
-        } else {
-            format!("WHERE {}", where_parts.join(" AND "))
-        };
+        let where_sql = format!("WHERE {}", where_parts.join(" AND "));
 
         let count_sql = format!(
             "SELECT COUNT(*) FROM player_summary ps

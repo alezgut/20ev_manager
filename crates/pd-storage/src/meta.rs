@@ -124,11 +124,12 @@ pub struct PlayerSummaryDelta {
     pub ev_bb_sum: f64,
 }
 
-/// Winamax incognito tables name each opponent `Incognito N` after the seat number, so one such
-/// "player" is everybody who ever sat in that seat: never a real opponent. Player lists, search and
-/// reports leave them out (their hands stay: the hero played every one of them).
-pub(crate) const HIDDEN_PSEUDO_PLAYER_SQL: &str =
-    "NOT (p.room_id = 6 AND (p.name GLOB 'Incognito [0-9]' OR p.name GLOB 'Incognito [0-9][0-9]'))";
+/// Winamax incognito tables name each opponent after the seat: `Incognito N` (everybody who ever
+/// sat in seat N) or, since late 2026, `Incognito N-XXXX` (one sitting, never seen again). Neither is
+/// an opponent worth a row, so player lists, search and reports leave them out (their hands stay:
+/// the hero played every one of them).
+const PSEUDO_PLAYER_NAME_SQL: &str = "(p.name GLOB 'Incognito [0-9]' OR p.name GLOB 'Incognito [0-9][0-9]'      OR p.name GLOB 'Incognito [0-9]-*' OR p.name GLOB 'Incognito [0-9][0-9]-*')";
+pub(crate) const HIDDEN_PSEUDO_PLAYER_SQL: &str = "NOT (p.room_id = 6 AND (p.name GLOB 'Incognito [0-9]'      OR p.name GLOB 'Incognito [0-9][0-9]' OR p.name GLOB 'Incognito [0-9]-*' OR p.name GLOB 'Incognito [0-9][0-9]-*'))";
 
 /// Filter & pagination parameters for querying `player_summary`.
 #[derive(Clone, Debug)]
@@ -2279,16 +2280,13 @@ impl MetaStore {
                         |r| r.get(0),
                     )?
                 };
-                // Exact names (`Incognito 0`..`Incognito 99`) so the lookup uses the (room, name) index.
-                let names = (0..100)
-                    .map(|n| format!("'Incognito {n}'"))
-                    .collect::<Vec<_>>()
-                    .join(",");
+                // The name range keeps the lookup on the (room, name) index ('!' follows ' ').
                 let hidden: i64 = self.conn().query_row(
                     &format!(
                         "SELECT COUNT(*) FROM players p
                          INNER JOIN player_summary ps ON ps.player_id = p.player_id
-                         WHERE p.room_id = 6 AND p.name IN ({names}) AND ps.hands >= ?1"
+                         WHERE p.room_id = 6 AND p.name >= 'Incognito ' AND p.name < 'Incognito!'
+                           AND {PSEUDO_PLAYER_NAME_SQL} AND ps.hands >= ?1"
                     ),
                     params![min_hands as i64],
                     |r| r.get(0),

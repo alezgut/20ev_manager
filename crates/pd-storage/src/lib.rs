@@ -6691,6 +6691,8 @@ mod tests {
         let names: Vec<(u8, String)> = vec![
             (Room::Winamax as u8, "Incognito 1".to_string()),
             (Room::Winamax as u8, "Incognito 3".to_string()),
+            (Room::Winamax as u8, "Incognito 6-RuoP".to_string()),
+            (Room::Winamax as u8, "Incognito 12-ab3D".to_string()),
             (Room::Winamax as u8, "Poker.EXP".to_string()),
             (Room::Winamax as u8, "Incognito Fan".to_string()),
             (Room::Poker888 as u8, "Incognito 2".to_string()),
@@ -6717,7 +6719,7 @@ mod tests {
             .query_player_summaries(&PlayerSummaryQuery { name_contains: Some("incog"), ..Default::default() })
             .unwrap();
         assert_eq!(search.total, 2);
-        assert!(search.rows.iter().all(|r| r.name != "Incognito 1" && r.name != "Incognito 3"));
+        assert!(search.rows.iter().all(|r| r.name == "Incognito 2" || r.name == "Incognito Fan"));
     }
 
     #[test]

@@ -2991,6 +2991,7 @@ export interface MttEvReport {
   tournaments_staged: number;
   start_stacks: [number, number, number][];
   eval_ms: number;
+  etalon?: MttEvReport | null;
 }
 
 export interface MttEvReportRequest {
@@ -2998,6 +2999,7 @@ export interface MttEvReportRequest {
   filter?: FilterSpec | null;
   params: MttEvParams;
   db_path?: string | null;
+  etalon?: { subject: SubjectSpec; db_path?: string | null } | null;
 }
 
 /* Reference ("etalon") profiles: one popup evaluated for a group of reference players. */

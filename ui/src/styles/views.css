@@ -3925,3 +3925,15 @@
 .mtt-ev-notes textarea {
   resize: vertical;
 }
+.mtt-ev-table tr.mtt-ev-ref-row td {
+  color: var(--text-dim, #9aa0a6);
+  font-size: 12px;
+  border-top: none;
+}
+.mtt-ev-table tr.mtt-ev-ref-row td.mtt-ev-cell b {
+  font-size: 13px;
+  font-weight: 500;
+}
+.mtt-ev-db {
+  width: 260px;
+}

@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { Copy, RefreshCw } from 'lucide-react';
 import { api } from '../../api/client';
 import type {
+  AliasDto,
   FilterSpec,
   MttEvCell,
   MttEvParams,
@@ -29,11 +30,23 @@ const EV_POS_FULL = 12;
 /** Below this many hands the cell is shown faded: the number is mostly noise. */
 const MIN_HANDS = 3000;
 
-function evBg(v: number | null | undefined): string | undefined {
-  if (v == null || !Number.isFinite(v) || v === 0) return undefined;
-  const pole = v > 0 ? EV_POS : EV_NEG;
-  const t = Math.min(1, Math.abs(v / (v > 0 ? EV_POS_FULL : EV_NEG_FULL)));
-  return `rgba(${pole[0]}, ${pole[1]}, ${pole[2]}, ${(0.12 + 0.5 * t).toFixed(3)})`;
+function rgba(pole: number[], t: number): string {
+  return `rgba(${pole[0]}, ${pole[1]}, ${pole[2]}, ${(0.1 + 0.52 * Math.min(1, t)).toFixed(3)})`;
+}
+
+/**
+ * Cell colour. With a reference value: neutral at half of the reference, green from there up
+ * (full at 1.5× the reference), red below (full at −0.5×). Without one: neutral at 0.
+ */
+function evBg(v: number | null | undefined, ref?: number | null): string | undefined {
+  if (v == null || !Number.isFinite(v)) return undefined;
+  if (ref != null && Number.isFinite(ref) && ref > 1) {
+    const s = v / ref - 0.5;
+    if (Math.abs(s) < 0.05) return undefined;
+    return rgba(s > 0 ? EV_POS : EV_NEG, Math.abs(s));
+  }
+  if (v === 0) return undefined;
+  return rgba(v > 0 ? EV_POS : EV_NEG, Math.abs(v / (v > 0 ? EV_POS_FULL : EV_NEG_FULL)));
 }
 
 function fmtEv(v: number | null | undefined): string {
@@ -74,17 +87,25 @@ interface Notes {
   comment: string;
 }
 
-const EvCell: React.FC<{ cell: MttEvCell; tr: (ru: string, en: string) => string }> = ({ cell, tr }) => {
+const EvCell: React.FC<{
+  cell: MttEvCell;
+  refCell?: MttEvCell | null;
+  plain?: boolean;
+  tr: (ru: string, en: string) => string;
+}> = ({ cell, refCell, plain, tr }) => {
   const thin = cell.hands < MIN_HANDS;
+  const ref = refCell?.ev_bb_per_100;
   return (
     <td
-      className="num mtt-ev-cell"
-      style={{ background: thin ? undefined : evBg(cell.ev_bb_per_100) }}
+      className={`num mtt-ev-cell${plain ? ' mtt-ev-ref' : ''}`}
+      style={{ background: thin || plain ? undefined : evBg(cell.ev_bb_per_100, ref) }}
       title={
         tr(
           `${fmtInt(cell.hands)} рук, ${fmtInt(cell.tournaments)} турниров; результат ${fmtEv(cell.bb_per_100)} bb/100`,
           `${fmtInt(cell.hands)} hands, ${fmtInt(cell.tournaments)} tournaments; result ${fmtEv(cell.bb_per_100)} bb/100`
-        ) + (thin ? tr(' — мало рук', ' — small sample') : '')
+        ) +
+        (ref != null && !plain ? tr(`; эталон ${fmtEv(ref)}`, `; reference ${fmtEv(ref)}`) : '') +
+        (thin ? tr(' — мало рук', ' — small sample') : '')
       }
     >
       <b className={thin ? 'dim' : undefined}>{fmtEv(cell.ev_bb_per_100)}</b>
@@ -114,6 +135,53 @@ export const MttEvReportPanel: React.FC<MttEvReportPanelProps> = ({
   const [topUsd, setTopUsd] = useState(50);
   const [latePct, setLatePct] = useState(25);
   const [itmPct, setItmPct] = useState(15);
+
+  const ETALON_KEY = 'pd.mttEvEtalon';
+  const [aliases, setAliases] = useState<AliasDto[]>([]);
+  const [etalonAliasId, setEtalonAliasId] = useState<number | null>(null);
+  const [etalonDb, setEtalonDb] = useState('');
+  const [etalonDbDraft, setEtalonDbDraft] = useState('');
+  useEffect(() => setEtalonDbDraft(etalonDb), [etalonDb]);
+  const [etalonReady, setEtalonReady] = useState(false);
+  useEffect(() => {
+    let alive = true;
+    void (async () => {
+      let saved: { alias_id: number | null; db_path: string } | null = null;
+      try {
+        const raw = localStorage.getItem(ETALON_KEY);
+        saved = raw ? JSON.parse(raw) : null;
+      } catch {
+        saved = null;
+      }
+      const list = await api.listAliases().then((r) => r.aliases).catch(() => [] as AliasDto[]);
+      if (!alive) return;
+      setAliases(list);
+      if (saved) {
+        setEtalonAliasId(saved.alias_id);
+        setEtalonDb(saved.db_path ?? '');
+      } else {
+        // First run: the reference group alias and the database the reference profiles were built on.
+        const guess = list.find((a) => a.name.toLowerCase().startsWith('эталон ev'));
+        setEtalonAliasId(guess ? guess.alias_id : null);
+        const profiles = await api.etalonProfiles().then((r) => r.profiles).catch(() => []);
+        if (!alive) return;
+        setEtalonDb(profiles[0]?.db_path ?? '');
+      }
+      setEtalonReady(true);
+    })();
+    return () => {
+      alive = false;
+    };
+  }, []);
+  const saveEtalon = (alias_id: number | null, db_path: string) => {
+    setEtalonAliasId(alias_id);
+    setEtalonDb(db_path);
+    try {
+      localStorage.setItem(ETALON_KEY, JSON.stringify({ alias_id, db_path }));
+    } catch {
+      /* not persisted */
+    }
+  };
 
   const [data, setData] = useState<MttEvReport | null>(null);
   const [loading, setLoading] = useState(false);
@@ -162,7 +230,7 @@ export const MttEvReportPanel: React.FC<MttEvReportPanelProps> = ({
 
   const loadReport = useCallback(
     async (signal?: AbortSignal) => {
-      if (!dbKey || !subjectReady || subject.kind === 'all') {
+      if (!dbKey || !subjectReady || subject.kind === 'all' || !etalonReady) {
         setData(null);
         return;
       }
@@ -170,7 +238,11 @@ export const MttEvReportPanel: React.FC<MttEvReportPanelProps> = ({
       setLoading(true);
       setError(null);
       try {
-        const res = await api.getMttEvReport({ subject, filter, params }, signal);
+        const etalon =
+          etalonAliasId != null
+            ? { subject: { kind: 'alias' as const, alias_id: etalonAliasId }, db_path: etalonDb.trim() || null }
+            : null;
+        const res = await api.getMttEvReport({ subject, filter, params, etalon }, signal);
         if (signal?.aborted || seq !== seqRef.current) return;
         setData(res);
       } catch (err: unknown) {
@@ -182,7 +254,7 @@ export const MttEvReportPanel: React.FC<MttEvReportPanelProps> = ({
         if (!signal?.aborted && seq === seqRef.current) setLoading(false);
       }
     },
-    [dbKey, subjectReady, subject, filter, params]
+    [dbKey, subjectReady, subject, filter, params, etalonReady, etalonAliasId, etalonDb]
   );
 
   useEffect(() => {
@@ -196,6 +268,8 @@ export const MttEvReportPanel: React.FC<MttEvReportPanelProps> = ({
 
   const short: MttEvPeriodResult | undefined = data?.periods.find((p) => p.label === 'short');
   const long: MttEvPeriodResult | undefined = data?.periods.find((p) => p.label === 'long');
+  const eShort = data?.etalon?.periods.find((p) => p.label === 'short') ?? null;
+  const eLong = data?.etalon?.periods.find((p) => p.label === 'long') ?? null;
 
   const copyRow = () => {
     if (!short || !long) return;
@@ -213,8 +287,8 @@ export const MttEvReportPanel: React.FC<MttEvReportPanelProps> = ({
     onNotify('good', tr('Строка скопирована для таблицы фонда', 'Row copied for the fund sheet'));
   };
 
-  const periodRow = (p: MttEvPeriodResult, name: string) => (
-    <tr key={p.label}>
+  const periodRow = (p: MttEvPeriodResult, name: string, ref: MttEvPeriodResult | null, isRef = false) => (
+    <tr key={`${isRef ? 'ref-' : ''}${p.label}`} className={isRef ? 'mtt-ev-ref-row' : undefined}>
       <td>
         <b>{name}</b>
         <small className="dim mtt-ev-sub">
@@ -223,10 +297,10 @@ export const MttEvReportPanel: React.FC<MttEvReportPanelProps> = ({
       </td>
       <td className="num">{fmtInt(p.total.tournaments)}</td>
       <td className="num">{p.abi_usd_cents != null ? `$${(p.abi_usd_cents / 100).toFixed(1)}` : '--'}</td>
-      <EvCell cell={p.total} tr={tr} />
-      <EvCell cell={p.top} tr={tr} />
-      <EvCell cell={p.late} tr={tr} />
-      <EvCell cell={p.itm} tr={tr} />
+      <EvCell cell={p.total} refCell={ref?.total} plain={isRef} tr={tr} />
+      <EvCell cell={p.top} refCell={ref?.top} plain={isRef} tr={tr} />
+      <EvCell cell={p.late} refCell={ref?.late} plain={isRef} tr={tr} />
+      <EvCell cell={p.itm} refCell={ref?.itm} plain={isRef} tr={tr} />
     </tr>
   );
 
@@ -308,6 +382,28 @@ export const MttEvReportPanel: React.FC<MttEvReportPanelProps> = ({
               />
               <span className="dim">%</span>
             </label>
+            <label title={tr('С кем сравнивать: алиас-группа и база, где лежат её руки', 'Compare with: a group alias and the database holding its hands')}>
+              <span>{tr('Эталон', 'Reference')}</span>
+              <select
+                className="pd-input xs"
+                value={etalonAliasId ?? ''}
+                onChange={(e) => saveEtalon(e.target.value ? Number(e.target.value) : null, etalonDb)}
+              >
+                <option value="">{tr('нет', 'none')}</option>
+                {aliases.map((a) => (
+                  <option key={a.alias_id} value={a.alias_id}>
+                    {a.name}
+                  </option>
+                ))}
+              </select>
+              <input
+                className="pd-input xs mtt-ev-db"
+                value={etalonDbDraft}
+                placeholder={tr('база эталона (пусто — текущая)', 'reference database (empty: current)')}
+                onChange={(e) => setEtalonDbDraft(e.target.value)}
+                onBlur={(e) => saveEtalon(etalonAliasId, e.target.value)}
+              />
+            </label>
           </div>
         </section>
 
@@ -348,15 +444,17 @@ export const MttEvReportPanel: React.FC<MttEvReportPanelProps> = ({
                     </tr>
                   </thead>
                   <tbody>
-                    {periodRow(short, tr('Период', 'Period'))}
-                    {periodRow(long, tr('Длинный период', 'Long period'))}
+                    {periodRow(short, tr('Период', 'Period'), eShort)}
+                    {eShort ? periodRow(eShort, tr('Эталон · период', 'Reference · period'), null, true) : null}
+                    {periodRow(long, tr('Длинный период', 'Long period'), eLong)}
+                    {eLong ? periodRow(eLong, tr('Эталон · длинный', 'Reference · long'), null, true) : null}
                   </tbody>
                 </table>
               </div>
               <div className="mtt-ev-legend dim">
                 {tr(
-                  'EV bb/100, под ним — руки. Зеленее — лучше. Бледные клетки: меньше 3 000 рук, число ещё шумное. В отчёт фонда идут: Общая EV и Верх за период, Лейт и ITM за длинный период.',
-                  'EV bb/100 with hands below. Greener is better. Pale cells have under 3,000 hands and are still noisy. The fund sheet takes Overall and Top for the period, Late and ITM for the long period.'
+                  'EV bb/100, под ним — руки. Цвет — относительно эталона: зелёный — на уровне эталона и выше, серый — около половины эталона, красный — ниже. Бледные клетки: меньше 3 000 рук, число ещё шумное. В отчёт фонда идут: Общая EV и Верх за период, Лейт и ITM за длинный период.',
+                  'EV bb/100 with hands below. Colour is relative to the reference: green at or above it, grey around half of it, red below. Pale cells have under 3,000 hands and are still noisy. The fund sheet takes Overall and Top for the period, Late and ITM for the long period.'
                 )}
               </div>
             </section>
@@ -372,21 +470,26 @@ export const MttEvReportPanel: React.FC<MttEvReportPanelProps> = ({
                       <th className="num">{tr('Доля', 'Share')}</th>
                       <th className="num">EV bb/100</th>
                       <th className="num">bb/100</th>
+                      {eLong ? <th className="num">{tr('Эталон', 'Reference')}</th> : null}
                     </tr>
                   </thead>
                   <tbody>
-                    {long.stages.map(([key, c]) => (
+                    {long.stages.map(([key, c], si) => (
                       <tr key={key}>
                         <td>{tr(...(STAGE_NAMES[key] ?? [key, key]))}</td>
                         <td className="num">{fmtInt(c.hands)}</td>
                         <td className="num dim">{longHands > 0 ? `${((c.hands / longHands) * 100).toFixed(1)}%` : '--'}</td>
                         <td
                           className="num"
-                          style={{ background: c.hands < MIN_HANDS ? undefined : evBg(c.ev_bb_per_100) }}
+                          style={{
+                            background:
+                              c.hands < MIN_HANDS ? undefined : evBg(c.ev_bb_per_100, eLong?.stages[si]?.[1].ev_bb_per_100),
+                          }}
                         >
                           <b className={c.hands < MIN_HANDS ? 'dim' : undefined}>{fmtEv(c.ev_bb_per_100)}</b>
                         </td>
                         <td className="num dim">{fmtEv(c.bb_per_100)}</td>
+                        {eLong ? <td className="num dim">{fmtEv(eLong.stages[si]?.[1].ev_bb_per_100)}</td> : null}
                       </tr>
                     ))}
                   </tbody>

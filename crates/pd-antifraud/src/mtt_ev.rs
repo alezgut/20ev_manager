@@ -105,6 +105,9 @@ pub struct MttEvReport {
     /// Most common starting stacks seen: (room, chips, tournaments).
     pub start_stacks: Vec<(u8, i64, u64)>,
     pub eval_ms: f64,
+    /// The same report for the reference group, when requested.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub etalon: Option<Box<MttEvReport>>,
 }
 
 #[derive(Clone, Copy)]
@@ -517,5 +520,6 @@ pub fn build_mtt_ev_report_cancellable<F: Fn() -> bool + Sync>(
         tournaments_staged,
         start_stacks,
         eval_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        etalon: None,
     })
 }

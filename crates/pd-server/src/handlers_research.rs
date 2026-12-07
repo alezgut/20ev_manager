@@ -1365,6 +1365,16 @@ pub struct MttEvReportRequest {
     /// Optional database path; the active database when absent.
     #[serde(default)]
     pub db_path: Option<String>,
+    /// Reference group computed with the same parameters, usually in the etalon database.
+    #[serde(default)]
+    pub etalon: Option<MttEvEtalonSpec>,
+}
+
+#[derive(Deserialize, Clone)]
+pub struct MttEvEtalonSpec {
+    pub subject: SubjectSpec,
+    #[serde(default)]
+    pub db_path: Option<String>,
 }
 
 pub async fn mtt_ev_report(
@@ -1374,6 +1384,13 @@ pub async fn mtt_ev_report(
     let (_p, db_arc) = match req.db_path.as_deref().filter(|p| !p.trim().is_empty()) {
         Some(p) => state.db_by_path(std::path::Path::new(p))?,
         None => state.active_db()?,
+    };
+    let etalon_db = match req.etalon.as_ref() {
+        Some(e) => Some(match e.db_path.as_deref().filter(|p| !p.trim().is_empty()) {
+            Some(p) => state.db_by_path(std::path::Path::new(p))?.1,
+            None => db_arc.clone(),
+        }),
+        None => None,
     };
     let client_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let _drop_guard = CancelOnDrop(client_cancelled.clone());
@@ -1393,14 +1410,26 @@ pub async fn mtt_ev_report(
         let (subject, subject_label) = resolve_subject_global(&state_cl, &db, &req.subject)?;
         let qf = build_query_filter(req.filter.as_ref())?;
         let params = req.params.clone().unwrap_or_default();
-        Ok(build_mtt_ev_report_cancellable(
-            &db,
-            &subject,
-            subject_label,
-            &qf,
-            &params,
-            &is_aborted,
-        )?)
+        let mut report =
+            build_mtt_ev_report_cancellable(&db, &subject, subject_label, &qf, &params, &is_aborted)?;
+        drop(db);
+        if let (Some(spec), Some(edb_arc)) = (req.etalon.as_ref(), etalon_db) {
+            let edb = edb_arc
+                .read()
+                .map_err(|_| ApiError::internal("db lock poisoned"))?;
+            let (esubj, elabel) = resolve_subject_global(&state_cl, &edb, &spec.subject)?;
+            // The reference group is compared on the same periods and thresholds, without the subject's filter.
+            let ef = build_query_filter(None)?;
+            report.etalon = Some(Box::new(build_mtt_ev_report_cancellable(
+                &edb,
+                &esubj,
+                elabel,
+                &ef,
+                &params,
+                &is_aborted,
+            )?));
+        }
+        Ok(report)
     })
     .await
     .map_err(|e| ApiError::internal(format!("join error: {e}")))??;

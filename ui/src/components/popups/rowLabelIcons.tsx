@@ -84,6 +84,11 @@ const ICONS: Array<[string[], (size?: number) => React.ReactNode]> = [
 const LOOKUP = new Map<string, (size?: number) => React.ReactNode>();
 for (const [keys, render] of ICONS) for (const k of keys) LOOKUP.set(k, render);
 
+/** Whether the text is one of the row labels that has an icon. */
+export function isIconRowLabel(label: string): boolean {
+  return LOOKUP.has(norm(label));
+}
+
 /** Icon for a first-column row label, or null when the label is not a known one. */
 export function rowLabelIcon(label: string, size = 16): React.ReactNode | null {
   const render = LOOKUP.get(norm(label));

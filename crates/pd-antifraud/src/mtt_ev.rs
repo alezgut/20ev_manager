@@ -98,6 +98,10 @@ pub struct MttEvReport {
     pub periods: Vec<MttEvPeriodResult>,
     /// Hands without a stage estimate (no table stacks / no tournament id).
     pub hands_without_stage: u64,
+    /// Tournaments of the subject with a known result (imported results or tournament summaries).
+    pub tournaments_with_result: u64,
+    /// Tournaments of the subject with a stage estimate.
+    pub tournaments_staged: u64,
     /// Most common starting stacks seen: (room, chips, tournaments).
     pub start_stacks: Vec<(u8, i64, u64)>,
     pub eval_ms: f64,
@@ -105,6 +109,7 @@ pub struct MttEvReport {
 
 #[derive(Clone, Copy)]
 struct Sample {
+    pid: u64,
     ts: i64,
     room: u8,
     thash: u64,
@@ -263,6 +268,7 @@ fn collect_segment<F: Fn() -> bool>(
             let hand = hands.get(rec.hand_local_idx as usize)?;
             let (sum, n) = need.get(&rec.hand_local_idx).copied().unwrap_or((0, 0));
             Some(Sample {
+                pid: rec.player_id,
                 ts: hand.timestamp_utc,
                 room: hand.room_id,
                 thash: seg.tournament_hash(rec.hand_local_idx),
@@ -345,39 +351,88 @@ pub fn build_mtt_ev_report_cancellable<F: Fn() -> bool + Sync>(
             .collect::<Result<Vec<_>>>()
     })?;
 
-    // Group by tournament, estimate share of field left per hand.
-    let mut by_t: HashMap<(u8, u64), Vec<Sample>> = HashMap::new();
+    // Known results: imported per-player results, then tournament summaries of the same player.
+    let mut known: HashMap<(u64, u8, u64), (Option<bool>, Option<f64>)> = HashMap::new();
+    for r in db.tournament_results_for_players(&member_ids).unwrap_or_default() {
+        let frac = match (r.place, r.entries) {
+            (Some(p), Some(e)) if p > 0 && e > 0 && p <= e => Some(p as f64 / e as f64),
+            _ => None,
+        };
+        let cashed = r.prize_cents.map(|c| c > 0);
+        known.insert((r.player_id, r.room_id, r.tournament_hash), (cashed, frac));
+    }
+    let names = db.player_names_batch(&member_ids);
+    let summaries = db.get_tournament_summaries_map().unwrap_or_default();
+
+    // Group by player and tournament, estimate share of field left per hand.
+    let mut by_t: HashMap<(u64, u8, u64), Vec<Sample>> = HashMap::new();
     let mut loose: Vec<Sample> = vec![];
     for s in parts.into_iter().flatten() {
         if s.thash == 0 || s.avg_stack <= 0.0 {
             loose.push(s);
         } else {
-            by_t.entry((s.room, s.thash)).or_default().push(s);
+            by_t.entry((s.pid, s.room, s.thash)).or_default().push(s);
         }
     }
-    let mut staged: Vec<(Sample, Option<f64>)> = loose.into_iter().map(|s| (s, None)).collect();
+    let itm = params.itm_frac;
+    let late = params.late_frac.max(itm);
+    // (sample, share of field left, in the money)
+    let mut staged: Vec<(Sample, Option<f64>, bool)> =
+        loose.into_iter().map(|s| (s, None, false)).collect();
     let mut start_counts: HashMap<(u8, i64), u64> = HashMap::new();
-    for (_, mut v) in by_t {
+    let (mut tournaments_with_result, mut tournaments_staged) = (0u64, 0u64);
+    for ((pid, room, thash), mut v) in by_t {
         v.sort_by_key(|s| s.ts);
         let first = v.iter().take(3).map(|s| s.hero_stack).max().unwrap_or(0) as f64
             / pd_model::UNIT_SCALE as f64;
         if first <= 0.0 {
-            staged.extend(v.into_iter().map(|s| (s, None)));
+            staged.extend(v.into_iter().map(|s| (s, None, false)));
             continue;
         }
+        tournaments_staged += 1;
         let start = snap_start(first);
-        *start_counts.entry((v[0].room, start as i64)).or_default() += 1;
+        *start_counts.entry((room, start as i64)).or_default() += 1;
         let start_units = start * pd_model::UNIT_SCALE as f64;
         let raw: Vec<f64> = v.iter().map(|s| start_units / s.avg_stack).collect();
-        let sm = rolling_median(&raw, 9);
-        staged.extend(v.into_iter().zip(sm).map(|(s, f)| (s, Some(f))));
+        let mut sm = rolling_median(&raw, 9);
+
+        let outcome = known.get(&(pid, room, thash)).copied().or_else(|| {
+            let sum = summaries.get(&(room, thash))?;
+            let place = sum.hero_place.filter(|&p| p > 0)?;
+            let (_, name) = names.get(&pid)?;
+            if !sum.hero_name.eq_ignore_ascii_case(name) {
+                return None;
+            }
+            let frac = sum
+                .players_count
+                .filter(|&n| n >= place)
+                .map(|n| place as f64 / n as f64);
+            Some((Some(sum.hero_prize_cents.unwrap_or(0) > 0), frac))
+        });
+        let mut itm_t = itm;
+        if let Some((cashed, frac)) = outcome {
+            tournaments_with_result += 1;
+            let last = *sm.last().unwrap_or(&0.0);
+            // Anchor the estimate to the known finish: the last hand is at place / entries.
+            if let Some(fr) = frac {
+                if last > 0.0 {
+                    let k = (fr / last).clamp(1.0 / 3.0, 3.0);
+                    sm.iter_mut().for_each(|x| *x *= k);
+                }
+            }
+            let last = *sm.last().unwrap_or(&0.0);
+            itm_t = match cashed {
+                Some(true) => itm.max(frac.unwrap_or(last)),
+                Some(false) => -1.0,
+                None => itm,
+            };
+        }
+        staged.extend(v.into_iter().zip(sm).map(|(s, f)| (s, Some(f), f <= itm_t)));
     }
 
-    let hands_without_stage = staged.iter().filter(|(_, f)| f.is_none()).count() as u64;
-    let itm = params.itm_frac;
-    let late = params.late_frac.max(itm);
-    let stage_idx = |f: f64| -> usize {
-        if f <= itm {
+    let hands_without_stage = staged.iter().filter(|(_, f, _)| f.is_none()).count() as u64;
+    let stage_idx = |f: f64, in_money: bool| -> usize {
+        if in_money {
             5
         } else if f <= late.min(0.25) {
             4
@@ -404,7 +459,7 @@ pub fn build_mtt_ev_report_cancellable<F: Fn() -> bool + Sync>(
         let mut st: Vec<Acc> = (0..STAGES.len()).map(|_| Acc::default()).collect();
         let (mut first_ts, mut last_ts) = (None::<i64>, None::<i64>);
         let mut buyins: HashMap<(u8, u64), i32> = HashMap::new();
-        for (s, f) in &staged {
+        for (s, f, in_money) in &staged {
             if p.from_ts.is_some_and(|x| s.ts < x) || p.to_ts.is_some_and(|x| s.ts > x) {
                 continue;
             }
@@ -418,13 +473,13 @@ pub fn build_mtt_ev_report_cancellable<F: Fn() -> bool + Sync>(
                 top.add(s);
             }
             if let Some(f) = f {
-                if *f <= late {
+                if *f <= late || *in_money {
                     lt.add(s);
                 }
-                if *f <= itm {
+                if *in_money {
                     it.add(s);
                 }
-                st[stage_idx(*f)].add(s);
+                st[stage_idx(*f, *in_money)].add(s);
             }
         }
         let abi = (!buyins.is_empty())
@@ -458,6 +513,8 @@ pub fn build_mtt_ev_report_cancellable<F: Fn() -> bool + Sync>(
         params: Some(params.clone()),
         periods,
         hands_without_stage,
+        tournaments_with_result,
+        tournaments_staged,
         start_stacks,
         eval_ms: t0.elapsed().as_secs_f64() * 1000.0,
     })

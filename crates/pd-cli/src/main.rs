@@ -197,6 +197,13 @@ enum Commands {
         json: bool,
     },
 
+    /// Import known tournament results per player (place, entries, prize) from a simple CSV with header
+    /// `player,tournament_id,place,entries,prize_cents` (no quoted commas). Used by the MTT EV report.
+    ImportResults {
+        db: PathBuf,
+        csv: PathBuf,
+    },
+
     /// Research dump: per-hand table stacks for players (tournament stage estimation prototype). CSV to stdout.
     StageDump {
         db: PathBuf,
@@ -673,6 +680,88 @@ fn resolve_initial_db_dir(db_dir: &Path) -> Option<PathBuf> {
         }
     }
     Some(db_dir.to_path_buf())
+}
+
+fn cmd_import_results(db_path: &Path, csv_path: &Path) -> Result<()> {
+    let text = std::fs::read_to_string(csv_path)
+        .with_context(|| format!("read {}", csv_path.display()))?;
+    let text = text.trim_start_matches('\u{feff}');
+    let mut lines = text.lines();
+    let header: Vec<String> = lines
+        .next()
+        .context("empty csv")?
+        .split(',')
+        .map(|h| h.trim().to_ascii_lowercase())
+        .collect();
+    let col = |name: &str| header.iter().position(|h| h == name);
+    let (Some(c_player), Some(c_tid)) = (col("player"), col("tournament_id")) else {
+        bail!("csv header must contain player,tournament_id[,place,entries,prize_cents]");
+    };
+    let (c_place, c_entries, c_prize) = (col("place"), col("entries"), col("prize_cents"));
+
+    let mut db = Database::open_or_create(db_path)?;
+    let mut players: std::collections::HashMap<String, Option<(u64, u8)>> = Default::default();
+    let mut own_tours: std::collections::HashMap<u64, std::collections::HashSet<u64>> =
+        Default::default();
+    let mut rows = Vec::new();
+    let (mut unknown_player, mut no_hands) = (0usize, 0usize);
+    for line in lines {
+        let f: Vec<&str> = line.split(',').map(str::trim).collect();
+        let get = |i: Option<usize>| i.and_then(|i| f.get(i).copied()).filter(|v| !v.is_empty());
+        let (Some(name), Some(tid)) = (get(Some(c_player)), get(Some(c_tid))) else {
+            continue;
+        };
+        let resolved = match players.get(name) {
+            Some(v) => *v,
+            None => {
+                let v = resolve_player_subject(&db, name, None)
+                    .ok()
+                    .and_then(|(pid, _)| db.player_name(pid).map(|(room, _)| (pid, room)));
+                players.insert(name.to_string(), v.map(|(p, r)| (p, r as u8)));
+                v.map(|(p, r)| (p, r as u8))
+            }
+        };
+        let Some((pid, room)) = resolved else {
+            unknown_player += 1;
+            continue;
+        };
+        let tours = own_tours.entry(pid).or_insert_with(|| {
+            let mut set = std::collections::HashSet::new();
+            for seg in db.segments() {
+                if seg.player_csr_entry(pid).is_none() {
+                    continue;
+                }
+                if let Ok(recs) = seg.read_player_hands_ephemeral(pid) {
+                    for r in recs {
+                        set.insert(seg.tournament_hash(r.hand_local_idx));
+                    }
+                }
+            }
+            set
+        });
+        let Some((room_enum, _)) = db.player_name(pid) else { continue };
+        let hash = pd_model::compute_tournament_hash(room_enum, tid);
+        if !tours.contains(&hash) {
+            no_hands += 1;
+            continue;
+        }
+        rows.push(pd_storage::TournamentResultRecord {
+            player_id: pid,
+            room_id: room,
+            tournament_hash: hash,
+            tournament_id: tid.to_string(),
+            place: get(c_place).and_then(|v| v.parse().ok()),
+            entries: get(c_entries).and_then(|v| v.parse().ok()),
+            prize_cents: get(c_prize)
+                .and_then(|v| v.parse::<f64>().ok())
+                .map(|v| v.round() as i64),
+        });
+    }
+    let n = db.upsert_tournament_results(&rows)?;
+    println!(
+        "imported {n} results; skipped: {unknown_player} rows with unknown player, {no_hands} tournaments without the player's hands"
+    );
+    Ok(())
 }
 
 fn cmd_stage_dump(db_path: &Path, players: &str) -> Result<()> {
@@ -1530,6 +1619,7 @@ async fn main() -> Result<()> {
         }
 
         Commands::StageDump { db, players } => cmd_stage_dump(&db, &players),
+        Commands::ImportResults { db, csv } => cmd_import_results(&db, &csv),
 
         Commands::Hands {
             db,

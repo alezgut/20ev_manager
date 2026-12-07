@@ -246,6 +246,19 @@ pub struct TournamentSummaryRecord {
     pub updated_at: i64,
 }
 
+/// A player's known result in one tournament (finishing place, entries, prize), e.g. imported from the CRM.
+/// Unlike `tournament_summaries` (one row per tournament), several players of one database can share a tournament.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+pub struct TournamentResultRecord {
+    pub player_id: u64,
+    pub room_id: u8,
+    pub tournament_hash: u64,
+    pub tournament_id: String,
+    pub place: Option<u32>,
+    pub entries: Option<u32>,
+    pub prize_cents: Option<i64>,
+}
+
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct PopupRecord {
     pub popup_id: i64,
@@ -2021,6 +2034,95 @@ impl MetaStore {
         let mut out = Vec::new();
         for row in rows {
             out.push(row?);
+        }
+        Ok(out)
+    }
+
+    fn has_tournament_results_table(conn: &Connection) -> Result<bool> {
+        Ok(conn
+            .query_row(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tournament_results'",
+                [],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .is_some())
+    }
+
+    /// Insert or replace per-player tournament results; creates the table on first use.
+    pub fn upsert_tournament_results(&self, rows: &[TournamentResultRecord]) -> Result<usize> {
+        let conn = self.conn();
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS tournament_results (
+                 player_id       INTEGER NOT NULL,
+                 room_id         INTEGER NOT NULL,
+                 tournament_hash INTEGER NOT NULL,
+                 tournament_id   TEXT NOT NULL DEFAULT '',
+                 place           INTEGER,
+                 entries         INTEGER,
+                 prize_cents     INTEGER,
+                 updated_at      INTEGER NOT NULL,
+                 PRIMARY KEY (player_id, room_id, tournament_hash)
+             );",
+        )?;
+        let now = now_unix_secs();
+        let tx = conn.unchecked_transaction()?;
+        let mut count = 0usize;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR REPLACE INTO tournament_results
+                     (player_id, room_id, tournament_hash, tournament_id, place, entries, prize_cents, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )?;
+            for r in rows {
+                if r.tournament_hash == 0 {
+                    continue;
+                }
+                count += stmt.execute(params![
+                    r.player_id as i64,
+                    r.room_id as i64,
+                    r.tournament_hash as i64,
+                    r.tournament_id,
+                    r.place.map(|v| v as i64),
+                    r.entries.map(|v| v as i64),
+                    r.prize_cents,
+                    now,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(count)
+    }
+
+    /// Known results of the given players (empty when the table does not exist yet).
+    pub fn tournament_results_for_players(
+        &self,
+        player_ids: &[u64],
+    ) -> Result<Vec<TournamentResultRecord>> {
+        let conn = self.conn();
+        if player_ids.is_empty() || !Self::has_tournament_results_table(&conn)? {
+            return Ok(Vec::new());
+        }
+        let mut stmt = conn.prepare(
+            "SELECT player_id, room_id, tournament_hash, tournament_id, place, entries, prize_cents
+             FROM tournament_results WHERE player_id = ?1",
+        )?;
+        let mut out = Vec::new();
+        for &pid in player_ids {
+            let rows = stmt.query_map(params![pid as i64], |r| {
+                Ok(TournamentResultRecord {
+                    player_id: r.get::<_, i64>(0)? as u64,
+                    room_id: r.get::<_, i64>(1)? as u8,
+                    tournament_hash: r.get::<_, i64>(2)? as u64,
+                    tournament_id: r.get(3)?,
+                    place: r.get::<_, Option<i64>>(4)?.map(|v| v.max(0) as u32),
+                    entries: r.get::<_, Option<i64>>(5)?.map(|v| v.max(0) as u32),
+                    prize_cents: r.get(6)?,
+                })
+            })?;
+            for row in rows {
+                out.push(row?);
+            }
         }
         Ok(out)
     }

@@ -33,7 +33,8 @@ pub use meta::{
     BulochkaUploadRecord, CohortRecord, HandBookmarkFolderRecord, HandBookmarkRecord,
     LegacyStudyDbPayload, MetaStore, PlayerInfo, PlayerMarkRecord, PlayerSummaryDelta,
     PlayerSummaryPage, PlayerSummaryQuery, PlayerSummaryRecord, PlayerSummaryRow, PopupRecord,
-    QuarantineRecord, ResearchRunRecord, TournamentSummaryRecord, UploadRecord,
+    QuarantineRecord, ResearchRunRecord, TournamentResultRecord, TournamentSummaryRecord,
+    UploadRecord,
 };
 pub use segment::{
     read_segment_header, segment_dir_name, EventBlockEntry, PlayerBlockEntry, SegmentReader,
@@ -4734,6 +4735,18 @@ impl Database {
         &self,
     ) -> Result<HashMap<(u8, u64), TournamentSummaryRecord>> {
         self.meta.get_tournament_summaries_map()
+    }
+
+    pub fn upsert_tournament_results(&mut self, rows: &[TournamentResultRecord]) -> Result<usize> {
+        self.require_writable()?;
+        self.meta.upsert_tournament_results(rows)
+    }
+
+    pub fn tournament_results_for_players(
+        &self,
+        player_ids: &[u64],
+    ) -> Result<Vec<TournamentResultRecord>> {
+        self.meta.tournament_results_for_players(player_ids)
     }
 
     // -------------------------------------------------------------------------

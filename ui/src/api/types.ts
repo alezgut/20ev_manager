@@ -2987,6 +2987,8 @@ export interface MttEvReport {
   params: MttEvParams | null;
   periods: MttEvPeriodResult[];
   hands_without_stage: number;
+  tournaments_with_result: number;
+  tournaments_staged: number;
   start_stacks: [number, number, number][];
   eval_ms: number;
 }

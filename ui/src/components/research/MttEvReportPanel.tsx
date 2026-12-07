@@ -397,6 +397,12 @@ export const MttEvReportPanel: React.FC<MttEvReportPanelProps> = ({
                   'Стадия оценивается по рукам: доля оставшегося поля ≈ стартовый стек / средний стек за столом. Поэтому румы с разными структурами сравнимы.',
                   'Stage is estimated from the hands: share of field left ≈ starting stack / average table stack, so rooms with different structures are comparable.'
                 )}
+                {data && data.tournaments_staged > 0
+                  ? tr(
+                      ` Результат известен у ${fmtInt(data.tournaments_with_result)} из ${fmtInt(data.tournaments_staged)} турниров: по ним стадия подогнана к месту, а ITM взят по факту попадания в деньги.`,
+                      ` Result known for ${fmtInt(data.tournaments_with_result)} of ${fmtInt(data.tournaments_staged)} tournaments: their stage is anchored to the finish and ITM follows the actual cash.`
+                    )
+                  : ''}
                 {data && data.hands_without_stage > 0
                   ? tr(
                       ` Без стадии: ${fmtInt(data.hands_without_stage)} рук.`,

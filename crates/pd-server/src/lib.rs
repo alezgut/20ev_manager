@@ -751,6 +751,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/hud/players", post(handlers_hud::hud_players))
         .route("/hud/player-detail", post(handlers_hud::hud_player_detail))
+        .route("/hud/subject-card", post(handlers_hud::hud_subject_card))
         // GTO preflop templates (.fbrange2) and deviation reports
         .route(
             "/gto/templates",

@@ -1591,6 +1591,7 @@ fn convert_cell_dto(
                 TextCellKind::CashWinRate => ("stat", Some("BB_PER_100".to_string())),
                 TextCellKind::Nickname => ("text", None),
                 TextCellKind::Plain => ("text", None),
+                TextCellKind::HudCard => ("hud_card", None),
             };
             PopupCellDto {
                 cell_id,

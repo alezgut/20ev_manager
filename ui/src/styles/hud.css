@@ -141,6 +141,15 @@
 }
 /* The card slightly overlaps the capsule: any gap is outside the live overlay's window region,
    so the mouse would fall through to the table there and the card would collapse on the way. */
+/* In a popup cell (coach popup's HUD block): laid out in place, as wide as the cell. */
+.hud-card.is-embedded {
+  position: relative;
+  z-index: auto;
+  width: 100%;
+  min-width: 20.5em;
+  cursor: default;
+}
+.hud-card.is-embedded.is-empty { color: #8b8f98; font-weight: 500; }
 .hud-card.is-below { top: calc(100% - 2px); }
 .hud-card.is-above { bottom: calc(100% - 2px); }
 .hud-card.is-center { left: 50%; transform: translateX(-50%); }

@@ -960,6 +960,13 @@ export const api = {
       signal,
     }),
 
+  /** The table HUD card for a popup subject (player or alias) on the popup's database. */
+  hudSubjectCard: (subject: SubjectSpec, dbPath: string | null, signal?: AbortSignal) =>
+    requestJson<{ stats: HudSeatStats | null; detail: HudPlayerDetail | null }>('/api/hud/subject-card', {
+      method: 'POST',
+      body: JSON.stringify({ subject, db_path: dbPath }),
+      signal,
+    }),
   hudPlayerDetail: (playerId: number, signal?: AbortSignal, activeDb = false) =>
     requestJson<HudPlayerDetail>('/api/hud/player-detail', {
       method: 'POST',

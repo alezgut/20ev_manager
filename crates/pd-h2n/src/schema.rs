@@ -584,6 +584,9 @@ pub enum TextCellKind {
     Plain,
     Nickname,
     CashWinRate,
+    /// The table HUD card (type, bb/100, 12 stats, showdown bar) for the popup's subject,
+    /// drawn over the cell's whole span; the text is unused.
+    HudCard,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

@@ -579,7 +579,7 @@ pub struct HudTableRequest {
     pub room: Option<String>,
 }
 
-#[derive(Debug, Serialize, Default)]
+#[derive(Clone, Debug, Serialize, Default)]
 pub struct HudSeatStats {
     pub hands: u64,
     pub vpip: Option<f64>,
@@ -1287,9 +1287,168 @@ pub struct HudDetailResponse {
     pub gto: Vec<crate::gto_preflop::GroupSummary>,
 }
 
+/// Hover-card stats for any stat-engine subject; `pid` (0 for an alias) labels the response and
+/// keys the GTO comparison, which runs only for a single player.
+fn detail_for(
+    db: &pd_storage::Database,
+    registry: &pd_stats::StatRegistry,
+    subject: &pd_stats::Subject,
+    pid: u64,
+    gto_template: Option<&crate::gto_preflop::GtoTemplate>,
+) -> ApiResult<HudDetailResponse> {
+    let res = pd_stats::StatEngine::compute(
+        db,
+        registry,
+        subject,
+        &pd_stats::QueryFilter::default(),
+        &HUD_DETAIL_STATS,
+    )?;
+    let get = |id: &str| {
+        res.get(id)
+            .map(|r| HudDetailStat { pct: r.pct, opps: r.opps })
+            .unwrap_or_default()
+    };
+    Ok(HudDetailResponse {
+        player_id: pid,
+        fold_to_3bet: get(HUD_DETAIL_STATS[0]),
+        cbet: get(HUD_DETAIL_STATS[1]),
+        fold_to_cbet: get(HUD_DETAIL_STATS[2]),
+        steal: get(HUD_DETAIL_STATS[3]),
+        check_raise: get(HUD_DETAIL_STATS[4]),
+        donk: get(HUD_DETAIL_STATS[5]),
+        four_bet: get(HUD_DETAIL_STATS[6]),
+        btn_steal: get(HUD_DETAIL_STATS[7]),
+        bb_fold_vs_btn: get(HUD_DETAIL_STATS[8]),
+        bb_3bet_vs_btn: get(HUD_DETAIL_STATS[9]),
+        gto: match (gto_template, pid) {
+            (Some(t), p) if p != 0 => crate::gto_preflop::player_groups_cached(db, t, p),
+            _ => Vec::new(),
+        },
+    })
+}
+
+// ---------------------------------------------------------------------------------------------
+// The same card inside a popup (block «HUD» of the coach popup): for the popup's subject, a
+// player or an alias, on the database the popup is evaluated on.
+// ---------------------------------------------------------------------------------------------
+
+#[derive(Debug, Deserialize)]
+pub struct HudSubjectCardRequest {
+    pub subject: crate::dto::SubjectSpec,
+    /// Popup's database; `None`: the active one.
+    #[serde(default)]
+    pub db_path: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct HudSubjectCardResponse {
+    pub stats: Option<HudSeatStats>,
+    pub detail: Option<HudDetailResponse>,
+}
+
+fn subject_card_cache() -> &'static Mutex<HashMap<String, (std::time::Instant, HudSubjectCardResponse)>> {
+    static C: OnceLock<Mutex<HashMap<String, (std::time::Instant, HudSubjectCardResponse)>>> =
+        OnceLock::new();
+    C.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub async fn hud_subject_card(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<HudSubjectCardRequest>,
+) -> ApiResult<Json<HudSubjectCardResponse>> {
+    let (db_key, db) = hud_db_for(&state, req.db_path.as_deref(), true)?;
+    let key = format!(
+        "{}|{}",
+        db_key.display(),
+        serde_json::to_string(&req.subject).unwrap_or_default()
+    );
+    if let Ok(cache) = subject_card_cache().lock() {
+        if let Some((at, resp)) = cache.get(&key) {
+            if at.elapsed().as_secs() < HUD_DETAIL_TTL_SECS {
+                return Ok(Json(resp.clone()));
+            }
+        }
+    }
+    let registry = state.default_registry.clone();
+    let gto_template = crate::gto_preflop::active_template(&state);
+    let st = state.clone();
+    let spec = req.subject;
+    let resp = tokio::task::spawn_blocking(move || -> ApiResult<HudSubjectCardResponse> {
+        let db = db
+            .read()
+            .map_err(|_| ApiError::internal("database lock poisoned"))?;
+        let (subject, _) = crate::dto::resolve_subject_global(&st, &db, &spec)?;
+        let pids: Vec<u64> = match &subject {
+            pd_stats::Subject::SinglePlayer(p) => vec![*p],
+            pd_stats::Subject::Alias { members, .. } => members.iter().map(|m| m.player_id).collect(),
+            _ => return Ok(HudSubjectCardResponse { stats: None, detail: None }),
+        };
+        // Headline numbers: the players' summary rows added up (as on the table HUD).
+        let mut sum = PlayerSummaryRecord {
+            player_id: if pids.len() == 1 { pids[0] } else { 0 },
+            ..Default::default()
+        };
+        for &p in &pids {
+            if let Some(r) = db.get_player_summary(p).ok().flatten() {
+                sum.hands += r.hands;
+                sum.vpip_opps += r.vpip_opps;
+                sum.vpip_count += r.vpip_count;
+                sum.pfr_count += r.pfr_count;
+                sum.three_bet_opps += r.three_bet_opps;
+                sum.three_bet_count += r.three_bet_count;
+                sum.saw_flop_count += r.saw_flop_count;
+                sum.wtsd_count += r.wtsd_count;
+                sum.wwsf_count += r.wwsf_count;
+                sum.won_sd_count += r.won_sd_count;
+                sum.net_bb_sum += r.net_bb_sum;
+                sum.ev_bb_sum += r.ev_bb_sum;
+            }
+        }
+        if sum.hands == 0 {
+            return Ok(HudSubjectCardResponse { stats: None, detail: None });
+        }
+        // AFQ through the stat engine, so the player type uses it for an alias as well.
+        let afq = pd_stats::StatEngine::compute(
+            &db,
+            &registry,
+            &subject,
+            &pd_stats::QueryFilter::default(),
+            &["AFQ"],
+        )
+        .ok()
+        .and_then(|res| res.get("AFQ").and_then(|r| r.pct.map(|p| (p, r.opps))));
+        let mut stats = HudSeatStats::from_summary(&sum);
+        stats.afq = afq.map(|a| a.0);
+        stats.archetype = classify_archetype(ArchetypeInput {
+            hands: sum.hands,
+            vpip: stats.vpip,
+            pfr: stats.pfr,
+            three_bet: stats.three_bet,
+            wtsd: stats.wtsd,
+            saw_flop: sum.saw_flop_count,
+            afq,
+        });
+        let pid = if pids.len() == 1 { pids[0] } else { 0 };
+        let detail = detail_for(&db, &registry, &subject, pid, gto_template.as_deref())?;
+        Ok(HudSubjectCardResponse { stats: Some(stats), detail: Some(detail) })
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("hud subject card task: {e}")))??;
+    if let Ok(mut cache) = subject_card_cache().lock() {
+        if cache.len() > 128 {
+            cache.retain(|_, (at, _)| at.elapsed().as_secs() < HUD_DETAIL_TTL_SECS);
+        }
+        cache.insert(key, (std::time::Instant::now(), resp.clone()));
+    }
+    Ok(Json(resp))
+}
+
 /// Drops cached hover cards (the GTO template changed).
 pub fn clear_hud_detail_cache() {
     if let Ok(mut c) = hud_detail_cache().lock() {
+        c.clear();
+    }
+    if let Ok(mut c) = subject_card_cache().lock() {
         c.clear();
     }
 }
@@ -1322,35 +1481,7 @@ pub async fn hud_player_detail(
         let db = db
             .read()
             .map_err(|_| ApiError::internal("database lock poisoned"))?;
-        let res = pd_stats::StatEngine::compute(
-            &db,
-            &registry,
-            &pd_stats::Subject::player(pid),
-            &pd_stats::QueryFilter::default(),
-            &HUD_DETAIL_STATS,
-        )?;
-        let get = |id: &str| {
-            res.get(id)
-                .map(|r| HudDetailStat { pct: r.pct, opps: r.opps })
-                .unwrap_or_default()
-        };
-        Ok(HudDetailResponse {
-            player_id: pid,
-            fold_to_3bet: get(HUD_DETAIL_STATS[0]),
-            cbet: get(HUD_DETAIL_STATS[1]),
-            fold_to_cbet: get(HUD_DETAIL_STATS[2]),
-            steal: get(HUD_DETAIL_STATS[3]),
-            check_raise: get(HUD_DETAIL_STATS[4]),
-            donk: get(HUD_DETAIL_STATS[5]),
-            four_bet: get(HUD_DETAIL_STATS[6]),
-            btn_steal: get(HUD_DETAIL_STATS[7]),
-            bb_fold_vs_btn: get(HUD_DETAIL_STATS[8]),
-            bb_3bet_vs_btn: get(HUD_DETAIL_STATS[9]),
-            gto: gto_template
-                .as_deref()
-                .map(|t| crate::gto_preflop::player_groups_cached(&db, t, pid))
-                .unwrap_or_default(),
-        })
+        detail_for(&db, &registry, &pd_stats::Subject::player(pid), pid, gto_template.as_deref())
     })
     .await
     .map_err(|e| ApiError::internal(format!("hud detail task: {e}")))??;

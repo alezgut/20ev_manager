@@ -56,6 +56,7 @@ import {
 import { EtalonBuilderModal } from '../components/popups/EtalonBuilderModal';
 import { PopupConflictModal } from '../components/popups/PopupConflictModal';
 import { PopupSubjectHeader } from '../components/popups/PopupSubjectHeader';
+import { HudSubjectCard } from '../components/hud/HudStatPanel';
 import { PopupEditor, type PopupTemplateKind } from '../components/popups/PopupEditor';
 import { useI18n } from '../i18n';
 import { StatBuilderView } from './StatBuilderView';
@@ -360,7 +361,8 @@ function isNonEmptyCell(cell: PopupCellLayout): boolean {
     cell.kind === 'badge' ||
     cell.kind === 'diagram_preflop' ||
     cell.kind === 'diagram_postflop' ||
-    cell.kind === 'notes'
+    cell.kind === 'notes' ||
+    cell.kind === 'hud_card'
   ) {
     return true;
   }
@@ -1240,6 +1242,10 @@ interface PopupSheetGridProps {
   onCellMouseEnter: (e: React.MouseEvent<HTMLDivElement>, cell: PopupCellLayout, ev: EvaluatedCellDto) => void;
   onCellMouseMove: (e: React.MouseEvent<HTMLDivElement>) => void;
   onCellMouseLeave: () => void;
+  /** Popup subject and database, for cells that load their own data (HUD card). */
+  subject?: SubjectSpec | null;
+  dbPath?: string | null;
+  refreshKey?: string;
 }
 
 /**
@@ -1262,6 +1268,9 @@ const PopupSheetGrid = React.memo<PopupSheetGridProps>(
     onCellMouseEnter,
     onCellMouseMove,
     onCellMouseLeave,
+    subject = null,
+    dbPath = null,
+    refreshKey,
   }) => {
     const { tr } = useI18n();
     // Coach target captions sit right under their stat: map caption cell → corridor of that stat.
@@ -1343,6 +1352,7 @@ const PopupSheetGrid = React.memo<PopupSheetGridProps>(
           const isEmptyFiller =
             !statLike &&
             !displayLabel &&
+            cell.kind !== 'hud_card' &&
             cell.kind !== 'badge' &&
             cell.kind !== 'diagram_preflop' &&
             cell.kind !== 'diagram_postflop';
@@ -1448,6 +1458,12 @@ const PopupSheetGrid = React.memo<PopupSheetGridProps>(
                     </span>
                   );
                 })()
+              ) : cell.kind === 'hud_card' ? (
+                subject ? (
+                  <div className="pop-hud-card">
+                    <HudSubjectCard subject={subject} dbPath={dbPath} refreshKey={refreshKey} />
+                  </div>
+                ) : null
               ) : cell.kind === 'badge' ? (
                 isH2nNative ? (
                   <span className="pop-cell-text pop-h2n-badge">{displayLabel || '★'}</span>
@@ -3739,6 +3755,9 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
                                 showSamples={showSamples}
                                 inspectedCellId={inspected?.cellId ?? null}
                                 popupIdsSet={popupIdsSet}
+                                subject={subject}
+                                dbPath={evalDbPath}
+                                refreshKey={`${dbKey}|${subjectsRev}`}
                                 onActivateCell={handleActivateCell}
                                 onCellMouseEnter={handleCellMouseEnter}
                                 onCellMouseMove={handleCellMouseMove}
@@ -3759,6 +3778,9 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
                           showSamples={showSamples}
                           inspectedCellId={inspected?.cellId ?? null}
                           popupIdsSet={popupIdsSet}
+                          subject={subject}
+                          dbPath={evalDbPath}
+                          refreshKey={`${dbKey}|${subjectsRev}`}
                           onActivateCell={handleActivateCell}
                           onCellMouseEnter={handleCellMouseEnter}
                           onCellMouseMove={handleCellMouseMove}

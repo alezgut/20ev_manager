@@ -20,6 +20,7 @@ import {
   type LucideIcon,
 } from 'lucide-react';
 import { api } from '../../api/client';
+import type { SubjectSpec } from '../../api/types';
 import type { GtoGroupSummary, HudArchetype, HudDetailStat, HudLineHint, HudPlayerDetail, HudSeatStats, PlayerNote } from '../../api/client';
 import { GTO_GROUP_RU, GTO_STYLE } from '../../utils/gtoStyle';
 import { NOTE_COLORS, noteColorCss, noteKey, savePlayerNote, usePlayerNotes } from './playerNotes';
@@ -384,6 +385,7 @@ function HudCard({
   note,
   name,
   pnote,
+  embedded = false,
 }: {
   stats: HudSeatStats;
   detail: HudPlayerDetail | null;
@@ -391,6 +393,8 @@ function HudCard({
   note?: string;
   name?: string;
   pnote?: PlayerNote;
+  /** Laid out in place (a popup cell), not floating next to a table panel. */
+  embedded?: boolean;
 }) {
   const arch = stats.archetype ? ARCHETYPES[stats.archetype] : undefined;
   const ArchIcon = arch?.icon;
@@ -409,7 +413,7 @@ function HudCard({
   return (
     // data-hud-*: on the live overlay the card is its own clip rectangle (see HudOverlay).
     <span
-      className={`hud-card is-${placement.vertical} is-${placement.align}`}
+      className={embedded ? 'hud-card is-embedded' : `hud-card is-${placement.vertical} is-${placement.align}`}
       data-hud-hit=""
       data-hud-more=""
     >
@@ -533,6 +537,51 @@ function GtoCardRow({ groups }: { groups: GtoGroupSummary[] }) {
         );
       })}
     </span>
+  );
+}
+
+/** The table HUD card for a popup's subject (player or alias), drawn in place in a popup cell. */
+export function HudSubjectCard({
+  subject,
+  dbPath,
+  refreshKey,
+}: {
+  subject: SubjectSpec;
+  dbPath: string | null;
+  refreshKey?: string | number;
+}) {
+  const [data, setData] = useState<{ stats: HudSeatStats | null; detail: HudPlayerDetail | null } | null>(null);
+  const [failed, setFailed] = useState(false);
+  const subjectKey = JSON.stringify(subject);
+  useEffect(() => {
+    const ac = new AbortController();
+    setFailed(false);
+    api
+      .hudSubjectCard(subject, dbPath, ac.signal)
+      .then((r) => {
+        if (!ac.signal.aborted) setData(r);
+      })
+      .catch(() => {
+        if (!ac.signal.aborted) setFailed(true);
+      });
+    return () => ac.abort();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [subjectKey, dbPath, refreshKey]);
+  if (!data?.stats) {
+    return (
+      <span className="hud-card is-embedded is-empty">
+        {failed ? 'HUD: ошибка загрузки' : data ? 'HUD: нет рук' : 'HUD…'}
+      </span>
+    );
+  }
+  return (
+    <HudCard
+      stats={data.stats}
+      detail={data.detail}
+      placement={{ vertical: 'below', align: 'center' }}
+      note=""
+      embedded
+    />
   );
 }
 

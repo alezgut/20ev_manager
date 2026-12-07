@@ -639,7 +639,8 @@ export type PopupCellKind =
   | 'diagram_postflop'
   | 'hands_counter'
   | 'system'
-  | 'notes';
+  | 'notes'
+  | 'hud_card';
 
 export interface PopupPanelMeta {
   panel_idx: number;
@@ -708,7 +709,7 @@ export interface PopupDetailDto {
 
 export type RawCellKind =
   | { kind: 'empty' }
-  | { kind: 'text'; text: string; text_kind?: 'plain' | 'nickname' | 'cash_win_rate' }
+  | { kind: 'text'; text: string; text_kind?: 'plain' | 'nickname' | 'cash_win_rate' | 'hud_card' }
   | {
       kind: 'bound_stat';
       stat_key: string;

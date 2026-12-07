@@ -10,6 +10,7 @@ import {
   Mountain,
   Phone,
   PhoneCall,
+  Pin,
   Rat,
   Route,
   Shield,
@@ -379,7 +380,9 @@ function HudCard({
   note,
   name,
   pnote,
+  pinned = false,
 }: {
+  pinned?: boolean;
   stats: HudSeatStats;
   detail: HudPlayerDetail | null;
   placement: HudCardPlacement;
@@ -404,9 +407,9 @@ function HudCard({
   return (
     // data-hud-*: on the live overlay the card is its own clip rectangle (see HudOverlay).
     <span
-      className={`hud-card is-${placement.vertical} is-${placement.align}`}
+      className={`hud-card is-${placement.vertical} is-${placement.align}${pinned ? ' is-pinned' : ''}`}
       data-hud-hit=""
-      data-hud-more=""
+      data-hud-more={pinned ? undefined : ''}
     >
       <span className="hud-card-head">
         {ArchIcon ? <ArchIcon className="hud-arch" strokeWidth={2.4} /> : null}
@@ -487,6 +490,7 @@ function HudCard({
         <span className="hud-card-hands">
           {fmtHudHands(stats.hands)} <small>рук</small>
         </span>
+        {pinned ? <Pin className="hud-card-pin" strokeWidth={2.4} aria-label="закреплено" /> : null}
         <span className="hud-card-hint">{note ?? 'клик — попап'}</span>
       </span>
       {open === 'hints' && hints ? (
@@ -534,6 +538,7 @@ function GtoCardRow({ groups }: { groups: GtoGroupSummary[] }) {
 export function HudStatPanelBody({
   stats,
   expanded,
+  pinned = false,
   playerId,
   placement = { vertical: 'below', align: 'center' },
   note,
@@ -548,6 +553,8 @@ export function HudStatPanelBody({
   note?: string;
   /** Nickname for the player note (colour tag + text); omit for incognito seats. */
   name?: string | null;
+  /** Card pinned open (stays after the mouse leaves; kept in the overlay's clip region). */
+  pinned?: boolean;
 }) {
   const detail = useHudDetail(playerId, expanded && !!stats);
   const notes = usePlayerNotes();
@@ -583,7 +590,15 @@ export function HudStatPanelBody({
         <span className="hud-n">{fmtHudHands(st.hands)}</span>
       </span>
       {expanded && (
-        <HudCard stats={st} detail={detail} placement={placement} note={note} name={key || undefined} pnote={pnote} />
+        <HudCard
+          stats={st}
+          detail={detail}
+          placement={placement}
+          note={note}
+          name={key || undefined}
+          pnote={pnote}
+          pinned={pinned}
+        />
       )}
     </>
   );

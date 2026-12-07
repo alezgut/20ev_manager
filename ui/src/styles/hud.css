@@ -149,6 +149,10 @@
 .hud-card.is-center { left: 50%; transform: translateX(-50%); }
 .hud-card.is-left { left: 0; }
 .hud-card.is-right { right: 0; }
+/* Pinned by a click on the capsule: stays open, accent edge. */
+.hud-card.is-pinned { border-color: #6b7280; box-shadow: 0 0 0 1px #6b7280; }
+.hud-card-pin { width: 1.05em; height: 1.05em; color: #a3a7af; margin-left: auto; }
+.hud-card-pin + .hud-card-hint { margin-left: 0.4em; }
 
 .hud-card-head {
   display: flex;

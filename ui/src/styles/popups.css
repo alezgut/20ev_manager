@@ -817,6 +817,18 @@
 .pop-cell.align-right { justify-content: flex-end; text-align: right; }
 .pop-cell.align-center { justify-content: center; text-align: center; }
 
+.pop-cell-icon {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 100%;
+  opacity: 0.85;
+}
+
+.pop-cell.row-icon-cell {
+  justify-content: center;
+}
+
 .pop-cell-text {
   overflow: hidden;
   text-overflow: ellipsis;
@@ -3382,6 +3394,35 @@
   color: #8d948d;
   font-size: 12px;
   white-space: nowrap;
+}
+
+.pop-subject-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  align-self: center;
+  padding: 1px 4px;
+  margin: 0 0 0 -4px;
+  border: 0;
+  border-radius: 3px;
+  background: none;
+  font: inherit;
+  font-size: 12px;
+  cursor: pointer;
+}
+
+.pop-subject-toggle:hover {
+  color: #d4d4d4;
+  background: #383c38;
+}
+
+.pop-subject-chevron {
+  transition: transform 0.15s ease;
+  transform: rotate(-90deg);
+}
+
+.pop-subject-toggle.open .pop-subject-chevron {
+  transform: none;
 }
 
 .pop-subject-facts {

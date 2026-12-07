@@ -56,6 +56,7 @@ import {
 import { EtalonBuilderModal } from '../components/popups/EtalonBuilderModal';
 import { PopupConflictModal } from '../components/popups/PopupConflictModal';
 import { PopupSubjectHeader } from '../components/popups/PopupSubjectHeader';
+import { rowLabelIcon, rowLabelTitle } from '../components/popups/rowLabelIcons';
 import { PopupEditor, type PopupTemplateKind } from '../components/popups/PopupEditor';
 import { useI18n } from '../i18n';
 import { StatBuilderView } from './StatBuilderView';
@@ -1263,7 +1264,7 @@ const PopupSheetGrid = React.memo<PopupSheetGridProps>(
     onCellMouseMove,
     onCellMouseLeave,
   }) => {
-    const { tr } = useI18n();
+    const { lang, tr } = useI18n();
     // Coach target captions sit right under their stat: map caption cell → corridor of that stat.
     const etalonCaptions = useMemo(() => {
       const out = new Map<string, string>();
@@ -1383,9 +1384,16 @@ const PopupSheetGrid = React.memo<PopupSheetGridProps>(
             cell.assigned_popup_id != null && popupIdsSet.has(cell.assigned_popup_id);
           const isClickable = canInspect || hasAssignedPopup;
 
+          // First-column row labels (SD, PF, F, BB vs STL…) are drawn as monochrome icons.
+          const rowIcon =
+            !statLike && cell.kind === 'text' && relCol === 0 && relRow > 0 && displayLabel && !etalonCaption
+              ? rowLabelIcon(displayLabel, 17)
+              : null;
+
           const cls = [
             'pop-cell',
             alignCls,
+            rowIcon ? 'row-icon-cell' : '',
             statLike
               ? 'stat-cell'
               : cell.kind === 'empty' || isEmptyFiller
@@ -1408,7 +1416,9 @@ const PopupSheetGrid = React.memo<PopupSheetGridProps>(
               style={customStyle}
               role={isClickable ? 'button' : undefined}
               tabIndex={isClickable ? 0 : undefined}
-              title={!statLike && displayLabel ? displayLabel : undefined}
+              title={
+                rowIcon ? rowLabelTitle(displayLabel, lang) : !statLike && displayLabel ? displayLabel : undefined
+              }
               onClick={
                 isClickable
                   ? () => onActivateCell(cell, resolvedStatId, canInspect, hasAssignedPopup)
@@ -1461,7 +1471,13 @@ const PopupSheetGrid = React.memo<PopupSheetGridProps>(
                   {cell.kind === 'diagram_preflop' ? '13×13' : tr('Постфлоп', 'Postflop')}
                 </span>
               ) : (
-                <span className="pop-cell-text">{etalonCaption ?? displayLabel}</span>
+                rowIcon ? (
+                  <span className="pop-cell-icon" aria-label={displayLabel}>
+                    {rowIcon}
+                  </span>
+                ) : (
+                  <span className="pop-cell-text">{etalonCaption ?? displayLabel}</span>
+                )
               )}
             </div>
           );

@@ -3,6 +3,10 @@ import { api } from '../../api/client';
 import type { SubjectInfoResponse, SubjectSpec } from '../../api/types';
 import { useI18n } from '../../i18n';
 import { fmtInt } from '../../utils/format';
+import { getUiPref, setUiPref } from '../../utils/uiPrefs';
+import { ChevronDown } from 'lucide-react';
+
+const NICKS_OPEN_PREF = 'popups.subjectNicksOpen';
 
 function fmtDate(ts: number | null): string {
   if (ts == null || ts <= 0) return '';
@@ -44,6 +48,12 @@ export const PopupSubjectHeader: React.FC<{
 }> = ({ subject, dbPath = null, refreshKey }) => {
   const { tr } = useI18n();
   const [info, setInfo] = useState<SubjectInfoResponse | null>(null);
+  const [nicksOpen, setNicksOpen] = useState<boolean>(() => getUiPref<boolean>(NICKS_OPEN_PREF, true));
+  const toggleNicks = () => {
+    const next = !nicksOpen;
+    setNicksOpen(next);
+    setUiPref(NICKS_OPEN_PREF, next);
+  };
   const subjectKey = JSON.stringify(subject);
   const relevant = subject.kind === 'player' || subject.kind === 'alias';
 
@@ -84,9 +94,16 @@ export const PopupSubjectHeader: React.FC<{
         {single ? (
           <span className="pop-subject-room">{roomName(single.room)}</span>
         ) : (
-          <span className="pop-subject-room">
+          <button
+            type="button"
+            className={`pop-subject-room pop-subject-toggle${nicksOpen ? ' open' : ''}`}
+            onClick={toggleNicks}
+            aria-expanded={nicksOpen}
+            title={nicksOpen ? tr('Скрыть список ников', 'Hide nick list') : tr('Показать список ников', 'Show nick list')}
+          >
             {tr('алиас', 'alias')} · {info.members.length} {tr('ников', 'nicks')}
-          </span>
+            <ChevronDown className="pop-subject-chevron" size={13} strokeWidth={2.4} aria-hidden />
+          </button>
         )}
         <span className="pop-subject-facts">
           {facts.map(([v, l]) => (
@@ -101,7 +118,7 @@ export const PopupSubjectHeader: React.FC<{
           ) : null}
         </span>
       </div>
-      {!single && info.members.length > 0 ? (
+      {!single && nicksOpen && info.members.length > 0 ? (
         <ul className="pop-subject-nicks">
           {info.members.map((m) => (
             <li

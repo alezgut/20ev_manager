@@ -9,6 +9,8 @@ import type {
   AddStatToPopupRequest,
   AddStatToPopupResponse,
   AliasDto,
+  EtalonProfile,
+  EtalonSummary,
   AliasImportH2nResponse,
   AliasMemberDto,
   AntiFraudPortraitResponse,
@@ -625,6 +627,27 @@ export const api = {
       method: 'POST',
       body: JSON.stringify(payload),
       signal,
+    }),
+
+  etalonProfiles: (signal?: AbortSignal) =>
+    requestJson<{ profiles: EtalonSummary[] }>('/api/etalon/profiles', { signal }),
+
+  etalonProfile: (id: string, signal?: AbortSignal) =>
+    requestJson<EtalonProfile>(`/api/etalon/profiles/${encodeURIComponent(id)}`, { signal }),
+
+  buildEtalonProfile: (payload: {
+    name: string;
+    popup_id: number;
+    db_path: string;
+    alias_ids: number[];
+    filter?: FilterSpec | null;
+    replace_id?: string | null;
+  }) =>
+    requestJson<EtalonSummary>('/api/etalon/profiles', { method: 'POST', body: JSON.stringify(payload) }),
+
+  deleteEtalonProfile: (id: string) =>
+    requestJson<{ profiles: EtalonSummary[] }>(`/api/etalon/profiles/${encodeURIComponent(id)}`, {
+      method: 'DELETE',
     }),
 
   popupSubjectInfo: (

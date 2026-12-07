@@ -2998,3 +2998,31 @@ export interface MttEvReportRequest {
   db_path?: string | null;
 }
 
+/* Reference ("etalon") profiles: one popup evaluated for a group of reference players. */
+export interface EtalonSummary {
+  id: string;
+  name: string;
+  popup_id: number;
+  db_path: string;
+  created_at: number;
+  members: number;
+  total_hands: number;
+}
+
+export interface EtalonCell {
+  stat_id: string | null;
+  n: number;
+  min: number | null;
+  p25: number | null;
+  median: number | null;
+  p75: number | null;
+  max: number | null;
+  /** [member index, value, opportunities] */
+  values: Array<[number, number, number]>;
+}
+
+export interface EtalonProfile extends EtalonSummary {
+  filter: FilterSpec | null;
+  member_list: Array<{ alias_id: number; name: string; total_hands: number }>;
+  cells: Record<string, EtalonCell>;
+}

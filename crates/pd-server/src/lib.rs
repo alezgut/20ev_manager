@@ -8,6 +8,7 @@ pub mod handlers_bulochka;
 pub mod handlers_db;
 pub mod handlers_hands;
 pub mod handlers_hud;
+pub mod handlers_etalon;
 pub mod handlers_notes;
 pub mod fish_lines;
 pub mod gto_preflop;
@@ -739,6 +740,14 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route(
             "/notes",
             get(handlers_notes::list_notes).put(handlers_notes::put_note),
+        )
+        .route(
+            "/etalon/profiles",
+            get(handlers_etalon::list_etalon_profiles).post(handlers_etalon::build_etalon_profile),
+        )
+        .route(
+            "/etalon/profiles/{id}",
+            get(handlers_etalon::get_etalon_profile).delete(handlers_etalon::delete_etalon_profile),
         )
         .route("/hud/players", post(handlers_hud::hud_players))
         .route("/hud/player-detail", post(handlers_hud::hud_player_detail))

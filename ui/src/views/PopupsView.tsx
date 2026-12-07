@@ -27,6 +27,9 @@ import { api, ApiError } from '../api/client';
 import type {
   BulochkaStatusDto,
   EvaluatedCellDto,
+  EtalonCell,
+  EtalonProfile,
+  EtalonSummary,
   FilterSpec,
   OpenHandFn,
   PopupCellLayout,
@@ -451,6 +454,38 @@ function humanizeClickedCellTitle(
       return tok;
     });
   return tokens.join(' · ') || raw;
+}
+
+/* Reference ("etalon") corridor colours — same palette as the coach popup restyle. */
+const ETALON_GOOD = '#7bd88f';
+const ETALON_NEAR = '#e9b949';
+const ETALON_BAD = '#fb6d53';
+/** Fewer reference players than this in a cell → no corridor colour. */
+export const ETALON_MIN_N = 5;
+/** Coach target captions under stats: "17-20", ">85", "<5", "3.5-6". */
+const TARGET_TEXT_RE = /^\s*(?:[<>≤≥]=?\s*-?\d+(?:[.,]\d+)?|-?\d+(?:[.,]\d+)?\s*[-–]\s*-?\d+(?:[.,]\d+)?)\s*%?\s*$/;
+
+/** Green inside the middle half of the reference players, yellow inside their full range, red outside. */
+function etalonColor(e: EtalonCell | undefined, v: number | null | undefined): string | undefined {
+  if (!e || e.n < ETALON_MIN_N || v == null || !Number.isFinite(v)) return undefined;
+  // Tolerance: the same player's value can differ in the last float digit between evaluations.
+  const eps = 1e-6 * Math.max(1, Math.abs(v));
+  const inside = (lo: number | null, hi: number | null) => lo != null && hi != null && v >= lo - eps && v <= hi + eps;
+  if (inside(e.p25, e.p75)) return ETALON_GOOD;
+  if (inside(e.min, e.max)) return ETALON_NEAR;
+  return ETALON_BAD;
+}
+
+function fmtEtalonNum(v: number | null | undefined, ref: number): string {
+  if (v == null || !Number.isFinite(v)) return '?';
+  return Math.abs(ref) >= 10 ? v.toFixed(0) : v.toFixed(1);
+}
+
+/** "p25–p75" of the reference players, rounded like the coach captions. */
+export function fmtEtalonCorridor(e: EtalonCell | undefined): string {
+  if (!e || e.n < ETALON_MIN_N) return '';
+  const ref = e.median ?? e.p75 ?? 0;
+  return `${fmtEtalonNum(e.p25, ref)}-${fmtEtalonNum(e.p75, ref)}`;
 }
 
 function resolveColorRange(cell: PopupCellLayout, evaluated?: EvaluatedCellDto): string | undefined {
@@ -1193,6 +1228,8 @@ interface PopupSheetGridProps {
   grid: CompactGridMetrics;
   isH2nNative: boolean;
   evaluatedCells: Record<string, EvaluatedCellDto>;
+  /** Reference corridors by cell id; when set they replace the popup's own target colours. */
+  etalon?: Record<string, EtalonCell> | null;
   evaluating?: boolean;
   showSamples: boolean;
   inspectedCellId: string | null;
@@ -1214,6 +1251,7 @@ const PopupSheetGrid = React.memo<PopupSheetGridProps>(
     grid,
     isH2nNative,
     evaluatedCells,
+    etalon = null,
     evaluating = false,
     showSamples,
     inspectedCellId,
@@ -1224,6 +1262,21 @@ const PopupSheetGrid = React.memo<PopupSheetGridProps>(
     onCellMouseLeave,
   }) => {
     const { tr } = useI18n();
+    // Coach target captions sit right under their stat: map caption cell → corridor of that stat.
+    const etalonCaptions = useMemo(() => {
+      const out = new Map<string, string>();
+      if (!etalon) return out;
+      const statAt = new Map<string, string>();
+      for (const c of cells) if (isStatLikeCell(c)) statAt.set(`${c.row}:${c.col}`, c.cell_id);
+      for (const c of cells) {
+        if (isStatLikeCell(c)) continue;
+        const txt = cleanText(c.text ?? c.label);
+        if (!txt || !TARGET_TEXT_RE.test(txt)) continue;
+        const above = statAt.get(`${c.row - 1}:${c.col}`);
+        if (above) out.set(c.cell_id, fmtEtalonCorridor(etalon[above]) || '·');
+      }
+      return out;
+    }, [cells, etalon]);
     return (
       <div
         className={`pop-grid${isH2nNative ? ' h2n-native' : ''}${grid.panelIsDense ? ' dense-pad' : ''}`}
@@ -1273,10 +1326,13 @@ const PopupSheetGrid = React.memo<PopupSheetGridProps>(
                   ? 'align-right'
                   : 'align-center';
 
+          const etalonCaption = etalon ? etalonCaptions.get(cell.cell_id) : undefined;
           const fg = statLike
             ? ev?.no_data
               ? 'var(--faint)'
-              : resolveColorRange(cell, ev)
+              : (etalon
+                  ? etalonColor(etalon[cell.cell_id], ev?.value) ?? (cell.style?.fg || undefined)
+                  : resolveColorRange(cell, ev))
             : (cell.style?.fg ?? undefined);
 
           const clampedFontSize =
@@ -1403,7 +1459,7 @@ const PopupSheetGrid = React.memo<PopupSheetGridProps>(
                   {cell.kind === 'diagram_preflop' ? '13×13' : tr('Постфлоп', 'Postflop')}
                 </span>
               ) : (
-                <span className="pop-cell-text">{displayLabel}</span>
+                <span className="pop-cell-text">{etalonCaption ?? displayLabel}</span>
               )}
             </div>
           );
@@ -1636,6 +1692,56 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
     if (!visible || !inspected) return;
     return registerEscapeHandler(() => setInspected(null));
   }, [visible, Boolean(inspected)]);
+
+  /* Reference ("etalon") profile per popup: '' = the popup's own (coach) targets. */
+  const [etalonList, setEtalonList] = useState<EtalonSummary[]>([]);
+  const [etalonChoice, setEtalonChoice] = useState<Record<string, string>>(
+    () => getUiPref<Record<string, string>>('popup_etalon', {}) ?? {}
+  );
+  const [etalonProfile, setEtalonProfile] = useState<EtalonProfile | null>(null);
+  useEffect(() => {
+    if (!visible) return;
+    const ac = new AbortController();
+    api
+      .etalonProfiles(ac.signal)
+      .then((r) => setEtalonList(r.profiles))
+      .catch(() => undefined);
+    return () => ac.abort();
+  }, [visible, popupsRev]);
+  const popupEtalons = useMemo(
+    () => etalonList.filter((p) => p.popup_id === activePopupId),
+    [etalonList, activePopupId]
+  );
+  const etalonId =
+    activePopupId != null && popupEtalons.some((p) => p.id === etalonChoice[String(activePopupId)])
+      ? etalonChoice[String(activePopupId)]
+      : '';
+  useEffect(() => {
+    if (!etalonId) {
+      setEtalonProfile(null);
+      return;
+    }
+    if (etalonProfile?.id === etalonId) return;
+    const ac = new AbortController();
+    api
+      .etalonProfile(etalonId, ac.signal)
+      .then((p) => setEtalonProfile(p))
+      .catch((err: unknown) => {
+        if (ac.signal.aborted) return;
+        onNotifyRef.current('bad', err instanceof Error ? err.message : String(err));
+      });
+    return () => ac.abort();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [etalonId]);
+  const etalonCells = etalonId && etalonProfile?.id === etalonId ? etalonProfile.cells : null;
+  const chooseEtalon = (id: string) => {
+    if (activePopupId == null) return;
+    setEtalonChoice((cur) => {
+      const next = { ...cur, [String(activePopupId)]: id };
+      setUiPref('popup_etalon', next);
+      return next;
+    });
+  };
 
   const toggleSamples = () => {
     setShowSamples((cur) => {
@@ -2807,6 +2913,21 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
                     </span>
                   </>
                 ) : null}
+                {etalonCells && etalonProfile ? (
+                  <>
+                    <span className="pop-toolbar-sep">·</span>
+                    <span
+                      className="pop-toolbar-stats"
+                      style={{ color: '#7bd88f' }}
+                      title={tr(
+                        'Цвет значения: зелёный — внутри средней половины эталонных игроков, жёлтый — в пределах их разброса, красный — за пределами всех.',
+                        'Value colour: green inside the middle half of the reference players, yellow within their range, red outside all of them.'
+                      )}
+                    >
+                      {tr(`эталон: ${etalonProfile.name}`, `reference: ${etalonProfile.name}`)}
+                    </span>
+                  </>
+                ) : null}
                 {evalMeta ? (
                   <>
                     <span className="pop-toolbar-sep">·</span>
@@ -3199,6 +3320,39 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
                         </span>
                       </button>
                     )}
+                    {popupEtalons.length > 0 ? (
+                      <>
+                        <button
+                          type="button"
+                          className="pop-menu-item"
+                          onClick={() => {
+                            chooseEtalon('');
+                            closeMoreMenu();
+                          }}
+                        >
+                          <span>{tr('Цели: из попапа', 'Targets: popup')}</span>
+                          {!etalonId ? <Check size={13} style={{ color: 'var(--accent)' }} /> : null}
+                        </button>
+                        {popupEtalons.map((p) => (
+                          <button
+                            key={p.id}
+                            type="button"
+                            className="pop-menu-item"
+                            title={tr(
+                              `${p.members} игроков, ${fmtInt(p.total_hands)} рук`,
+                              `${p.members} players, ${fmtInt(p.total_hands)} hands`
+                            )}
+                            onClick={() => {
+                              chooseEtalon(p.id);
+                              closeMoreMenu();
+                            }}
+                          >
+                            <span>{tr(`Цели: эталон «${p.name}»`, `Targets: reference "${p.name}"`)}</span>
+                            {etalonId === p.id ? <Check size={13} style={{ color: 'var(--accent)' }} /> : null}
+                          </button>
+                        ))}
+                      </>
+                    ) : null}
                     <button
                       type="button"
                       className="pop-menu-item"
@@ -3556,6 +3710,7 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
                                 grid={panel.grid}
                                 isH2nNative={isH2nNative}
                                 evaluatedCells={evaluatedCells}
+                                etalon={etalonCells}
                                 evaluating={evaluating}
                                 showSamples={showSamples}
                                 inspectedCellId={inspected?.cellId ?? null}
@@ -3575,6 +3730,7 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
                           grid={pageCanvas.panels[0].grid}
                           isH2nNative={isH2nNative}
                           evaluatedCells={evaluatedCells}
+                          etalon={etalonCells}
                           evaluating={evaluating}
                           showSamples={showSamples}
                           inspectedCellId={inspected?.cellId ?? null}
@@ -3659,7 +3815,7 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
       {/* Hover Tooltip with human title & exact sample size n (smart edge flip!) */}
       {tooltip ? (() => {
         const tipW = 285;
-        const tipH = 165;
+        const tipH = etalonCells ? 235 : 165;
         const left =
           tooltip.x + 14 + tipW > window.innerWidth - 8
             ? Math.max(8, tooltip.x - tipW - 14)
@@ -3689,6 +3845,56 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
             <span>{tr('EV от решения', 'Decision EV')}</span>
             <b>{fmtSignedBb(tooltip.ev.ev_from_node_bb_per_action, 2)}</b>
           </div>
+          {etalonCells && etalonProfile ? (() => {
+            const e = etalonCells[tooltip.cell.cell_id];
+            if (!e || e.n === 0) {
+              return (
+                <div className="pop-tooltip-row">
+                  <span>{tr('Эталон', 'Reference')}</span>
+                  <b>{tr('нет данных', 'no data')}</b>
+                </div>
+              );
+            }
+            const ref = e.median ?? 0;
+            const v = tooltip.ev.value;
+            let nearest: [number, number, number] | null = null;
+            if (v != null && Number.isFinite(v)) {
+              for (const x of e.values) if (!nearest || Math.abs(x[1] - v) < Math.abs(nearest[1] - v)) nearest = x;
+            }
+            const nearestName = nearest ? (etalonProfile.member_list[nearest[0]]?.name ?? '').replace(/^TOP · /, '') : '';
+            return (
+              <>
+                <div className="pop-tooltip-row">
+                  <span>
+                    {tr(`Эталон (${e.n} из ${etalonProfile.members})`, `Reference (${e.n} of ${etalonProfile.members})`)}
+                  </span>
+                  <b>{fmtEtalonCorridor(e) || '—'}</b>
+                </div>
+                <div className="pop-tooltip-row">
+                  <span>{tr('Медиана · разброс', 'Median · range')}</span>
+                  <b>
+                    {fmtEtalonNum(e.median, ref)} · {fmtEtalonNum(e.min, ref)}–{fmtEtalonNum(e.max, ref)}
+                  </b>
+                </div>
+                {nearest ? (
+                  <div className="pop-tooltip-row">
+                    <span>{tr('Ближе всего', 'Closest')}</span>
+                    <b>
+                      {nearestName} {fmtEtalonNum(nearest[1], ref)}
+                    </b>
+                  </div>
+                ) : null}
+                {e.n < ETALON_MIN_N ? (
+                  <div style={{ fontSize: 11, color: 'var(--warn)', marginTop: 2 }}>
+                    {tr(
+                      `Мало эталонных игроков с выборкой (${e.n}), цвет не ставится`,
+                      `Too few reference players with a sample (${e.n}); no colour`
+                    )}
+                  </div>
+                ) : null}
+              </>
+            );
+          })() : null}
           {tooltip.ev.opps > 0 && tooltip.ev.opps < Math.max(10, tooltip.ev.min_sample || 0) ? (
             <div style={{ fontSize: 11, color: 'var(--warn)', marginTop: 2 }}>
               {tr(

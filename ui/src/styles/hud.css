@@ -1,5 +1,5 @@
 /* Live table HUD overlay (transparent native window glued to a poker table).
-   Panels mimic the look of the room's own stat line: dark rounded capsule, bold numbers with
+   Panels follow the room's own stat line: dark capsule with slightly rounded corners, bold numbers with
    spaced slashes, sample size last. Hover opens a card with the key stats and a WTSD/W$SD bar. */
 .hud-root {
   position: fixed;
@@ -18,7 +18,7 @@
   flex-direction: column;
   align-items: center;
   padding: 0.08em 0.6em 0.1em;
-  border-radius: 0.6em;
+  border-radius: 0.25em;
   /* Opaque: the native window is clipped to the panel, it cannot blend with the table. */
   background: #111214;
   color: #ffffff;
@@ -48,7 +48,7 @@
   padding-left: 0.6em;
   padding-right: 0.6em;
   padding-bottom: 0.1em;
-  border-radius: 0 0 0.6em 0.6em;
+  border-radius: 0 0 0.25em 0.25em;
   background: #1c1d20;
   font-size: 0.85em;
   font-weight: 600;
@@ -105,11 +105,6 @@
   width: max-content;
   font-family: 'Roboto', 'Segoe UI', system-ui, sans-serif;
   font-size: 12px;
-}
-
-/* Incognito seat: stats of the current sitting only (thin inner amber edge, size unchanged). */
-.hud-panel.is-sitting {
-  box-shadow: inset 0 0 0 1px #a07a2c;
 }
 
 /* Opponent archetype icon at the start of the capsule (monochrome, follows the text colour). */

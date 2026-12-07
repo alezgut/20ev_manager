@@ -468,7 +468,12 @@ export const api = {
     }),
 
   getPlayerGraph: (
-    payload: { subject: SubjectSpec; filter?: FilterSpec | null; max_points?: number },
+    payload: {
+      subject: SubjectSpec;
+      filter?: FilterSpec | null;
+      max_points?: number;
+      db_path?: string | null;
+    },
     signal?: AbortSignal
   ) =>
     requestJson<PlayerGraphResponse>('/api/players/graph', {

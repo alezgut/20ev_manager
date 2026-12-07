@@ -1764,6 +1764,9 @@ pub struct PlayerGraphRequest {
     pub filter: Option<FilterSpec>,
     #[serde(default)]
     pub max_points: Option<usize>,
+    /// Read this database instead of the active one (e.g. a candidate's own `.pddb`).
+    #[serde(default)]
+    pub db_path: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]
@@ -1843,7 +1846,10 @@ pub async fn player_graph(
     State(state): State<Arc<AppState>>,
     Json(req): Json<PlayerGraphRequest>,
 ) -> ApiResult<Json<PlayerGraphResponse>> {
-    let (_p, db_arc) = state.active_db()?;
+    let (_p, db_arc) = match req.db_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => state.db_by_path(std::path::Path::new(p))?,
+        None => state.active_db()?,
+    };
     let max_points = req.max_points.unwrap_or(450).clamp(50, 1500);
     let subject_kind = match &req.subject {
         SubjectSpec::All => "all",

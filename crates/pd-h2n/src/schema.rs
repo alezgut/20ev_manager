@@ -1312,6 +1312,15 @@ pub struct ImportedPanelMeta {
     pub y: f64,
     pub rows: u32,
     pub cols: u32,
+    /// Flow layout (page `layout.panel_gap` set): column of panels this one stands in...
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lane: Option<u16>,
+    /// ...and its shelf in that column, top to bottom (panels on one shelf sit side by side).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shelf: Option<u16>,
+    /// Explicit row heights (px) of this panel's own grid.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub row_heights: Vec<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1350,6 +1359,10 @@ pub struct ImportedPageLayout {
     pub col_widths: Vec<u32>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub row_heights: Vec<u32>,
+    /// Flow layout: panels stand in columns (`lane`) and shelves with this gap (px) between
+    /// them, each with its own row heights, instead of one grid for the whole page.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub panel_gap: Option<u32>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

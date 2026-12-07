@@ -757,6 +757,7 @@ pub fn import_popupstudio_project(project: &PopupStudioProject) -> ImportedPopup
                 row_height: l.row_height,
                 col_widths: l.col_widths.clone(),
                 row_heights: l.row_heights.clone(),
+                panel_gap: None,
             });
 
             let cells = page

@@ -1274,6 +1274,7 @@ fn resolve_stats_tables_to_page(
                 y,
                 rows,
                 cols,
+                ..Default::default()
             });
         }
     }

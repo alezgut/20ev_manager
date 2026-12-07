@@ -648,6 +648,11 @@ export interface PopupPanelMeta {
   y: number;
   rows: number;
   cols: number;
+  /** Flow layout (page `layout.panel_gap`): column of panels and shelf in it, top to bottom. */
+  lane?: number;
+  shelf?: number;
+  /** Explicit row heights (px) of this panel's own grid. */
+  row_heights?: number[];
 }
 
 export interface PopupCellLayout {
@@ -682,6 +687,8 @@ export interface PopupPageLayout {
     row_height?: number;
     col_widths?: number[];
     row_heights?: number[];
+    /** Flow layout: panels in columns / shelves with this gap (px) between them. */
+    panel_gap?: number;
   };
   panels?: PopupPanelMeta[];
   cells: PopupCellLayout[];
@@ -771,6 +778,7 @@ export interface RawPopupPage {
     row_height?: number;
     col_widths?: number[];
     row_heights?: number[];
+    panel_gap?: number;
   } | null;
   panels?: PopupPanelMeta[];
   cells: RawPopupCell[];

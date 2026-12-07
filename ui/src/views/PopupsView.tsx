@@ -590,6 +590,78 @@ function measurePopupTextPx(text: string, fontSize: number, bold: boolean): numb
  * (NEVER from evaluated cell digit lengths — switching Pool <-> Player must NEVER shift
  * column widths or auto-zoom!).
  */
+/** Width the embedded HUD card needs (20.5em at 12px + its border). */
+const HUD_CARD_PX = 250;
+
+/**
+ * Flow layout (`layout.panel_gap`): panels stand in columns (`lane`) and shelves (`shelf`), each
+ * with its own grid and row heights, with the same gap between all of them.
+ */
+function computeFlowCanvas(
+  page: PopupPageLayout,
+  metaPanels: NonNullable<PopupPageLayout['panels']>,
+  gap: number,
+  showSamples: boolean,
+  isH2nNative: boolean
+): PageCanvasMetrics {
+  const byPanel = new Map<number, PopupCellLayout[]>();
+  for (const c of page.cells) {
+    const pid = c.panel_idx ?? 0;
+    const list = byPanel.get(pid) ?? [];
+    list.push(c);
+    byPanel.set(pid, list);
+  }
+  const items = metaPanels
+    .map((m) => {
+      const cells = byPanel.get(m.panel_idx) ?? [];
+      if (cells.length === 0) return null;
+      const grid = computeCompactGrid(
+        cells,
+        m.rows,
+        m.cols,
+        page.background,
+        m.row_heights && m.row_heights.length > 0 ? { row_heights: m.row_heights } : undefined,
+        showSamples,
+        isH2nNative
+      );
+      return { m, cells, grid };
+    })
+    .filter((x): x is NonNullable<typeof x> => x !== null);
+  const lanes = new Map<number, Map<number, typeof items>>();
+  for (const it of items) {
+    const lane = lanes.get(it.m.lane ?? 0) ?? new Map<number, typeof items>();
+    const shelf = lane.get(it.m.shelf ?? 0) ?? [];
+    shelf.push(it);
+    lane.set(it.m.shelf ?? 0, shelf);
+    lanes.set(it.m.lane ?? 0, lane);
+  }
+  const panels: PlacedPopupPanel[] = [];
+  let x = 0;
+  let width = 0;
+  let height = 0;
+  for (const laneIdx of [...lanes.keys()].sort((a, b) => a - b)) {
+    const lane = lanes.get(laneIdx)!;
+    let y = 0;
+    let laneW = 0;
+    for (const shelfIdx of [...lane.keys()].sort((a, b) => a - b)) {
+      const shelf = lane.get(shelfIdx)!.sort((a, b) => a.m.x - b.m.x || a.m.panel_idx - b.m.panel_idx);
+      let sx = x;
+      let shelfH = 0;
+      for (const it of shelf) {
+        panels.push({ panelIdx: it.m.panel_idx, x: sx, y, grid: it.grid, cells: it.cells });
+        sx += it.grid.naturalWidth + gap;
+        shelfH = Math.max(shelfH, it.grid.naturalHeight);
+      }
+      laneW = Math.max(laneW, sx - gap - x);
+      height = Math.max(height, y + shelfH);
+      y += shelfH + gap;
+    }
+    width = Math.max(width, x + laneW);
+    x += laneW + gap;
+  }
+  return { isMulti: true, panels, naturalWidth: width, naturalHeight: height };
+}
+
 function computeCompactGrid(
   cells: PopupCellLayout[],
   rowsHint: number,
@@ -845,6 +917,19 @@ function computeCompactGrid(
         }
       }
     }
+
+    // HUD card cells: the card has a fixed width (20.5em at 12px, see .pop-hud-card).
+    for (const c of cells) {
+      if (c.kind !== 'hud_card') continue;
+      const ci = c.col - minCol;
+      const end = Math.min(cols, ci + Math.max(1, c.col_span || 1));
+      let sum = 0;
+      for (let k = ci; k < end; k++) sum += colWidths[k];
+      if (sum < HUD_CARD_PX && end > ci) {
+        const extra = Math.ceil((HUD_CARD_PX - sum) / (end - ci));
+        for (let k = ci; k < end; k++) colWidths[k] += extra;
+      }
+    }
   }
 
   let rowHeights: number[];
@@ -1002,6 +1087,10 @@ function computePageCanvas(
   isH2nNative: boolean
 ): PageCanvasMetrics {
   const metaPanels = page.panels && page.panels.length > 1 ? page.panels : null;
+  const flowGap = page.layout?.panel_gap;
+  if (metaPanels && typeof flowGap === 'number' && flowGap >= 0) {
+    return computeFlowCanvas(page, metaPanels, flowGap, showSamples, isH2nNative);
+  }
   if (!metaPanels) {
     const grid = computeCompactGrid(
       page.cells,
@@ -1278,12 +1367,12 @@ const PopupSheetGrid = React.memo<PopupSheetGridProps>(
       const out = new Map<string, string>();
       if (!etalon) return out;
       const statAt = new Map<string, string>();
-      for (const c of cells) if (isStatLikeCell(c)) statAt.set(`${c.row}:${c.col}`, c.cell_id);
+      for (const c of cells) if (isStatLikeCell(c)) statAt.set(`${c.panel_idx ?? 0}:${c.row}:${c.col}`, c.cell_id);
       for (const c of cells) {
         if (isStatLikeCell(c)) continue;
         const txt = cleanText(c.text ?? c.label);
         if (!txt || !TARGET_TEXT_RE.test(txt)) continue;
-        const above = statAt.get(`${c.row - 1}:${c.col}`);
+        const above = statAt.get(`${c.panel_idx ?? 0}:${c.row - 1}:${c.col}`);
         if (above) out.set(c.cell_id, fmtEtalonCorridor(etalon[above]) || '·');
       }
       return out;

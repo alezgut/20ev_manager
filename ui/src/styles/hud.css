@@ -144,8 +144,10 @@
   white-space: nowrap;
   cursor: pointer;
 }
-.hud-card.is-below { top: calc(100% + 0.15em); }
-.hud-card.is-above { bottom: calc(100% + 0.15em); }
+/* The card slightly overlaps the capsule: any gap is outside the live overlay's window region,
+   so the mouse would fall through to the table there and the card would collapse on the way. */
+.hud-card.is-below { top: calc(100% - 2px); }
+.hud-card.is-above { bottom: calc(100% - 2px); }
 .hud-card.is-center { left: 50%; transform: translateX(-50%); }
 .hud-card.is-left { left: 0; }
 .hud-card.is-right { right: 0; }

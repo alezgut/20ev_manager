@@ -11,6 +11,7 @@ import {
 } from '../api/client';
 import type { FilterSpec, SubjectSpec } from '../api/types';
 import { CardRow } from '../components/CardTile';
+import { useTheme } from '../theme';
 import {
   GTO_GROUP_RU,
   GTO_OTHER_COLOR,
@@ -73,27 +74,43 @@ function PosBadge({ pos }: { pos: string }) {
   );
 }
 
-/**
- * Fill of a matrix cell: playing actions as horizontal stripes over the cell's width, fold left
- * empty (the cell's own dark sheet), so a mostly-folded hand reads as an empty cell.
- */
-function fillGradient(shares: number[], colors: string[], kinds: string[], other = 0): string | null {
+/** Horizontal stripes of the played actions over the fill (fold is the unfilled part above). */
+function playGradient(shares: number[], colors: string[], kinds: string[], other = 0): string | null {
+  const idx = shares.map((_, i) => i).filter((i) => kinds[i] !== 'F' && shares[i] > 0.001);
+  // Raises first (left), then calls, then actions outside the template.
+  idx.sort((a, b) => (kinds[b] === 'R' ? 1 : 0) - (kinds[a] === 'R' ? 1 : 0));
+  const total = idx.reduce((a, i) => a + shares[i], 0) + other;
+  if (total <= 0.001) return null;
   const parts: string[] = [];
   let acc = 0;
   const push = (share: number, color: string) => {
     if (share <= 0.001) return;
-    const from = acc * 100;
+    const from = (acc / total) * 100;
     acc += share;
-    parts.push(`${color} ${from.toFixed(2)}% ${(acc * 100).toFixed(2)}%`);
+    parts.push(`${color} ${from.toFixed(2)}% ${((acc / total) * 100).toFixed(2)}%`);
   };
-  // Biggest action first so the main line starts at the left edge.
-  const order = shares.map((_, i) => i).filter((i) => kinds[i] !== 'F');
-  order.sort((a, b) => (kinds[b] === 'R' ? 1 : 0) - (kinds[a] === 'R' ? 1 : 0));
-  order.forEach((i) => push(shares[i], colors[i]));
+  idx.forEach((i) => push(shares[i], colors[i]));
   push(other, GTO_OTHER_COLOR);
-  if (!parts.length) return null;
-  if (acc < 0.999) parts.push(`transparent ${(acc * 100).toFixed(2)}% 100%`);
-  return `linear-gradient(90deg, ${parts.join(', ')})`;
+  return parts.length === 1 ? parts[0].split(' ')[0] : `linear-gradient(90deg, ${parts.join(', ')})`;
+}
+
+/** Cell palette of the popup range matrix (RangeMatrix13x13), per theme. */
+function cellPalette(theme: string, filled: boolean, h: number) {
+  if (theme === 'light') {
+    if (!filled) return { bg: '#eceae3', fg: '#989da6', sub: '#a6abb3', shadow: undefined };
+    return h >= 0.6
+      ? { bg: '#f5ebd8', fg: '#ffffff', sub: 'rgba(255, 250, 240, 0.92)', shadow: '0 1px 2px rgba(40, 25, 0, 0.6)' }
+      : { bg: '#f3efe6', fg: '#25282e', sub: '#555b65', shadow: undefined };
+  }
+  if (theme === 'neon') {
+    if (!filled) return { bg: '#0b1022', fg: '#3d4c73', sub: '#344166', shadow: undefined };
+    if (h >= 0.85) return { bg: '#0b2538', fg: '#031520', sub: 'rgba(3, 21, 32, 0.84)', shadow: undefined };
+    return { bg: '#101a38', fg: '#f0f9ff', sub: '#cdefff', shadow: '0 1px 2px rgba(2, 6, 18, 0.85)' };
+  }
+  if (!filled) return { bg: '#15181c', fg: '#4c525b', sub: '#454b54', shadow: undefined };
+  // A full bright fill reads better with dark text, as in the popup matrix.
+  if (h >= 0.85) return { bg: '#241e15', fg: '#151007', sub: 'rgba(21, 16, 7, 0.82)', shadow: undefined };
+  return { bg: '#1b1f25', fg: '#f6f2ea', sub: '#e8dec9', shadow: '0 1px 2px rgba(0, 0, 0, 0.9)' };
 }
 
 function GtoMatrix({
@@ -111,6 +128,7 @@ function GtoMatrix({
   onHover: (h: string | null) => void;
   onSelect: (h: string) => void;
 }) {
+  const { theme } = useTheme();
   const kinds = node?.kinds ?? report?.kinds ?? [];
   const colors = nodeColors(kinds, node?.sizes ?? report?.gto_sizes ?? []);
   const foldIdx = kinds.indexOf('F');
@@ -121,45 +139,58 @@ function GtoMatrix({
       let fill: string | null = null;
       let height = 0;
       let sub = '';
-      let empty = true;
+      let present = false;
       let leak = false;
+      let title = h;
       if (mode === 'gto') {
         const g = node?.hands[h];
         if (g && g.w > 0.002) {
-          empty = false;
-          fill = fillGradient(g.f, colors, kinds);
-          height = Math.max(8, g.w * 100);
+          present = true;
           const play = 1 - (foldIdx >= 0 ? g.f[foldIdx] : 0);
-          sub = play > 0.005 ? `${Math.round(play * 100)}%` : '';
+          height = play * 100;
+          fill = playGradient(g.f, colors, kinds);
+          sub = `${Math.round(play * 100)}%`;
+          title = `${h}: ${kinds.map((_, i) => `${node!.actions[i]} ${Math.round(g.f[i] * 100)}%`).join(' · ')} · в диапазоне ${Math.round(g.w * 100)}%`;
         }
       } else {
         const row = report?.hands[h];
-        if (row) {
-          const n = row.cnt.reduce((a, b) => a + b, 0);
-          if (n > 0) {
-            empty = false;
-            const shares = row.cnt.slice(0, kinds.length).map((x) => x / n);
-            fill = fillGradient(shares, colors, kinds, row.cnt[kinds.length] / n);
-            height = 100;
-            sub = `×${n}`;
-            leak = row.ev_loss >= 0.5;
-          }
+        const n = row ? row.cnt.reduce((a, b) => a + b, 0) : 0;
+        if (row && n > 0) {
+          present = true;
+          const shares = row.cnt.slice(0, kinds.length).map((x) => x / n);
+          const other = row.cnt[kinds.length] / n;
+          const play = 1 - (foldIdx >= 0 ? shares[foldIdx] : 0);
+          height = play * 100;
+          fill = playGradient(shares, colors, kinds, other);
+          sub = `${Math.round(play * 100)}% ×${n}`;
+          leak = row.ev_loss >= 0.5;
+          title = `${h}: сыграно ${n} раз · игра ${Math.round(play * 100)}% · потери EV ${row.ev_loss.toFixed(2)} bb`;
         }
       }
+      const pal = cellPalette(theme, present && height >= 25, height / 100);
+      const base = cellPalette(theme, present, 0);
       cells.push(
         <button
           key={h}
           type="button"
-          className={`m-cell${empty ? ' empty' : ''}${selectedHand === h ? ' active' : ''}${leak ? ' gto-leak' : ''}`}
+          title={title}
+          className={`m-cell${present ? '' : ' empty'}${selectedHand === h ? ' active' : ''}${leak ? ' gto-leak' : ''}`}
+          style={{ background: present ? base.bg : pal.bg, color: pal.fg }}
           onMouseEnter={() => onHover(h)}
           onMouseLeave={() => onHover(null)}
           onClick={() => onSelect(h)}
         >
-          {fill ? (
-            <span className="m-cell-fill" aria-hidden="true" style={{ height: `${height.toFixed(1)}%`, background: fill }} />
+          {fill && height > 0.5 ? (
+            <span className="m-cell-fill" aria-hidden="true" style={{ height: `${Math.min(100, height).toFixed(1)}%`, background: fill }} />
           ) : null}
-          <span className="m-cell-lbl">{h}</span>
-          {sub ? <span className="m-cell-sub">{sub}</span> : null}
+          <span className="m-cell-lbl" style={pal.shadow ? { textShadow: pal.shadow } : undefined}>
+            {h}
+          </span>
+          {sub ? (
+            <span className="m-cell-sub" style={{ color: pal.sub, ...(pal.shadow ? { textShadow: pal.shadow } : {}) }}>
+              {sub}
+            </span>
+          ) : null}
         </button>
       );
     }
@@ -245,6 +276,7 @@ export function GtoView({ visible, dbLoaded, dbKey, subject, subjectLabel, filte
   const [selHand, setSelHand] = useState<string | null>(null);
   const [groupFilter, setGroupFilter] = useState<(typeof GROUPS)[number]>('all');
   const [minN, setMinN] = useState(0);
+  const [matrixMode, setMatrixMode] = useState<'gto' | 'player'>('player');
   const fileRef = useRef<HTMLInputElement>(null);
   const reqRef = useRef<AbortController | null>(null);
 
@@ -587,37 +619,41 @@ export function GtoView({ visible, dbLoaded, dbKey, subject, subjectLabel, filte
                       </span>
                     ) : null}
                   </div>
-                  <div className="gto-matrices">
-                    <div className="matrix-wrap">
-                      <div className="gto-mtitle">
-                        GTO <span className="faint">· высота — доля руки в диапазоне, подпись — % игры</span>
-                      </div>
-                      <GtoMatrix
-                        node={selNode}
-                        report={selReport}
-                        mode="gto"
-                        selectedHand={selHand}
-                        onHover={setHoverHand}
-                        onSelect={setSelHand}
-                      />
+                  <div className="ins-sec-head">
+                    <span className="ins-sec-title">
+                      Матрица рук 13×13{' '}
+                      <span className="dim" style={{ fontWeight: 500 }}>
+                        {matrixMode === 'gto'
+                          ? '· высота — частота игры в GTO'
+                          : `· ${selReport.known} рук с картами из ${selReport.n} · высота — как часто играл`}
+                      </span>
+                    </span>
+                    <div className="pd-seg" role="group" aria-label="Матрица">
+                      <button type="button" aria-pressed={matrixMode === 'gto'} onClick={() => setMatrixMode('gto')}>
+                        GTO
+                      </button>
+                      <button type="button" aria-pressed={matrixMode === 'player'} onClick={() => setMatrixMode('player')}>
+                        Сыграно
+                      </button>
                     </div>
-                    <div className="matrix-wrap">
-                      <div className="gto-mtitle">
-                        Сыграно{' '}
-                        <span className="faint">
-                          · {selReport.known} рук с картами из {selReport.n} · <span className="gto-leak-key" /> потери
-                          ≥ 0.5 bb
+                  </div>
+                  <div className="matrix-wrap gto-matrix-wrap">
+                    <GtoMatrix
+                      node={selNode}
+                      report={selReport}
+                      mode={matrixMode}
+                      selectedHand={selHand}
+                      onHover={setHoverHand}
+                      onSelect={setSelHand}
+                    />
+                    {matrixMode === 'player' ? (
+                      <div className="matrix-footer">
+                        <span>
+                          <span className="gto-leak-key" /> потери EV ≥ 0.5 bb
                         </span>
+                        <span className="faint">клик по руке — закрепить</span>
                       </div>
-                      <GtoMatrix
-                        node={selNode}
-                        report={selReport}
-                        mode="player"
-                        selectedHand={selHand}
-                        onHover={setHoverHand}
-                        onSelect={setSelHand}
-                      />
-                    </div>
+                    ) : null}
                   </div>
                   <HandInfo hand={shownHand} node={selNode} report={selReport} />
                 </>

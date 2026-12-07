@@ -44,10 +44,15 @@ const DYN_OFF_PREFIX = 'hud.dynOff.v1.';
  *  table key: offset of the table's top-centre from the capsule centre (window fractions). */
 const DYN_BLK_PREFIX = 'hud.dynBlk.v1.';
 
-/** Dynamic HUD zoom (live overlay and replayer): hover makes small tables readable, a
- *  right-click pins a block larger. */
-export const DYN_HOVER_SCALE = 1.35;
-export const DYN_PIN_SCALE = 1.6;
+/** Dynamic HUD zoom (live overlay and replayer): tables are drawn slightly enlarged by
+ *  default (the old hover size, applied through the font size in hud.css so stacked tables
+ *  still lay out without overlapping); a left click (or right click) toggles a larger size.
+ *  No zoom on hover: resizing under the cursor left trails on the live (region-clipped)
+ *  overlay. DYN_PIN_SCALE is the zoom of a clicked table relative to that default size. */
+export const DYN_BASE_SCALE = 1.35;
+export const DYN_PIN_SCALE = 1.8 / DYN_BASE_SCALE;
+/** Time to wait after a click before it toggles the zoom, so a double click (reset) wins. */
+export const DYN_CLICK_DELAY_MS = 260;
 
 type Off = { dx: number; dy: number };
 
@@ -91,9 +96,8 @@ function saveBlkOff(tableMax: number, slot: number, key: string, off: Off | null
   writeOff(`${DYN_BLK_PREFIX}${tableMax}.${slot}.${key}`, off);
 }
 
-function dynScale(pinned: boolean, hovered: boolean): number {
-  if (pinned) return hovered ? DYN_PIN_SCALE * 1.1 : DYN_PIN_SCALE;
-  return hovered ? DYN_HOVER_SCALE : 1;
+function dynScale(pinned: boolean): number {
+  return pinned ? DYN_PIN_SCALE : 1;
 }
 
 function posKey(tableMax: number, slot: number): string {
@@ -187,8 +191,8 @@ export function HudOverlay() {
 
   // Dynamic HUD: every table (block) moves on its own. A block id is `<slot>|<table key>`.
   // Blocks never dragged hang in a stack under / over the capsule; a dragged one is placed by
-  // its saved offset (window fractions). Pinned blocks (session) and the hovered one are zoomed.
-  const [dynHover, setDynHover] = useState<string | null>(null);
+  // its saved offset (window fractions). Pinned blocks (session, left click) are zoomed.
+  const dynClickTimer = useRef<number | undefined>(undefined);
   const [dynPinned, setDynPinned] = useState<Set<string>>(() => new Set());
   const [dynDrag, setDynDrag] = useState<{ id: string; dx: number; dy: number } | null>(null);
   const dynDragRef = useRef<{
@@ -557,35 +561,33 @@ export function HudOverlay() {
               }
               const blockProps = (p: HudDynPanel, id: string, origin: 'top' | 'bottom') => {
                 const pinned = dynPinned.has(id);
-                const hovered = dynHover === id;
-                const k = dynScale(pinned, hovered);
+                const k = dynScale(pinned);
                 const dragging = !!dynDrag && dynDrag.id === id;
+                const togglePin = () =>
+                  rescaleDyn(id, k, dynScale(!pinned), () =>
+                    setDynPinned((prev) => {
+                      const next = new Set(prev);
+                      if (next.has(id)) next.delete(id);
+                      else next.add(id);
+                      return next;
+                    })
+                  );
                 return {
                   k,
-                  className: `${pinned ? 'is-pinned' : ''}${hovered ? ' is-hover' : ''}${dragging ? ' is-drag' : ''}`,
+                  className: `${pinned ? 'is-pinned' : ''}${dragging ? ' is-drag' : ''}`,
                   elRef: (el: HTMLDivElement | null) => {
                     if (el) dynEls.current.set(id, el);
                     else dynEls.current.delete(id);
                   },
                   'data-origin': origin,
-                  title: `${p.page} · ЛКМ — тащить · ПКМ — закрепить крупно · двойной клик — вернуть на место`,
-                  onMouseEnter: () => setDynHover(id),
-                  onMouseLeave: () => {
-                    if (dynDragRef.current) return;
-                    rescaleDyn(id, k, dynScale(pinned, false), () => setDynHover((h) => (h === id ? null : h)));
-                  },
+                  title: `${p.page} · клик — увеличить / уменьшить · ЛКМ — тащить · двойной клик — вернуть на место`,
                   onContextMenu: (e: ReactMouseEvent) => {
                     e.preventDefault();
-                    rescaleDyn(id, k, dynScale(!pinned, hovered), () =>
-                      setDynPinned((prev) => {
-                        const next = new Set(prev);
-                        if (next.has(id)) next.delete(id);
-                        else next.add(id);
-                        return next;
-                      })
-                    );
+                    togglePin();
                   },
                   onDoubleClick: () => {
+                    window.clearTimeout(dynClickTimer.current);
+                    dynClickTimer.current = undefined;
                     // A pulled-out table goes back to the stack; in the stack, the stack's own
                     // (older) offset is cleared.
                     if (loadBlkOff(tableMax, idx, p.key)) saveBlkOff(tableMax, idx, p.key, null);
@@ -651,6 +653,18 @@ export function HudOverlay() {
                         /* already released */
                       }
                       dynDragRef.current = null;
+                      if (ev.type === 'pointerup' && !d.moved) {
+                        // A click without moving toggles the zoom, unless it becomes a double
+                        // click (reset), which cancels the pending toggle.
+                        window.clearTimeout(dynClickTimer.current);
+                        dynClickTimer.current =
+                          ev.detail >= 2
+                            ? undefined
+                            : window.setTimeout(() => {
+                                dynClickTimer.current = undefined;
+                                togglePin();
+                              }, DYN_CLICK_DELAY_MS);
+                      }
                       if (ev.type === 'pointerup' && d.moved) {
                         saveBlkOff(tableMax, d.slot, d.key, {
                           dx: d.dx0 + (ev.clientX - d.x) / w,

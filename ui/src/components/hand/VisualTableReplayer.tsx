@@ -33,7 +33,7 @@ import { registerEscapeHandler } from '../../utils/escapeStack';
 import { getUiPref, setUiPref, subscribeUiPrefs } from '../../utils/uiPrefs';
 import { api } from '../../api/client';
 import type { HudDynPanel, HudDynSeat, HudLineHint, HudSeatStats } from '../../api/client';
-import { DYN_HOVER_SCALE, DYN_PIN_SCALE, DynPanel } from '../hud/HudOverlay';
+import { DYN_CLICK_DELAY_MS, DYN_PIN_SCALE, DynPanel } from '../hud/HudOverlay';
 import { HudStatPanelBody, LineHintBody, hudCardPlacement } from '../hud/HudStatPanel';
 import {
   buildReplayNavStops,
@@ -387,7 +387,7 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
       ac.abort();
     };
   }, [hand.hand_uid, hand.seats, dynQuery, showHud]);
-  const [dynHover, setDynHover] = useState<string | null>(null);
+  const dynClickTimer = useRef<number | undefined>(undefined);
 
   // HUD layer geometry: seat boxes in canvas pixels (offset* ignores CSS transforms).
   const canvasRef = useRef<HTMLDivElement | null>(null);
@@ -1084,30 +1084,31 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
                   }
                   const blockProps = (id: string, origin: string) => {
                     const pinned = dynPinned.has(id);
-                    const hovered = dynHover === id;
-                    const k = hovered ? (pinned ? DYN_PIN_SCALE * 1.1 : DYN_HOVER_SCALE) : pinned ? DYN_PIN_SCALE : 1;
+                    const k = pinned ? DYN_PIN_SCALE : 1;
+                    const togglePin = () =>
+                      setDynPinned((prev) => {
+                        const next = new Set(prev);
+                        if (next.has(id)) next.delete(id);
+                        else next.add(id);
+                        return next;
+                      });
                     return {
-                      className: `hud-dyn-rb${pinned ? ' is-pinned' : ''}${hovered ? ' is-hover' : ''}${
+                      className: `hud-dyn-rb${pinned ? ' is-pinned' : ''}${
                         dynDrag && dynDrag.id === id ? ' is-drag' : ''
                       }`,
                       k,
                       title: tr(
-                        'Тащить — левой кнопкой, закрепить увеличенным — правой, вернуть на место — двойной клик',
-                        'Drag with the left button, pin enlarged with the right, put back with a double click'
+                        'Клик — увеличить / уменьшить, тащить — левой кнопкой, вернуть на место — двойной клик',
+                        'Click to enlarge / shrink, drag with the left button, put back with a double click'
                       ),
-                      onMouseEnter: () => setDynHover(id),
-                      onMouseLeave: () => setDynHover((h) => (h === id ? null : h)),
                       onContextMenu: (e: React.MouseEvent) => {
                         e.preventDefault();
                         e.stopPropagation();
-                        setDynPinned((prev) => {
-                          const next = new Set(prev);
-                          if (next.has(id)) next.delete(id);
-                          else next.add(id);
-                          return next;
-                        });
+                        togglePin();
                       },
                       onDoubleClick: () => {
+                        window.clearTimeout(dynClickTimer.current);
+                        dynClickTimer.current = undefined;
                         // A pulled-out table goes back to the stack; in the stack, the stack's
                         // own (older) offset is cleared.
                         if (dynBlocks[id]) saveDynBlock(id, null);
@@ -1189,6 +1190,18 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
                             /* already released */
                           }
                           dynDragStart.current = null;
+                          if (ev.type === 'pointerup' && !d.moved) {
+                            // A click without moving toggles the zoom, unless it becomes a
+                            // double click (reset), which cancels the pending toggle.
+                            window.clearTimeout(dynClickTimer.current);
+                            dynClickTimer.current =
+                              ev.detail >= 2
+                                ? undefined
+                                : window.setTimeout(() => {
+                                    dynClickTimer.current = undefined;
+                                    togglePin();
+                                  }, DYN_CLICK_DELAY_MS);
+                          }
                           if (ev.type === 'pointerup' && d.moved) saveDynBlock(id, last);
                           setDynDrag(null);
                         };

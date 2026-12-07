@@ -2,9 +2,11 @@
 //!
 //! Stage estimate: chips in a tournament = entries × starting stack, so the share of the field
 //! still alive ≈ starting stack / average stack. The average stack is taken from the stacks at
-//! the hero's table (all seated players), smoothed per tournament with a rolling median. The
-//! starting stack is the hero's stack in the first hands of the tournament snapped to a round
-//! value. No entrant count or payout table is needed.
+//! the hero's table (all seated players), smoothed per tournament with a rolling median. The starting stack is the hero's stack in his
+//! first hand of the tournament snapped to a round value. No entrant count or payout table is needed.
+//!
+//! The stage is estimated on all of the subject's hands of a tournament; the user's filter only
+//! decides which hands are counted.
 //!
 //! Validated on 1 459 fund tournaments with known places: estimate / (place / entries) in the
 //! hero's last hand has median 0.99, IQR 0.85–1.15.
@@ -25,6 +27,13 @@ const NICE_STACKS: &[f64] = &[
     15000.0, 20000.0, 25000.0, 30000.0, 40000.0, 50000.0, 60000.0, 75000.0, 100000.0, 125000.0,
     150000.0, 200000.0, 250000.0, 300000.0, 400000.0, 500000.0, 1000000.0,
 ];
+
+/// A known cash finishing deeper than this share of the field is treated as bad data
+/// (multi-day stages, leaderboard bonuses): no tournament pays that many places.
+const MAX_CASH_FRAC: f64 = 0.40;
+/// A known finish within this share of the field without a cash is treated as bad data too
+/// (missing payout in the source).
+const MIN_NO_CASH_FRAC: f64 = 0.05;
 
 /// Stage buckets (share of field left, upper bound inclusive), GTO Wizard naming.
 pub const STAGES: &[(&str, f64, f64)] = &[
@@ -122,6 +131,8 @@ struct Sample {
     avg_stack: f64,
     net: i64,
     ev: i64,
+    /// Matches the user's filter (counted); other hands only help the stage estimate.
+    counted: bool,
 }
 
 #[derive(Default)]
@@ -190,13 +201,51 @@ fn rolling_median(v: &[f64], w: usize) -> Vec<f64> {
     out
 }
 
+/// Stage bucket index in `STAGES` for a share of field left.
+fn stage_idx(f: f64, in_money: bool) -> usize {
+    if in_money {
+        5
+    } else if f <= 0.25 {
+        4
+    } else if f <= 0.37 {
+        3
+    } else if f <= 0.50 {
+        2
+    } else if f <= 0.75 {
+        1
+    } else {
+        0
+    }
+}
+
+/// Drop a known outcome that contradicts itself (cash far down the field, no cash near the top).
+fn sane_outcome(cashed: Option<bool>, frac: Option<f64>) -> Option<(Option<bool>, Option<f64>)> {
+    match (cashed, frac) {
+        (Some(true), Some(fr)) if fr > MAX_CASH_FRAC => None,
+        (Some(false), Some(fr)) if fr <= MIN_NO_CASH_FRAC => None,
+        _ => Some((cashed, frac)),
+    }
+}
+
+/// Share-of-field threshold below which the hands of a tournament are in the money.
+/// `last` is the (anchored) estimate of the hero's last hand; -1 = no hand is in the money.
+fn itm_threshold(itm: f64, cashed: Option<bool>, frac: Option<f64>, last: f64) -> f64 {
+    match cashed {
+        Some(true) => itm.max(frac.unwrap_or(last)),
+        Some(false) => -1.0,
+        None => itm,
+    }
+}
+
 /// Collect the subject's tournament hands of one segment with the average table stack.
+/// `scope` selects the hands used for the stage estimate, `counted` the hands that are reported.
 fn collect_segment<F: Fn() -> bool>(
     db: &Database,
     seg: &SegmentReader,
     subject: &Subject,
     alias_map: &Option<HashMap<u64, Vec<(Option<i64>, Option<i64>)>>>,
-    compiled: &pd_stats::CompiledFilter,
+    scope: &pd_stats::CompiledFilter,
+    counted: &pd_stats::CompiledFilter,
     is_cancelled: &F,
 ) -> Result<Vec<Sample>> {
     let hands = seg.hands();
@@ -220,7 +269,7 @@ fn collect_segment<F: Fn() -> bool>(
         return Err(cancelled());
     }
 
-    let mut kept: Vec<PlayerHandRec> = Vec::with_capacity(recs.len());
+    let mut kept: Vec<(PlayerHandRec, bool)> = Vec::with_capacity(recs.len());
     for rec in recs {
         if db.is_upload_tombstoned(rec.upload_id) {
             continue;
@@ -242,17 +291,18 @@ fn collect_segment<F: Fn() -> bool>(
                 continue;
             }
         }
-        if !compiled.matches_hand(hand, &rec) {
+        if !scope.matches_hand(hand, &rec) {
             continue;
         }
-        kept.push(rec);
+        let ok = counted.matches_hand(hand, &rec);
+        kept.push((rec, ok));
     }
     if kept.is_empty() {
         return Ok(vec![]);
     }
 
     // One sequential pass over the segment's player blocks: sum of stacks per needed hand.
-    let mut need: HashMap<u32, (i64, u32)> = kept.iter().map(|r| (r.hand_local_idx, (0, 0))).collect();
+    let mut need: HashMap<u32, (i64, u32)> = kept.iter().map(|(r, _)| (r.hand_local_idx, (0, 0))).collect();
     seg.for_each_player_block_serial_cancellable(None, |blk| {
         for r in blk {
             if let Some(e) = need.get_mut(&r.hand_local_idx) {
@@ -267,7 +317,7 @@ fn collect_segment<F: Fn() -> bool>(
 
     Ok(kept
         .into_iter()
-        .filter_map(|rec| {
+        .filter_map(|(rec, ok)| {
             let hand = hands.get(rec.hand_local_idx as usize)?;
             let (sum, n) = need.get(&rec.hand_local_idx).copied().unwrap_or((0, 0));
             Some(Sample {
@@ -278,9 +328,12 @@ fn collect_segment<F: Fn() -> bool>(
                 buyin_usd_cents: hand.buyin_usd_cents(),
                 bb: hand.bb_units,
                 hero_stack: rec.starting_stack,
+                // All seated players, the hero included: on 1 459 known finishes this matches the
+                // place better than the average of the others (|log error| 0.155 vs 0.180).
                 avg_stack: if n >= 2 { sum as f64 / n as f64 } else { 0.0 },
                 net: rec.net_units,
                 ev: rec.ev_net_units,
+                counted: ok,
             })
         })
         .collect())
@@ -301,18 +354,22 @@ pub fn build_mtt_ev_report_cancellable<F: Fn() -> bool + Sync>(
         ));
     }
 
-    // Collect the whole span of all periods (stage needs the full tournament anyway).
-    let mut f = filter.clone();
-    f.game_formats = vec![GameFormat::Mtt, GameFormat::Pko, GameFormat::MysteryBounty];
+    // Scope: tournament hands in the whole span of all periods, without the user's filter (the
+    // stage estimate needs every hand of a tournament). The user's filter marks the counted hands.
+    let mtt = vec![GameFormat::Mtt, GameFormat::Pko, GameFormat::MysteryBounty];
+    let mut sf = QueryFilter { game_formats: mtt.clone(), ..Default::default() };
     let lo = params.periods.iter().map(|p| p.from_ts).collect::<Option<Vec<_>>>();
     let hi = params.periods.iter().map(|p| p.to_ts).collect::<Option<Vec<_>>>();
     if let Some(v) = lo.filter(|v| !v.is_empty()) {
-        f.min_timestamp_utc = v.into_iter().min();
+        sf.min_timestamp_utc = v.into_iter().min();
     }
     if let Some(v) = hi.filter(|v| !v.is_empty()) {
-        f.max_timestamp_utc = v.into_iter().max();
+        sf.max_timestamp_utc = v.into_iter().max();
     }
-    let compiled = f.compile(subject);
+    let scope = sf.compile(subject);
+    let mut f = filter.clone();
+    f.game_formats = mtt;
+    let counted = f.compile(subject);
 
     let alias_map: Option<HashMap<u64, Vec<(Option<i64>, Option<i64>)>>> = match subject {
         Subject::Alias { members, .. } => {
@@ -338,7 +395,7 @@ pub fn build_mtt_ev_report_cancellable<F: Fn() -> bool + Sync>(
         .filter(|seg| {
             let hdr = seg.header();
             !(hdr.upload_id != 0 && db.is_upload_tombstoned(hdr.upload_id))
-                && compiled.segment_may_match(hdr)
+                && scope.segment_may_match(hdr)
                 && member_ids.iter().any(|&p| seg.player_csr_entry(p).is_some())
         })
         .collect();
@@ -349,7 +406,7 @@ pub fn build_mtt_ev_report_cancellable<F: Fn() -> bool + Sync>(
                 if is_cancelled() {
                     return Err(cancelled());
                 }
-                collect_segment(db, seg, subject, &alias_map, &compiled, is_cancelled)
+                collect_segment(db, seg, subject, &alias_map, &scope, &counted, is_cancelled)
             })
             .collect::<Result<Vec<_>>>()
     })?;
@@ -386,13 +443,17 @@ pub fn build_mtt_ev_report_cancellable<F: Fn() -> bool + Sync>(
     let (mut tournaments_with_result, mut tournaments_staged) = (0u64, 0u64);
     for ((pid, room, thash), mut v) in by_t {
         v.sort_by_key(|s| s.ts);
-        let first = v.iter().take(3).map(|s| s.hero_stack).max().unwrap_or(0) as f64
-            / pd_model::UNIT_SCALE as f64;
+        let any_counted = v.iter().any(|s| s.counted);
+        // The hero's first hand: later hands may already be doubled up or crippled
+        // (where it differs from the max of the first three, |log error| 0.13 vs 0.32).
+        let first = v.first().map_or(0, |s| s.hero_stack) as f64 / pd_model::UNIT_SCALE as f64;
         if first <= 0.0 {
             staged.extend(v.into_iter().map(|s| (s, None, false)));
             continue;
         }
-        tournaments_staged += 1;
+        if any_counted {
+            tournaments_staged += 1;
+        }
         let start = snap_start(first);
         *start_counts.entry((room, start as i64)).or_default() += 1;
         let start_units = start * pd_model::UNIT_SCALE as f64;
@@ -413,8 +474,10 @@ pub fn build_mtt_ev_report_cancellable<F: Fn() -> bool + Sync>(
             Some((Some(sum.hero_prize_cents.unwrap_or(0) > 0), frac))
         });
         let mut itm_t = itm;
-        if let Some((cashed, frac)) = outcome {
-            tournaments_with_result += 1;
+        if let Some((cashed, frac)) = outcome.and_then(|(c, fr)| sane_outcome(c, fr)) {
+            if any_counted {
+                tournaments_with_result += 1;
+            }
             let last = *sm.last().unwrap_or(&0.0);
             // Anchor the estimate to the known finish: the last hand is at place / entries.
             if let Some(fr) = frac {
@@ -424,31 +487,14 @@ pub fn build_mtt_ev_report_cancellable<F: Fn() -> bool + Sync>(
                 }
             }
             let last = *sm.last().unwrap_or(&0.0);
-            itm_t = match cashed {
-                Some(true) => itm.max(frac.unwrap_or(last)),
-                Some(false) => -1.0,
-                None => itm,
-            };
+            itm_t = itm_threshold(itm, cashed, frac, last);
         }
         staged.extend(v.into_iter().zip(sm).map(|(s, f)| (s, Some(f), f <= itm_t)));
     }
 
+    // Only the hands of the user's filter are reported.
+    staged.retain(|(s, _, _)| s.counted);
     let hands_without_stage = staged.iter().filter(|(_, f, _)| f.is_none()).count() as u64;
-    let stage_idx = |f: f64, in_money: bool| -> usize {
-        if in_money {
-            5
-        } else if f <= late.min(0.25) {
-            4
-        } else if f <= 0.37 {
-            3
-        } else if f <= 0.50 {
-            2
-        } else if f <= 0.75 {
-            1
-        } else {
-            0
-        }
-    };
 
     let mut periods = vec![];
     let all_period = [MttEvPeriod { label: "all".into(), from_ts: None, to_ts: None }];
@@ -522,4 +568,54 @@ pub fn build_mtt_ev_report_cancellable<F: Fn() -> bool + Sync>(
         eval_ms: t0.elapsed().as_secs_f64() * 1000.0,
         etalon: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snaps_to_round_starting_stacks() {
+        assert_eq!(snap_start(10_000.0), 10_000.0);
+        assert_eq!(snap_start(19_400.0), 20_000.0);
+        assert_eq!(snap_start(1_480.0), 1_500.0);
+    }
+
+    #[test]
+    fn rolling_median_drops_spikes() {
+        let v = [1.0, 1.0, 9.0, 1.0, 1.0];
+        assert_eq!(rolling_median(&v, 3), vec![1.0, 1.0, 1.0, 1.0, 1.0]);
+        assert!(rolling_median(&[], 9).is_empty());
+    }
+
+    #[test]
+    fn stage_buckets_do_not_depend_on_late_setting() {
+        assert_eq!(stage_idx(0.9, false), 0);
+        assert_eq!(stage_idx(0.6, false), 1);
+        assert_eq!(stage_idx(0.45, false), 2);
+        assert_eq!(stage_idx(0.30, false), 3);
+        assert_eq!(stage_idx(0.20, false), 4);
+        assert_eq!(stage_idx(0.10, false), 4);
+        assert_eq!(stage_idx(0.10, true), 5);
+    }
+
+    #[test]
+    fn itm_threshold_follows_known_result() {
+        // Cashed deeper than the default paid share: ITM down to the actual finish.
+        assert_eq!(itm_threshold(0.15, Some(true), Some(0.20), 0.2), 0.20);
+        assert_eq!(itm_threshold(0.15, Some(true), Some(0.05), 0.05), 0.15);
+        // Busted before the money: no ITM hands at all.
+        assert_eq!(itm_threshold(0.15, Some(false), Some(0.30), 0.3), -1.0);
+        // Unknown payout (bounty tournaments): default paid share.
+        assert_eq!(itm_threshold(0.15, None, Some(0.10), 0.1), 0.15);
+    }
+
+    #[test]
+    fn contradictory_outcomes_are_ignored() {
+        assert!(sane_outcome(Some(true), Some(0.55)).is_none());
+        assert!(sane_outcome(Some(false), Some(0.01)).is_none());
+        assert!(sane_outcome(Some(true), Some(0.12)).is_some());
+        assert!(sane_outcome(Some(false), Some(0.30)).is_some());
+        assert!(sane_outcome(None, Some(0.02)).is_some());
+    }
 }

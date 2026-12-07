@@ -197,6 +197,14 @@ enum Commands {
         json: bool,
     },
 
+    /// Research dump: per-hand table stacks for players (tournament stage estimation prototype). CSV to stdout.
+    StageDump {
+        db: PathBuf,
+        /// Comma-separated player ids.
+        #[arg(long)]
+        players: String,
+    },
+
     /// Drill down into exact hands for a stat (Action / Miss / Opp, optional A minus B).
     Hands {
         db: PathBuf,
@@ -665,6 +673,48 @@ fn resolve_initial_db_dir(db_dir: &Path) -> Option<PathBuf> {
         }
     }
     Some(db_dir.to_path_buf())
+}
+
+fn cmd_stage_dump(db_path: &Path, players: &str) -> Result<()> {
+    let db = Database::open_read_only(db_path)?;
+    let ids: Vec<u64> = players
+        .split(',')
+        .filter_map(|x| x.trim().parse().ok())
+        .collect();
+    let out = io::stdout();
+    let mut w = io::BufWriter::new(out.lock());
+    writeln!(w, "pid,thash,room,ts,level,bb,ante,buyin_usd_c,n_players,table_max,hero_stack,sum_stack,net,ev_net")?;
+    for seg in db.segments() {
+        for &pid in &ids {
+            let recs = seg.read_player_hands_ephemeral(pid)?;
+            for r in recs {
+                let Some(h) = seg.hand(r.hand_local_idx) else { continue };
+                if h.format == 0 { continue; }
+                let all = seg.hand_players(r.hand_local_idx);
+                let sum: i64 = all.iter().map(|p| p.starting_stack).sum();
+                writeln!(
+                    w,
+                    "{},{},{},{},{},{},{},{},{},{},{},{},{},{}",
+                    pid,
+                    seg.tournament_hash(r.hand_local_idx),
+                    h.room_id,
+                    h.timestamp_utc,
+                    h.tournament_level,
+                    h.bb_units,
+                    h.ante_units,
+                    h.buyin_usd_cents(),
+                    all.len(),
+                    h.table_max,
+                    r.starting_stack,
+                    sum,
+                    r.net_units,
+                    r.ev_net_units
+                )?;
+            }
+        }
+    }
+    w.flush()?;
+    Ok(())
 }
 
 fn cmd_import(
@@ -1478,6 +1528,8 @@ async fn main() -> Result<()> {
             }
             Ok(())
         }
+
+        Commands::StageDump { db, players } => cmd_stage_dump(&db, &players),
 
         Commands::Hands {
             db,

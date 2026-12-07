@@ -2729,6 +2729,96 @@ fn evaluate_popup_cells(
 }
 
 #[allow(clippy::too_many_arguments)]
+/// Popup cells bound to `MTT_EV_*` keys show the MTT EV report (by tournament stage) for the subject:
+/// `MTT_EV_ALL`, `MTT_EV_TOP<usd>` (buy-in ≥ usd), `MTT_EV_LATE` (≤25% of field left), `MTT_EV_ITM`.
+/// They are not registry stats; their values are computed here once per evaluation.
+const MTT_EV_PREFIX: &str = "MTT_EV_";
+
+fn collect_mtt_ev_keys(cached: &CachedPopup, page_filter: Option<&HashSet<String>>) -> Vec<String> {
+    let mut keys: Vec<String> = Vec::new();
+    for page in &cached.popup.pages {
+        if page_filter.is_some_and(|pf| !pf.contains(&page.id)) {
+            continue;
+        }
+        for cell in &page.cells {
+            if let ImportedCellKind::BoundStat { stat_key, .. } = &cell.content {
+                let k = stat_key.to_ascii_uppercase();
+                if k.starts_with(MTT_EV_PREFIX) && !keys.contains(&k) {
+                    keys.push(k);
+                }
+            }
+        }
+    }
+    keys
+}
+
+fn mtt_ev_stat_results<F: Fn() -> bool + Sync>(
+    db: &pd_storage::Database,
+    subject: &pd_stats::Subject,
+    qf: &pd_stats::QueryFilter,
+    keys: &[String],
+    is_aborted: &F,
+) -> HashMap<String, StatResult> {
+    use pd_antifraud::{build_mtt_ev_report_cancellable, MttEvCell, MttEvParams};
+    let mut out = HashMap::new();
+    if matches!(subject, pd_stats::Subject::AllPlayers | pd_stats::Subject::RoomFilter(_)) {
+        return out;
+    }
+    let to_result = |id: &str, c: &MttEvCell| -> StatResult {
+        let n = c.hands as f64;
+        StatResult {
+            id: id.to_string(),
+            actions: c.hands,
+            opps: c.hands,
+            pct: None,
+            value: c.ev_bb_per_100,
+            ev_net_bb_total: c.ev_bb_per_100.unwrap_or(0.0) * n / 100.0,
+            ev_from_node_bb_total: 0.0,
+            ev_from_street_bb_total: [0.0; 4],
+            net_bb_total: c.bb_per_100.unwrap_or(0.0) * n / 100.0,
+            net_from_node_bb_total: 0.0,
+            net_currency_total: 0.0,
+            ev_currency_total: 0.0,
+            won_any_pot_cases: 0,
+            went_to_sd_cases: 0,
+            won_at_sd_cases: 0,
+            lost_at_sd_cases: 0,
+        }
+    };
+    // One report per distinct "top" threshold (usually one); $50 when no TOP key asks otherwise.
+    let mut tops: Vec<i32> = keys
+        .iter()
+        .filter_map(|k| k.strip_prefix("MTT_EV_TOP"))
+        .filter_map(|v| v.parse::<i32>().ok())
+        .collect();
+    tops.sort_unstable();
+    tops.dedup();
+    if tops.is_empty() {
+        tops.push(50);
+    }
+    for (i, top) in tops.iter().enumerate() {
+        let params = MttEvParams {
+            periods: vec![],
+            top_buyin_cents: top * 100,
+            late_frac: 0.25,
+            itm_frac: 0.15,
+        };
+        let Ok(rep) =
+            build_mtt_ev_report_cancellable(db, subject, String::new(), qf, &params, is_aborted)
+        else {
+            return out;
+        };
+        let Some(p) = rep.periods.first() else { return out };
+        out.insert(format!("MTT_EV_TOP{top}"), to_result(&format!("MTT_EV_TOP{top}"), &p.top));
+        if i == 0 {
+            for (k, c) in [("MTT_EV_ALL", &p.total), ("MTT_EV_LATE", &p.late), ("MTT_EV_ITM", &p.itm)] {
+                out.insert(k.to_string(), to_result(k, c));
+            }
+        }
+    }
+    out
+}
+
 fn build_eval_cell_from_result(
     stat_id: Option<String>,
     res: Option<&StatResult>,
@@ -3062,7 +3152,7 @@ pub async fn evaluate_popup(
             stat_ids.push("HANDS".to_string());
         }
 
-        let results = if stat_ids.is_empty() {
+        let mut results = if stat_ids.is_empty() {
             HashMap::new()
         } else {
             let stat_refs: Vec<&str> = stat_ids.iter().map(String::as_str).collect();
@@ -3075,6 +3165,10 @@ pub async fn evaluate_popup(
                 &is_aborted,
             )?
         };
+        let ev_keys = collect_mtt_ev_keys(&cached, page_filter.as_ref());
+        if !ev_keys.is_empty() {
+            results.extend(mtt_ev_stat_results(&db, &subject, &qf, &ev_keys, &is_aborted));
+        }
         let total_hands = results
             .get("HANDS")
             .map(|r| r.actions)

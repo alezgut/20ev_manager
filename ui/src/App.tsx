@@ -69,6 +69,7 @@ import {
   EMPTY_DATE_RANGE,
   formatDateRangeBadge,
   getUiPref,
+  hasUiPref,
   hydrateUiPrefsFromServer,
   isDateRangeActive,
   normalizeDateRangeSpec,
@@ -84,6 +85,22 @@ const LAST_SUBJECT_BY_DB_KEY = 'h2n5:last-subject-by-db';
 
 function normalizeDbKeyPath(p: string): string {
   return p.trim().replace(/^\\\\\?\\/, '').replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase();
+}
+
+/** Last-used filters of one database (ui pref `db_filters.<db path>`). */
+type SavedFilters = {
+  room?: string;
+  game?: string;
+  format?: string;
+  stackMin?: string;
+  stackMax?: string;
+  buyinMin?: string;
+  buyinMax?: string;
+  onlyUnknown?: boolean;
+};
+
+function filtersPrefKey(dbPath: string): string {
+  return `db_filters.${normalizeDbKeyPath(dbPath)}`;
 }
 
 function parseSavedSubjectEntry(hit: unknown): ActiveSubjectInfo | null {
@@ -482,6 +499,8 @@ export const App: React.FC = () => {
       const seq = ++activateDbSeqRef.current;
       try {
         setSubjectReady(false);
+        // Stop saving filters for the database being left (its room must not be cleared).
+        filtersRestoredForRef.current = null;
         setRoomFilter('');
         const info = await api.activateDatabase(path);
         if (activateDbSeqRef.current !== seq) return;
@@ -1081,6 +1100,9 @@ export const App: React.FC = () => {
   const dbGameTypes = useMemo(() => activeDb?.game_types ?? [], [activeDb]);
   const dbGameFormats = useMemo(() => activeDb?.game_formats ?? [], [activeDb]);
   const lastScopedDbRef = useRef<string | null>(null);
+  // Database whose last-used filters (room, game, format, stacks, buy-ins) were restored; until
+  // then nothing is saved for it, so start-up defaults never overwrite the saved choice.
+  const filtersRestoredForRef = useRef<string | null>(null);
 
   // MTT family grouping: MTT is the top-level tournament discipline (Freezeout + PKO + Mystery together),
   // whereas non-KO tournaments are properly named `Freezeout` whenever PKO / Mystery also exist!
@@ -1214,11 +1236,37 @@ export const App: React.FC = () => {
       lastScopedDbRef.current = curPath;
     }
 
+    // Last-used filters of this database win over the "dominant format" default.
+    if (filtersRestoredForRef.current !== curPath) {
+      filtersRestoredForRef.current = curPath;
+      const saved = getUiPref<SavedFilters | null>(filtersPrefKey(curPath), null);
+      if (saved && typeof saved === 'object') {
+        setRoomFilter((saved.room ?? '') as Room | '');
+        setStackMinBb(saved.stackMin ?? '');
+        setStackMaxBb(saved.stackMax ?? '');
+        setBuyinMinUsd(saved.buyinMin ?? '');
+        setBuyinMaxUsd(saved.buyinMax ?? '');
+        setOnlyUnknownBuyin(!!saved.onlyUnknown);
+        const gameOk = !!saved.game && dbGameTypes.some((g) => g.game_type === saved.game);
+        if (gameOk) setGameFilter(saved.game as GameType);
+        const fmt = saved.format ?? '';
+        const fmtOk =
+          dbGameFormats.length > 1 &&
+          ((fmt === 'all_mtt' && hasMttSubtypes) ||
+            (fmt === 'cash_6max' && dbGameFormats.some((f) => f.game_format === 'cash')) ||
+            (fmt !== '' && dbGameFormats.some((f) => f.game_format === fmt)));
+        if (fmtOk && (gameOk || dbGameTypes.length === 0)) {
+          setFormatFilter(fmt as GameFormat | 'all_mtt' | 'cash_6max');
+          return;
+        }
+      }
+    }
+
     if (dbGameTypes.length > 0) {
       const dominantGame = dbGameTypes.reduce((best, cur) =>
         cur.count > best.count ? cur : best
       ).game_type;
-      if (isNewDb || !dbGameTypes.some((g) => g.game_type === gameFilter)) {
+      if ((isNewDb && !hasUiPref(filtersPrefKey(curPath))) || !dbGameTypes.some((g) => g.game_type === gameFilter)) {
         setGameFilter(dominantGame);
       }
     }
@@ -1249,6 +1297,24 @@ export const App: React.FC = () => {
       }
     }
   }, [activeDb?.path, dbGameTypes, dbGameFormats, hasMttSubtypes, mttFamilyTotalHands, gameFilter, formatFilter]);
+
+  // Remember the filters per database (dates and all-in mode are global prefs of their own).
+  useEffect(() => {
+    const curPath = activeDb?.path;
+    if (!curPath || filtersRestoredForRef.current !== curPath) return;
+    const next: SavedFilters = {
+      room: roomFilter,
+      game: gameFilter,
+      format: formatFilter,
+      stackMin: stackMinBb,
+      stackMax: stackMaxBb,
+      buyinMin: buyinMinUsd,
+      buyinMax: buyinMaxUsd,
+      onlyUnknown: onlyUnknownBuyin,
+    };
+    const key = filtersPrefKey(curPath);
+    if (JSON.stringify(getUiPref(key, null)) !== JSON.stringify(next)) setUiPref(key, next);
+  }, [activeDb?.path, roomFilter, gameFilter, formatFilter, stackMinBb, stackMaxBb, buyinMinUsd, buyinMaxUsd, onlyUnknownBuyin]);
 
   const isCashOnlyScope = useMemo(
     () =>

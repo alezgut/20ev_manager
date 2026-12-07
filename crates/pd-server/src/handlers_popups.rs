@@ -3102,6 +3102,214 @@ pub async fn evaluate_popup(
 }
 
 // ============================================================================
+// Popup subject header (`POST /api/popups/subject-info`)
+// ============================================================================
+
+#[derive(Deserialize, Default)]
+pub struct SubjectInfoRequest {
+    #[serde(default)]
+    pub subject: SubjectSpec,
+    #[serde(default)]
+    pub db_path: Option<String>,
+}
+
+#[derive(Serialize, Default, Clone)]
+pub struct SubjectMemberInfoDto {
+    pub player_id: u64,
+    pub name: String,
+    pub room: String,
+    pub hands: u64,
+    pub tournaments: u64,
+    pub first_ts: Option<i64>,
+    pub last_ts: Option<i64>,
+}
+
+#[derive(Serialize, Default)]
+pub struct SubjectInfoResponse {
+    /// `player`, `alias` or `other` (pool, cohort, rooms: no member breakdown).
+    pub kind: String,
+    pub name: String,
+    pub label: String,
+    pub hands: u64,
+    pub tournaments: u64,
+    pub first_ts: Option<i64>,
+    pub last_ts: Option<i64>,
+    /// Average buy-in over the subject's tournaments with a known buy-in, in USD cents.
+    pub abi_usd_cents: Option<f64>,
+    /// Alias members (or the single player), most hands first.
+    pub members: Vec<SubjectMemberInfoDto>,
+}
+
+/// Who the popup is about: nicknames with rooms and hand counts, period, tournaments and ABI.
+pub async fn popup_subject_info(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<SubjectInfoRequest>,
+) -> ApiResult<Json<SubjectInfoResponse>> {
+    use std::sync::atomic::Ordering;
+
+    let (_db_path, db_arc) = match req.db_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => state.db_by_path(Path::new(p))?,
+        None => state.active_db()?,
+    };
+    let client_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _drop_guard = CancelOnDrop(client_cancelled.clone());
+    let permit = state
+        .heavy_query_sem
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| ApiError::internal("query semaphore closed"))?;
+
+    let state_cl = state.clone();
+    let resp = tokio::task::spawn_blocking(move || -> ApiResult<SubjectInfoResponse> {
+        let _permit = permit;
+        let db = db_arc
+            .read()
+            .map_err(|_| ApiError::internal("db lock poisoned"))?;
+        let (subject, label) = resolve_subject_global(&state_cl, &db, &req.subject)?;
+        let label = strip_nul(&label);
+
+        type Ranges = Vec<(Option<i64>, Option<i64>)>;
+        let (kind, name, ranges): (&str, String, HashMap<u64, Ranges>) = match &subject {
+            pd_stats::Subject::SinglePlayer(pid) => (
+                "player",
+                db.player_name_owned(*pid)
+                    .map(|(_, n)| strip_nul(&n))
+                    .unwrap_or_else(|| label.clone()),
+                HashMap::from([(*pid, vec![(None, None)])]),
+            ),
+            pd_stats::Subject::Alias { name, members } => {
+                let mut m: HashMap<u64, Ranges> = HashMap::new();
+                for mem in members {
+                    m.entry(mem.player_id)
+                        .or_default()
+                        .push((mem.min_timestamp_utc, mem.max_timestamp_utc));
+                }
+                ("alias", strip_nul(name), m)
+            }
+            _ => {
+                return Ok(SubjectInfoResponse {
+                    kind: "other".to_string(),
+                    name: label.clone(),
+                    label,
+                    ..Default::default()
+                })
+            }
+        };
+
+        #[derive(Default)]
+        struct Agg {
+            hands: u64,
+            first: Option<i64>,
+            last: Option<i64>,
+            tournaments: HashSet<(u8, u64)>,
+        }
+        let mut per: HashMap<u64, Agg> = HashMap::new();
+        let mut buyins: HashMap<(u8, u64), i32> = HashMap::new();
+        let wanted: Vec<(u64, Option<i64>, Option<i64>)> =
+            ranges.keys().map(|&pid| (pid, None, None)).collect();
+
+        if !wanted.is_empty() {
+            for seg in db.segments() {
+                if client_cancelled.load(Ordering::Relaxed) {
+                    return Err(ApiError::cancelled("subject info cancelled by client"));
+                }
+                let hdr = seg.header();
+                if hdr.upload_id != 0 && db.is_upload_tombstoned(hdr.upload_id) {
+                    continue;
+                }
+                let hands = seg.hands();
+                for rec in seg.read_multi_player_hands_ephemeral_cancellable(
+                    &wanted,
+                    0,
+                    false,
+                    Some(&client_cancelled),
+                    |_, _, _| true,
+                )? {
+                    if db.is_upload_tombstoned(rec.upload_id) {
+                        continue;
+                    }
+                    let Some(hand) = hands.get(rec.hand_local_idx as usize) else {
+                        continue;
+                    };
+                    let ts = hand.timestamp_utc;
+                    let in_range = ranges.get(&rec.player_id).is_some_and(|rs| {
+                        rs.iter().any(|&(lo, hi)| {
+                            lo.is_none_or(|l| ts >= l) && hi.is_none_or(|h| ts <= h)
+                        })
+                    });
+                    if !in_range {
+                        continue;
+                    }
+                    let a = per.entry(rec.player_id).or_default();
+                    a.hands += 1;
+                    a.first = Some(a.first.map_or(ts, |f| f.min(ts)));
+                    a.last = Some(a.last.map_or(ts, |l| l.max(ts)));
+                    let thash = seg.tournament_hash(rec.hand_local_idx);
+                    if thash != 0 {
+                        let key = (hand.room_id, thash);
+                        a.tournaments.insert(key);
+                        if hand.buyin_is_known() {
+                            buyins.entry(key).or_insert_with(|| hand.buyin_usd_cents());
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut out = SubjectInfoResponse {
+            kind: kind.to_string(),
+            name,
+            label,
+            ..Default::default()
+        };
+        let mut all_tournaments: HashSet<(u8, u64)> = HashSet::new();
+        for (&pid, _) in &ranges {
+            let (room, nick) = db
+                .player_name_owned(pid)
+                .map(|(r, n)| (r.as_str().to_string(), strip_nul(&n)))
+                .unwrap_or_else(|| (String::new(), format!("Player #{pid}")));
+            let a = per.remove(&pid).unwrap_or_default();
+            out.hands += a.hands;
+            out.first_ts = match (out.first_ts, a.first) {
+                (Some(x), Some(y)) => Some(x.min(y)),
+                (x, y) => x.or(y),
+            };
+            out.last_ts = match (out.last_ts, a.last) {
+                (Some(x), Some(y)) => Some(x.max(y)),
+                (x, y) => x.or(y),
+            };
+            out.members.push(SubjectMemberInfoDto {
+                player_id: pid,
+                name: nick,
+                room,
+                hands: a.hands,
+                tournaments: a.tournaments.len() as u64,
+                first_ts: a.first,
+                last_ts: a.last,
+            });
+            all_tournaments.extend(a.tournaments);
+        }
+        out.members
+            .sort_by(|a, b| b.hands.cmp(&a.hands).then_with(|| a.name.cmp(&b.name)));
+        out.tournaments = all_tournaments.len() as u64;
+        let known: Vec<i32> = all_tournaments
+            .iter()
+            .filter_map(|k| buyins.get(k).copied())
+            .collect();
+        if !known.is_empty() {
+            out.abi_usd_cents =
+                Some(known.iter().map(|&c| c as f64).sum::<f64>() / known.len() as f64);
+        }
+        Ok(out)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("subject info task failed: {e}")))??;
+
+    Ok(Json(resp))
+}
+
+// ============================================================================
 // Popup XLSX Export (`GET/POST /api/popups/{id}/export-xlsx`)
 // ============================================================================
 

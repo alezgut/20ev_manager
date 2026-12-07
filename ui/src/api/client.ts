@@ -71,6 +71,7 @@ import type {
   PopupConflictPolicy,
   PopupDetailDto,
   PopupEvaluateResponse,
+  SubjectInfoResponse,
   PopupStatsSearchResponse,
   PopupSummaryDto,
   RawPopupLayout,
@@ -607,6 +608,16 @@ export const api = {
     signal?: AbortSignal
   ) =>
     requestJson<PopupEvaluateResponse>(`/api/popups/${popupId}/evaluate`, {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      signal,
+    }),
+
+  popupSubjectInfo: (
+    payload: { subject: SubjectSpec; db_path?: string | null },
+    signal?: AbortSignal
+  ) =>
+    requestJson<SubjectInfoResponse>('/api/popups/subject-info', {
       method: 'POST',
       body: JSON.stringify(payload),
       signal,

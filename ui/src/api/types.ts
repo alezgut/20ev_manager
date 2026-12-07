@@ -844,6 +844,29 @@ export interface PopupEvaluateResponse {
   cells: Record<string, EvaluatedCellDto>;
 }
 
+export interface SubjectMemberInfo {
+  player_id: number;
+  name: string;
+  room: string;
+  hands: number;
+  tournaments: number;
+  first_ts: number | null;
+  last_ts: number | null;
+}
+
+/** Who a popup is about: nicknames, hands, period, tournaments, ABI (`POST /api/popups/subject-info`). */
+export interface SubjectInfoResponse {
+  kind: 'player' | 'alias' | 'other';
+  name: string;
+  label: string;
+  hands: number;
+  tournaments: number;
+  first_ts: number | null;
+  last_ts: number | null;
+  abi_usd_cents: number | null;
+  members: SubjectMemberInfo[];
+}
+
 /* 6. Stats Catalog, 1-Click Cell Inspector & Live Stat Builder */
 export interface StatCatalogItem {
   id: string;

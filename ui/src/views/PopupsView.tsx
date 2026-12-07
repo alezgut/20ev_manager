@@ -50,6 +50,7 @@ import {
   type PopupCatalogModalMode,
 } from '../components/popups/PopupCatalogModal';
 import { PopupConflictModal } from '../components/popups/PopupConflictModal';
+import { PopupSubjectHeader } from '../components/popups/PopupSubjectHeader';
 import { PopupEditor, type PopupTemplateKind } from '../components/popups/PopupEditor';
 import { useI18n } from '../i18n';
 import { StatBuilderView } from './StatBuilderView';
@@ -3336,6 +3337,14 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
                 )}
               </span>
             </div>
+          ) : null}
+
+          {popupDetail ? (
+            <PopupSubjectHeader
+              subject={subject}
+              dbPath={evalDbPath}
+              refreshKey={`${dbKey}|${subjectsRev}`}
+            />
           ) : null}
 
           <div

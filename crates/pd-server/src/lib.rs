@@ -548,6 +548,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/popups/{id}/raw", get(handlers_popups::get_popup_raw))
         .route("/popups/{id}/duplicate", post(handlers_popups::duplicate_popup))
         .route("/popups/{id}/stats", get(handlers_popups::list_popup_stats))
+        .route("/popups/subject-info", post(handlers_popups::popup_subject_info))
         .route("/popups/{id}/evaluate", post(handlers_popups::evaluate_popup))
         .route(
             "/popups/{id}/export-xlsx",

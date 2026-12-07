@@ -7,6 +7,7 @@ import {
   ExternalLink,
   FileSpreadsheet,
   FolderInput,
+  Hammer,
   LayoutGrid,
   Lock,
   Minus,
@@ -52,6 +53,7 @@ import {
   PopupCatalogModal,
   type PopupCatalogModalMode,
 } from '../components/popups/PopupCatalogModal';
+import { EtalonBuilderModal } from '../components/popups/EtalonBuilderModal';
 import { PopupConflictModal } from '../components/popups/PopupConflictModal';
 import { PopupSubjectHeader } from '../components/popups/PopupSubjectHeader';
 import { PopupEditor, type PopupTemplateKind } from '../components/popups/PopupEditor';
@@ -1734,6 +1736,15 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [etalonId]);
   const etalonCells = etalonId && etalonProfile?.id === etalonId ? etalonProfile.cells : null;
+  const [etalonBuilderOpen, setEtalonBuilderOpen] = useState(false);
+  const refreshEtalons = (built?: EtalonSummary) => {
+    void api
+      .etalonProfiles()
+      .then((r) => setEtalonList(r.profiles))
+      .catch(() => undefined);
+    // A rebuilt profile keeps its id: drop the cached copy so the popup reloads it.
+    if (built && built.id === etalonProfile?.id) setEtalonProfile(null);
+  };
   const chooseEtalon = (id: string) => {
     if (activePopupId == null) return;
     setEtalonChoice((cur) => {
@@ -3357,6 +3368,19 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
                       type="button"
                       className="pop-menu-item"
                       onClick={() => {
+                        closeMoreMenu();
+                        setEtalonBuilderOpen(true);
+                      }}
+                    >
+                      <span className="pop-menu-item-left">
+                        <Hammer size={13} />
+                        {tr('Эталоны…', 'Reference profiles…')}
+                      </span>
+                    </button>
+                    <button
+                      type="button"
+                      className="pop-menu-item"
+                      onClick={() => {
                         toggleSamples();
                         closeMoreMenu();
                       }}
@@ -3906,6 +3930,15 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
         </div>
         );
       })() : null}
+
+      <EtalonBuilderModal
+        open={etalonBuilderOpen}
+        popups={popups.map((p) => ({ popup_id: p.popup_id, name: p.name }))}
+        defaultPopupId={activePopupId}
+        onClose={() => setEtalonBuilderOpen(false)}
+        onChanged={refreshEtalons}
+        onNotify={onNotify}
+      />
 
       {/* H2N3 Config Importer Modal */}
       <H2nImportModal

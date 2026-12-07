@@ -759,8 +759,10 @@ struct PlayerValues {
 
 const VALUES_TTL_SECS: u64 = 300;
 
-fn values_cache() -> &'static Mutex<HashMap<(i64, u64), Arc<PlayerValues>>> {
-    static C: OnceLock<Mutex<HashMap<(i64, u64), Arc<PlayerValues>>>> = OnceLock::new();
+type ValuesCache = HashMap<(Option<PathBuf>, i64, u64), Arc<PlayerValues>>;
+
+fn values_cache() -> &'static Mutex<ValuesCache> {
+    static C: OnceLock<Mutex<ValuesCache>> = OnceLock::new();
     C.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -768,8 +770,9 @@ async fn player_values(
     state: &Arc<AppState>,
     model: &Arc<DynModel>,
     player_id: u64,
+    db_path: Option<&PathBuf>,
 ) -> Option<Arc<PlayerValues>> {
-    let key = (model.popup_id, player_id);
+    let key = (db_path.cloned(), model.popup_id, player_id);
     if let Ok(c) = values_cache().lock() {
         if let Some(v) = c.get(&key) {
             if v.at.elapsed().as_secs() < VALUES_TTL_SECS {
@@ -781,7 +784,9 @@ async fn player_values(
         subject: crate::dto::SubjectSpec::Player { player_id },
         filter: None,
         page_ids: None,
-        db_path: crate::handlers_hud::pinned_hud_db_path(&state)
+        db_path: db_path
+            .cloned()
+            .or_else(|| crate::handlers_hud::pinned_hud_db_path(&state))
             .map(|p| p.display().to_string()),
     };
     let Json(ev) = crate::handlers_popups::evaluate_popup(
@@ -794,11 +799,12 @@ async fn player_values(
     let opps = {
         let model = model.clone();
         let state = state.clone();
+        let db_path = db_path.map(|p| p.display().to_string());
         tokio::task::spawn_blocking(move || -> Option<HashMap<String, u64>> {
             if model.opp_stat_ids.is_empty() {
                 return Some(HashMap::new());
             }
-            let (_, db) = crate::handlers_hud::hud_db(&state).ok()?;
+            let (_, db) = crate::handlers_hud::hud_db_for(&state, db_path.as_deref(), false).ok()?;
             let db = db.read().ok()?;
             let refs: Vec<&str> = model.opp_stat_ids.iter().map(String::as_str).collect();
             let res = StatEngine::compute(
@@ -1145,7 +1151,7 @@ pub async fn hud_dynamic(
         Err(reason) => return Ok(Json(DynTableResponse::inactive(reason))),
     };
 
-    let seats = evaluate_seats(&state, &p, min_hands, hide_folded).await;
+    let seats = evaluate_seats(&state, &p, min_hands, hide_folded, None).await;
     Ok(Json(DynTableResponse {
         active: true,
         reason: None,
@@ -1163,6 +1169,7 @@ async fn evaluate_seats(
     p: &Prepared,
     min_hands: u64,
     hide_folded: bool,
+    db_path: Option<&PathBuf>,
 ) -> Vec<DynSeatDto> {
     let mut seats = Vec::new();
     if hide_folded && p.hero_folded {
@@ -1173,7 +1180,7 @@ async fn evaluate_seats(
             continue;
         }
         let Some(pid) = s.player_id else { continue };
-        let Some(values) = player_values(state, &p.model, pid).await else { continue };
+        let Some(values) = player_values(state, &p.model, pid, db_path).await else { continue };
         if values.total_hands < min_hands {
             continue;
         }
@@ -1395,6 +1402,12 @@ pub struct DynReplayRequest {
     /// plays the hero's role in the HUD conditions. `None`: the hand's own hero.
     #[serde(default)]
     pub viewpoint_seat_no: Option<u8>,
+    /// Database the hand was opened from; `None`: the pinned HUD database.
+    #[serde(default)]
+    pub db_path: Option<String>,
+    /// Read the active database (the replayer's hands come from it).
+    #[serde(default)]
+    pub active_db: bool,
 }
 
 /// Hand text cut after `decisions` decisions: blinds kept, later actions, results and
@@ -1452,9 +1465,11 @@ pub async fn hud_dynamic_replay(
         return Ok(Json(DynTableResponse::inactive("no dynamic HUD selected")));
     };
     let (min_hands, hide_folded) = (cfg.dynamic_min_hands, cfg.dynamic_hide_folded);
+    let (replay_db, _) = crate::handlers_hud::hud_db_for(&state, req.db_path.as_deref(), req.active_db)?;
+    let replay_db = Some(replay_db);
     let st = state.clone();
     let prepared = tokio::task::spawn_blocking(move || -> ApiResult<Result<Prepared, String>> {
-        let (_p, db_arc) = crate::handlers_hud::hud_db(&st)?;
+        let (_p, db_arc) = crate::handlers_hud::hud_db_for(&st, req.db_path.as_deref(), req.active_db)?;
         let db = db_arc.read().map_err(|_| ApiError::internal("db lock poisoned"))?;
         let Some(stored) = db.get_hand_by_uid(req.hand_uid)? else {
             return Ok(Err("hand not found".into()));
@@ -1519,7 +1534,7 @@ pub async fn hud_dynamic_replay(
         Ok(p) => p,
         Err(reason) => return Ok(Json(DynTableResponse::inactive(reason))),
     };
-    let seats = evaluate_seats(&state, &p, min_hands, hide_folded).await;
+    let seats = evaluate_seats(&state, &p, min_hands, hide_folded, replay_db.as_ref()).await;
     Ok(Json(DynTableResponse {
         active: true,
         reason: None,

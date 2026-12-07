@@ -904,10 +904,11 @@ export const api = {
       signal,
     }),
 
-  hudPlayers: (playerIds: number[], signal?: AbortSignal) =>
+  /** `activeDb`: the replayer reads the active database (its hands come from there), not the HUD-pinned one. */
+  hudPlayers: (playerIds: number[], signal?: AbortSignal, activeDb = false) =>
     requestJson<{ players: { player_id: number; stats: HudSeatStats | null }[] }>('/api/hud/players', {
       method: 'POST',
-      body: JSON.stringify({ player_ids: playerIds }),
+      body: JSON.stringify({ player_ids: playerIds, active_db: activeDb }),
       signal,
     }),
 
@@ -923,11 +924,18 @@ export const api = {
     decisions: number,
     street: number,
     viewpointSeatNo: number | null,
-    signal?: AbortSignal
+    signal?: AbortSignal,
+    activeDb = false
   ) =>
     requestJson<HudDynResponse>('/api/hud/dynamic-replay', {
       method: 'POST',
-      body: JSON.stringify({ hand_uid: handUid, decisions, street, viewpoint_seat_no: viewpointSeatNo }),
+      body: JSON.stringify({
+        hand_uid: handUid,
+        decisions,
+        street,
+        viewpoint_seat_no: viewpointSeatNo,
+        active_db: activeDb,
+      }),
       signal,
     }),
 
@@ -952,10 +960,10 @@ export const api = {
       signal,
     }),
 
-  hudPlayerDetail: (playerId: number, signal?: AbortSignal) =>
+  hudPlayerDetail: (playerId: number, signal?: AbortSignal, activeDb = false) =>
     requestJson<HudPlayerDetail>('/api/hud/player-detail', {
       method: 'POST',
-      body: JSON.stringify({ player_id: playerId }),
+      body: JSON.stringify({ player_id: playerId, active_db: activeDb }),
       signal,
     }),
 

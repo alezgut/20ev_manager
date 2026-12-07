@@ -124,6 +124,21 @@ pub fn hud_db(state: &AppState) -> ApiResult<(PathBuf, Arc<std::sync::RwLock<pd_
     state.active_db()
 }
 
+/// Database for a HUD read: the one the caller names, or the active one for the replayer
+/// (it shows hands from the active database, and player ids are per database), else the
+/// pinned table-HUD database.
+pub fn hud_db_for(
+    state: &AppState,
+    db_path: Option<&str>,
+    active_db: bool,
+) -> ApiResult<(PathBuf, Arc<std::sync::RwLock<pd_storage::Database>>)> {
+    match db_path.map(str::trim).filter(|p| !p.is_empty()) {
+        Some(p) => state.db_by_path(std::path::Path::new(p)),
+        None if active_db => state.active_db(),
+        None => hud_db(state),
+    }
+}
+
 pub fn load_hud_config(state: &AppState) -> HudConfig {
     let raw = state
         .global_config
@@ -1157,6 +1172,12 @@ Hero.Nick folds\r\n";
 #[derive(Debug, Deserialize)]
 pub struct HudPlayersRequest {
     pub player_ids: Vec<u64>,
+    /// Replayer: read the active database, where its hands come from.
+    #[serde(default)]
+    pub active_db: bool,
+    /// Database the ids belong to (replayer); `None`: the pinned HUD database.
+    #[serde(default)]
+    pub db_path: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -1177,7 +1198,7 @@ pub async fn hud_players(
     if req.player_ids.len() > 32 {
         return Err(ApiError::bad_request("at most 32 player_ids"));
     }
-    let (_, db) = hud_db(&state)?;
+    let (_, db) = hud_db_for(&state, req.db_path.as_deref(), req.active_db)?;
     let ids = req.player_ids;
     let resp = tokio::task::spawn_blocking(move || -> ApiResult<HudPlayersResponse> {
         let db = db
@@ -1234,6 +1255,12 @@ const HUD_DETAIL_TTL_SECS: u64 = 30;
 #[derive(Debug, Deserialize)]
 pub struct HudDetailRequest {
     pub player_id: u64,
+    /// Replayer: read the active database, where its hands come from.
+    #[serde(default)]
+    pub active_db: bool,
+    /// Database the id belongs to (replayer); `None`: the pinned HUD database.
+    #[serde(default)]
+    pub db_path: Option<String>,
 }
 
 /// One frequency stat: `pct` is `None` without opportunities (rendered as `--`).
@@ -1267,8 +1294,10 @@ pub fn clear_hud_detail_cache() {
     }
 }
 
-fn hud_detail_cache() -> &'static Mutex<HashMap<u64, (std::time::Instant, HudDetailResponse)>> {
-    static C: OnceLock<Mutex<HashMap<u64, (std::time::Instant, HudDetailResponse)>>> =
+type HudDetailCache = HashMap<(String, u64), (std::time::Instant, HudDetailResponse)>;
+
+fn hud_detail_cache() -> &'static Mutex<HudDetailCache> {
+    static C: OnceLock<Mutex<HudDetailCache>> =
         OnceLock::new();
     C.get_or_init(|| Mutex::new(HashMap::new()))
 }
@@ -1278,14 +1307,15 @@ pub async fn hud_player_detail(
     Json(req): Json<HudDetailRequest>,
 ) -> ApiResult<Json<HudDetailResponse>> {
     let pid = req.player_id;
+    let (db_key, db) = hud_db_for(&state, req.db_path.as_deref(), req.active_db)?;
+    let key = (db_key.display().to_string(), pid);
     if let Ok(cache) = hud_detail_cache().lock() {
-        if let Some((at, resp)) = cache.get(&pid) {
+        if let Some((at, resp)) = cache.get(&key) {
             if at.elapsed().as_secs() < HUD_DETAIL_TTL_SECS {
                 return Ok(Json(resp.clone()));
             }
         }
     }
-    let (_, db) = hud_db(&state)?;
     let registry = state.default_registry.clone();
     let gto_template = crate::gto_preflop::active_template(&state);
     let resp = tokio::task::spawn_blocking(move || -> ApiResult<HudDetailResponse> {
@@ -1328,7 +1358,7 @@ pub async fn hud_player_detail(
         if cache.len() > 512 {
             cache.retain(|_, (at, _)| at.elapsed().as_secs() < HUD_DETAIL_TTL_SECS);
         }
-        cache.insert(pid, (std::time::Instant::now(), resp.clone()));
+        cache.insert(key, (std::time::Instant::now(), resp.clone()));
     }
     Ok(Json(resp))
 }

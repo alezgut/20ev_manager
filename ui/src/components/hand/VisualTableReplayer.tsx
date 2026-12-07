@@ -249,7 +249,7 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
     if (ids.length === 0) return undefined;
     const ac = new AbortController();
     api
-      .hudPlayers(ids, ac.signal)
+      .hudPlayers(ids, ac.signal, true)
       .then((r) => setHudStats(new Map(r.players.map((p) => [p.player_id, p.stats]))))
       .catch(() => undefined);
     return () => ac.abort();
@@ -371,7 +371,7 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
     const uid = hand.hand_uid;
     const t = window.setTimeout(() => {
       api
-        .hudDynamicReplay(uid, dynQuery.decisions, dynQuery.street, vp, ac.signal)
+        .hudDynamicReplay(uid, dynQuery.decisions, dynQuery.street, vp, ac.signal, true)
         .then((r) => {
           const m = new Map<number, HudDynSeat>();
           if (r.active) for (const seat of r.seats) if (seat.panels.length > 0) m.set(seat.seat_no, seat);
@@ -1285,6 +1285,7 @@ export const VisualTableReplayer: React.FC<VisualTableReplayerProps> = ({
                           playerId={s.player_id}
                           placement={hudCardPlacement(pos.x / 100, pos.y / 100)}
                           name={s.player_name}
+                          activeDb
                         />
                       </div>
                     ) : null}

@@ -209,28 +209,33 @@ export function hudCardPlacement(x: number, y: number): HudCardPlacement {
  * Hover-card stats: fetched once per player and kept for 30 s (the server caches as long), so
  * moving the mouse over panels again does not rescan the database.
  */
-const detailCache = new Map<number, { at: number; data: HudPlayerDetail }>();
+const detailCache = new Map<string, { at: number; data: HudPlayerDetail }>();
 const DETAIL_TTL_MS = 30_000;
 
-function useHudDetail(playerId: number | null | undefined, active: boolean): HudPlayerDetail | null {
-  const cached = playerId != null ? detailCache.get(playerId) : undefined;
+function useHudDetail(
+  playerId: number | null | undefined,
+  active: boolean,
+  activeDb = false
+): HudPlayerDetail | null {
+  const cacheKey = `${activeDb ? 'a' : 'h'}:${playerId}`;
+  const cached = playerId != null ? detailCache.get(cacheKey) : undefined;
   const [data, setData] = useState<HudPlayerDetail | null>(cached?.data ?? null);
   useEffect(() => {
     if (!active || playerId == null) return undefined;
-    const c = detailCache.get(playerId);
+    const c = detailCache.get(cacheKey);
     if (c) setData(c.data);
     else setData(null);
     if (c && Date.now() - c.at < DETAIL_TTL_MS) return undefined;
     const ac = new AbortController();
     api
-      .hudPlayerDetail(playerId, ac.signal)
+      .hudPlayerDetail(playerId, ac.signal, activeDb)
       .then((d) => {
-        detailCache.set(playerId, { at: Date.now(), data: d });
+        detailCache.set(cacheKey, { at: Date.now(), data: d });
         setData(d);
       })
       .catch(() => undefined);
     return () => ac.abort();
-  }, [playerId, active]);
+  }, [playerId, active, activeDb, cacheKey]);
   return playerId != null && data?.player_id === playerId ? data : null;
 }
 
@@ -538,6 +543,7 @@ export function HudStatPanelBody({
   placement = { vertical: 'below', align: 'center' },
   note,
   name,
+  activeDb = false,
 }: {
   stats: HudSeatStats | null | undefined;
   expanded: boolean;
@@ -548,8 +554,10 @@ export function HudStatPanelBody({
   note?: string;
   /** Nickname for the player note (colour tag + text); omit for incognito seats. */
   name?: string | null;
+  /** Replayer: stats from the active database instead of the HUD-pinned one. */
+  activeDb?: boolean;
 }) {
-  const detail = useHudDetail(playerId, expanded && !!stats);
+  const detail = useHudDetail(playerId, expanded && !!stats, activeDb);
   const notes = usePlayerNotes();
   const key = playerId != null ? noteKey(name) : '';
   const pnote = key ? notes[key] : undefined;

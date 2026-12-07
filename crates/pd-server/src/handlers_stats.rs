@@ -2141,6 +2141,9 @@ pub struct StatsByPlayerRequest {
     pub player_ids: Option<Vec<u64>>,
     #[serde(default)]
     pub filter: Option<FilterSpec>,
+    /// Read this database instead of the active one (e.g. a candidate's own `.pddb`).
+    #[serde(default)]
+    pub db_path: Option<String>,
 }
 
 #[derive(Serialize)]
@@ -2265,7 +2268,10 @@ pub async fn stats_by_player(
     if req.stat_ids.len() > 200 {
         return Err(ApiError::bad_request("maximum 200 stats per by-player scan"));
     }
-    let (_p, db_arc) = state.active_db()?;
+    let (_p, db_arc) = match req.db_path.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        Some(p) => state.db_by_path(std::path::Path::new(p))?,
+        None => state.active_db()?,
+    };
     let client_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
     let _drop_guard = CancelOnDrop(client_cancelled.clone());
     let permit = state

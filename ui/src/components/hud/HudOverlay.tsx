@@ -322,9 +322,11 @@ export function HudOverlay() {
   const regionRaf = useRef<number | null>(null);
   useLayoutEffect(() => {
     if (regionRaf.current !== null) cancelAnimationFrame(regionRaf.current);
-    // While a dynamic table is dragged the clip follows in the frame of the paint (a frame
-    // later leaves a visible trail behind the moving table).
-    if (dynDragRef.current?.moved) {
+    // While a panel or a dynamic table is dragged the clip follows before this frame is painted
+    // (the DOM is already laid out here); a frame later leaves the window's dark backing
+    // visible behind the moving panel. One more pass next frame catches late layout.
+    if (dynDragRef.current?.moved || dragRef.current?.moved) {
+      reportRegion();
       regionRaf.current = requestAnimationFrame(() => {
         regionRaf.current = null;
         reportRegion();

@@ -2946,3 +2946,55 @@ export interface SpinReportRequest {
   filter?: FilterSpec | null;
   max_games_listed?: number;
 }
+
+/* MTT EV report by tournament stage (`POST /api/research/mtt-ev-report`). */
+export interface MttEvPeriod {
+  label: string;
+  from_ts?: number | null;
+  to_ts?: number | null;
+}
+
+export interface MttEvParams {
+  periods: MttEvPeriod[];
+  top_buyin_cents: number;
+  late_frac: number;
+  itm_frac: number;
+}
+
+export interface MttEvCell {
+  hands: number;
+  tournaments: number;
+  ev_bb_per_100: number | null;
+  bb_per_100: number | null;
+}
+
+export interface MttEvPeriodResult {
+  label: string;
+  from_ts: number | null;
+  to_ts: number | null;
+  total: MttEvCell;
+  top: MttEvCell;
+  late: MttEvCell;
+  itm: MttEvCell;
+  stages: [string, MttEvCell][];
+  first_ts: number | null;
+  last_ts: number | null;
+  abi_usd_cents: number | null;
+}
+
+export interface MttEvReport {
+  subject_label: string;
+  params: MttEvParams | null;
+  periods: MttEvPeriodResult[];
+  hands_without_stage: number;
+  start_stacks: [number, number, number][];
+  eval_ms: number;
+}
+
+export interface MttEvReportRequest {
+  subject: SubjectSpec;
+  filter?: FilterSpec | null;
+  params: MttEvParams;
+  db_path?: string | null;
+}
+

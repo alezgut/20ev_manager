@@ -13,6 +13,7 @@ pub mod behavioral;
 pub mod cohorts;
 pub mod error;
 pub mod layers;
+pub mod mtt_ev;
 pub mod research;
 pub mod similarity;
 pub mod spin_blast;
@@ -51,6 +52,10 @@ pub use similarity::{
     ComponentSimilarity, MixedCellTestResult, PairwiseSimilarityReport, PlayerFingerprint,
     SimilarityConfig, ThinningConfig, ThinningModule, ThinningNullReport, POST_STAT_KEYS,
     PRE_STAT_KEYS,
+};
+pub use mtt_ev::{
+    build_mtt_ev_report_cancellable, MttEvCell, MttEvParams, MttEvPeriod, MttEvPeriodResult,
+    MttEvReport,
 };
 pub use spin_blast::{
     build_spin_analytics_report_cancellable, build_spin_blast_profile,

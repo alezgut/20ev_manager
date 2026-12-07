@@ -6,6 +6,7 @@ use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::StatusCode;
 use axum::Json;
 use pd_antifraud::{
+    build_mtt_ev_report_cancellable, MttEvParams, MttEvReport,
     build_spin_analytics_report_cancellable, build_subjects_compare_cancellable,
     CompareStatRowSpec, CompareSubjectSpec, SpinAnalyticsReport, SubjectsComparePayload,
     SubjectsCompareSpec,
@@ -1346,6 +1347,63 @@ pub async fn spin_report(
     .await
     .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
 
+    Ok(Json(resp))
+}
+
+// ============================================================================
+// MTT EV report by tournament stage (`POST /api/research/mtt-ev-report`)
+// ============================================================================
+
+#[derive(Deserialize, Default)]
+pub struct MttEvReportRequest {
+    #[serde(default)]
+    pub subject: SubjectSpec,
+    #[serde(default)]
+    pub filter: Option<FilterSpec>,
+    #[serde(default)]
+    pub params: Option<MttEvParams>,
+    /// Optional database path; the active database when absent.
+    #[serde(default)]
+    pub db_path: Option<String>,
+}
+
+pub async fn mtt_ev_report(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<MttEvReportRequest>,
+) -> ApiResult<Json<MttEvReport>> {
+    let (_p, db_arc) = match req.db_path.as_deref().filter(|p| !p.trim().is_empty()) {
+        Some(p) => state.db_by_path(std::path::Path::new(p))?,
+        None => state.active_db()?,
+    };
+    let client_cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let _drop_guard = CancelOnDrop(client_cancelled.clone());
+    let permit = state
+        .heavy_query_sem
+        .clone()
+        .acquire_owned()
+        .await
+        .map_err(|_| ApiError::internal("query semaphore closed"))?;
+    let state_cl = state.clone();
+    let resp = tokio::task::spawn_blocking(move || -> ApiResult<MttEvReport> {
+        let _permit = permit;
+        let is_aborted = || client_cancelled.load(Ordering::Relaxed);
+        let db = db_arc
+            .read()
+            .map_err(|_| ApiError::internal("db lock poisoned"))?;
+        let (subject, subject_label) = resolve_subject_global(&state_cl, &db, &req.subject)?;
+        let qf = build_query_filter(req.filter.as_ref())?;
+        let params = req.params.clone().unwrap_or_default();
+        Ok(build_mtt_ev_report_cancellable(
+            &db,
+            &subject,
+            subject_label,
+            &qf,
+            &params,
+            &is_aborted,
+        )?)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
     Ok(Json(resp))
 }
 

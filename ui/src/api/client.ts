@@ -100,6 +100,8 @@ import type {
   SizingBucketsConfig,
   SpinAnalyticsReport,
   SpinReportRequest,
+  MttEvReport,
+  MttEvReportRequest,
   StartBrowserAuthResponse,
   StartStudySetRequest,
   StartStudySetResponse,
@@ -484,6 +486,13 @@ export const api = {
 
   getSpinReport: (payload: SpinReportRequest, signal?: AbortSignal) =>
     requestJson<SpinAnalyticsReport>('/api/research/spin-report', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      signal,
+    }),
+
+  getMttEvReport: (payload: MttEvReportRequest, signal?: AbortSignal) =>
+    requestJson<MttEvReport>('/api/research/mtt-ev-report', {
       method: 'POST',
       body: JSON.stringify(payload),
       signal,

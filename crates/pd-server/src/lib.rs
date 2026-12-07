@@ -814,6 +814,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             post(handlers_research::run_research_preset),
         )
         .route("/research/compare", post(handlers_research::compare_subjects))
+        .route("/research/mtt-ev-report", post(handlers_research::mtt_ev_report))
         .route(
             "/research/spin-report",
             post(handlers_research::spin_report),

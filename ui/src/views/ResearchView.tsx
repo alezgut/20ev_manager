@@ -50,12 +50,13 @@ import { BulochkaVychitkaPanel } from '../components/bulochka/BulochkaVychitkaPa
 import { ResearchCompareMatrix } from '../components/research/ResearchCompareMatrix';
 import { PotsReportPanel } from '../components/research/PotsReportPanel';
 import { SpinReportPanel } from '../components/research/SpinReportPanel';
+import { MttEvReportPanel } from '../components/research/MttEvReportPanel';
 import { ResearchFolderTree } from '../components/research/ResearchFolderTree';
 import { ReportCanvas, ReportDisplayToggles } from '../components/research/ReportCanvas';
 import { useI18n } from '../i18n';
 import { FieldScreeningPanel, PlayerSimilarityPanel } from './AntiFraudView';
 
-type ResearchInnerTab = 'scripts' | 'pots' | 'spins' | 'compare' | 'antifraud' | 'vychitka';
+type ResearchInnerTab = 'scripts' | 'pots' | 'spins' | 'mttev' | 'compare' | 'antifraud' | 'vychitka';
 type AntiFraudSubTab = 'screening' | 'similarity';
 
 const AGENT_GUIDE_REL_PATH = 'docs/AGENT-RESEARCH-AND-STATS-GUIDE.md';
@@ -162,6 +163,7 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
   const [innerTab, setInnerTab] = useState<ResearchInnerTab>(isSpinScope ? 'spins' : 'scripts');
   const [potsMounted, setPotsMounted] = useState(false);
   const [spinsMounted, setSpinsMounted] = useState(isSpinScope);
+  const [mttEvMounted, setMttEvMounted] = useState(false);
   const prevSpinScopeRef = useRef(isSpinScope);
   const [loadedPotsPreset, setLoadedPotsPreset] = useState<{
     id: number;
@@ -1008,6 +1010,18 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
           <button
             type="button"
             role="tab"
+            aria-selected={innerTab === 'mttev'}
+            aria-pressed={innerTab === 'mttev'}
+            onClick={() => {
+              setMttEvMounted(true);
+              setInnerTab('mttev');
+            }}
+          >
+            {tr('EV МТТ', 'MTT EV')}
+          </button>
+          <button
+            type="button"
+            role="tab"
             aria-selected={innerTab === 'compare'}
             aria-pressed={innerTab === 'compare'}
             onClick={() => setInnerTab('compare')}
@@ -1109,6 +1123,20 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
             onOpenHand={onOpenHand}
             onOpenGraph={onOpenGraph}
             onOpenStarterSpinPopup={onOpenStarterSpinPopup}
+            onNotify={onNotify}
+          />
+        </div>
+      ) : null}
+
+      {/* INNER TAB: MTT EV by tournament stage (fund report: overall / top / late / ITM) */}
+      {mttEvMounted ? (
+        <div className="pots-tab-slot" style={{ display: innerTab === 'mttev' ? 'flex' : 'none' }}>
+          <MttEvReportPanel
+            dbKey={dbKey}
+            subjectReady={subjectReady}
+            subject={subject}
+            subjectLabel={subjectLabel}
+            filter={filter}
             onNotify={onNotify}
           />
         </div>

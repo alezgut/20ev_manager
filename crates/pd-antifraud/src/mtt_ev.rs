@@ -1,0 +1,464 @@
+//! MTT EV report: EV bb/100 split by tournament stage (GTO Wizard-style "share of field left").
+//!
+//! Stage estimate: chips in a tournament = entries × starting stack, so the share of the field
+//! still alive ≈ starting stack / average stack. The average stack is taken from the stacks at
+//! the hero's table (all seated players), smoothed per tournament with a rolling median. The
+//! starting stack is the hero's stack in the first hands of the tournament snapped to a round
+//! value. No entrant count or payout table is needed.
+//!
+//! Validated on 1 459 fund tournaments with known places: estimate / (place / entries) in the
+//! hero's last hand has median 0.99, IQR 0.85–1.15.
+
+use crate::error::{AntiFraudError, Result};
+use crate::stats_math::antifraud_pool;
+use pd_model::{GameFormat, PlayerHandRec};
+use pd_stats::{QueryFilter, Subject};
+use pd_storage::{Database, SegmentReader};
+use rayon::prelude::*;
+use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
+use std::time::Instant;
+
+/// Round starting stacks the hero's first-hand stack is snapped to (chips).
+const NICE_STACKS: &[f64] = &[
+    1000.0, 1500.0, 2000.0, 2500.0, 3000.0, 4000.0, 5000.0, 6000.0, 7500.0, 10000.0, 12500.0,
+    15000.0, 20000.0, 25000.0, 30000.0, 40000.0, 50000.0, 60000.0, 75000.0, 100000.0, 125000.0,
+    150000.0, 200000.0, 250000.0, 300000.0, 400000.0, 500000.0, 1000000.0,
+];
+
+/// Stage buckets (share of field left, upper bound inclusive), GTO Wizard naming.
+pub const STAGES: &[(&str, f64, f64)] = &[
+    ("100-75", 0.75, f64::INFINITY),
+    ("75-50", 0.50, 0.75),
+    ("50-37", 0.37, 0.50),
+    ("37-25", 0.25, 0.37),
+    ("25-itm", -1.0, 0.25), // upper part of the late stage before ITM; lower bound replaced by itm_frac
+    ("itm", -1.0, -1.0),
+];
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MttEvPeriod {
+    pub label: String,
+    #[serde(default)]
+    pub from_ts: Option<i64>,
+    #[serde(default)]
+    pub to_ts: Option<i64>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct MttEvParams {
+    pub periods: Vec<MttEvPeriod>,
+    /// "Верх": buy-in ≥ this many USD cents (currency ~1:1).
+    pub top_buyin_cents: i32,
+    /// Late stage: share of field left ≤ this (0.25 = 25%).
+    pub late_frac: f64,
+    /// In the money: share of field left ≤ this (≈ paid places share).
+    pub itm_frac: f64,
+}
+
+impl Default for MttEvParams {
+    fn default() -> Self {
+        Self {
+            periods: vec![],
+            top_buyin_cents: 5000,
+            late_frac: 0.25,
+            itm_frac: 0.15,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct MttEvCell {
+    pub hands: u64,
+    pub tournaments: u64,
+    pub ev_bb_per_100: Option<f64>,
+    pub bb_per_100: Option<f64>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct MttEvPeriodResult {
+    pub label: String,
+    pub from_ts: Option<i64>,
+    pub to_ts: Option<i64>,
+    pub total: MttEvCell,
+    pub top: MttEvCell,
+    pub late: MttEvCell,
+    pub itm: MttEvCell,
+    /// Wizard stages in `STAGES` order.
+    pub stages: Vec<(String, MttEvCell)>,
+    pub first_ts: Option<i64>,
+    pub last_ts: Option<i64>,
+    pub abi_usd_cents: Option<i64>,
+}
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct MttEvReport {
+    pub subject_label: String,
+    pub params: Option<MttEvParams>,
+    pub periods: Vec<MttEvPeriodResult>,
+    /// Hands without a stage estimate (no table stacks / no tournament id).
+    pub hands_without_stage: u64,
+    /// Most common starting stacks seen: (room, chips, tournaments).
+    pub start_stacks: Vec<(u8, i64, u64)>,
+    pub eval_ms: f64,
+}
+
+#[derive(Clone, Copy)]
+struct Sample {
+    ts: i64,
+    room: u8,
+    thash: u64,
+    buyin_usd_cents: i32,
+    bb: i64,
+    hero_stack: i64,
+    avg_stack: f64,
+    net: i64,
+    ev: i64,
+}
+
+#[derive(Default)]
+struct Acc {
+    hands: u64,
+    ev_bb: f64,
+    net_bb: f64,
+    tours: HashSet<(u8, u64)>,
+}
+
+impl Acc {
+    fn add(&mut self, s: &Sample) {
+        let bb = s.bb.max(1) as f64;
+        self.hands += 1;
+        self.ev_bb += s.ev as f64 / bb;
+        self.net_bb += s.net as f64 / bb;
+        if s.thash != 0 {
+            self.tours.insert((s.room, s.thash));
+        }
+    }
+    fn cell(&self) -> MttEvCell {
+        let per100 = |v: f64| (self.hands > 0).then(|| v / self.hands as f64 * 100.0);
+        MttEvCell {
+            hands: self.hands,
+            tournaments: self.tours.len() as u64,
+            ev_bb_per_100: per100(self.ev_bb),
+            bb_per_100: per100(self.net_bb),
+        }
+    }
+}
+
+fn cancelled() -> AntiFraudError {
+    AntiFraudError::Stats(pd_stats::StatsError::Cancelled)
+}
+
+fn snap_start(v: f64) -> f64 {
+    let mut best = NICE_STACKS[0];
+    let mut err = f64::INFINITY;
+    for &s in NICE_STACKS {
+        let e = (s - v).abs() / s;
+        if e < err {
+            err = e;
+            best = s;
+        }
+    }
+    best
+}
+
+fn rolling_median(v: &[f64], w: usize) -> Vec<f64> {
+    let half = w / 2;
+    let mut out = Vec::with_capacity(v.len());
+    let mut buf: Vec<f64> = Vec::with_capacity(w);
+    for i in 0..v.len() {
+        let lo = i.saturating_sub(half);
+        let hi = (i + half + 1).min(v.len());
+        buf.clear();
+        buf.extend_from_slice(&v[lo..hi]);
+        buf.sort_by(|a, b| a.partial_cmp(b).unwrap_or(std::cmp::Ordering::Equal));
+        let n = buf.len();
+        out.push(if n % 2 == 1 {
+            buf[n / 2]
+        } else {
+            (buf[n / 2 - 1] + buf[n / 2]) / 2.0
+        });
+    }
+    out
+}
+
+/// Collect the subject's tournament hands of one segment with the average table stack.
+fn collect_segment<F: Fn() -> bool>(
+    db: &Database,
+    seg: &SegmentReader,
+    subject: &Subject,
+    alias_map: &Option<HashMap<u64, Vec<(Option<i64>, Option<i64>)>>>,
+    compiled: &pd_stats::CompiledFilter,
+    is_cancelled: &F,
+) -> Result<Vec<Sample>> {
+    let hands = seg.hands();
+    let recs: Vec<PlayerHandRec> = match subject {
+        Subject::SinglePlayer(pid) => seg.read_player_hands_ephemeral(*pid)?,
+        Subject::Cohort { player_ids, .. } => {
+            let members: Vec<(u64, Option<i64>, Option<i64>)> =
+                player_ids.iter().map(|&p| (p, None, None)).collect();
+            seg.read_multi_player_hands_ephemeral_cancellable(&members, 0, false, None, |_, _, _| true)?
+        }
+        Subject::Alias { .. } => {
+            let members: Vec<(u64, Option<i64>, Option<i64>)> = alias_map
+                .as_ref()
+                .map(|m| m.keys().map(|&p| (p, None, None)).collect())
+                .unwrap_or_default();
+            seg.read_multi_player_hands_ephemeral_cancellable(&members, 0, false, None, |_, _, _| true)?
+        }
+        Subject::AllPlayers | Subject::RoomFilter(_) => vec![],
+    };
+    if is_cancelled() {
+        return Err(cancelled());
+    }
+
+    let mut kept: Vec<PlayerHandRec> = Vec::with_capacity(recs.len());
+    for rec in recs {
+        if db.is_upload_tombstoned(rec.upload_id) {
+            continue;
+        }
+        let Some(hand) = hands.get(rec.hand_local_idx as usize) else { continue };
+        if db.is_upload_tombstoned(hand.upload_id) {
+            continue;
+        }
+        if let Subject::Alias { .. } = subject {
+            let ok = alias_map.as_ref().is_some_and(|m| {
+                m.get(&rec.player_id).is_some_and(|ranges| {
+                    ranges.iter().any(|&(lo, hi)| {
+                        lo.is_none_or(|l| hand.timestamp_utc >= l)
+                            && hi.is_none_or(|h| hand.timestamp_utc <= h)
+                    })
+                })
+            });
+            if !ok {
+                continue;
+            }
+        }
+        if !compiled.matches_hand(hand, &rec) {
+            continue;
+        }
+        kept.push(rec);
+    }
+    if kept.is_empty() {
+        return Ok(vec![]);
+    }
+
+    // One sequential pass over the segment's player blocks: sum of stacks per needed hand.
+    let mut need: HashMap<u32, (i64, u32)> = kept.iter().map(|r| (r.hand_local_idx, (0, 0))).collect();
+    seg.for_each_player_block_serial_cancellable(None, |blk| {
+        for r in blk {
+            if let Some(e) = need.get_mut(&r.hand_local_idx) {
+                e.0 += r.starting_stack;
+                e.1 += 1;
+            }
+        }
+    })?;
+    if is_cancelled() {
+        return Err(cancelled());
+    }
+
+    Ok(kept
+        .into_iter()
+        .filter_map(|rec| {
+            let hand = hands.get(rec.hand_local_idx as usize)?;
+            let (sum, n) = need.get(&rec.hand_local_idx).copied().unwrap_or((0, 0));
+            Some(Sample {
+                ts: hand.timestamp_utc,
+                room: hand.room_id,
+                thash: seg.tournament_hash(rec.hand_local_idx),
+                buyin_usd_cents: hand.buyin_usd_cents(),
+                bb: hand.bb_units,
+                hero_stack: rec.starting_stack,
+                avg_stack: if n >= 2 { sum as f64 / n as f64 } else { 0.0 },
+                net: rec.net_units,
+                ev: rec.ev_net_units,
+            })
+        })
+        .collect())
+}
+
+pub fn build_mtt_ev_report_cancellable<F: Fn() -> bool + Sync>(
+    db: &Database,
+    subject: &Subject,
+    subject_label: String,
+    filter: &QueryFilter,
+    params: &MttEvParams,
+    is_cancelled: &F,
+) -> Result<MttEvReport> {
+    let t0 = Instant::now();
+    if matches!(subject, Subject::AllPlayers | Subject::RoomFilter(_)) {
+        return Err(AntiFraudError::InvalidParameter(
+            "EV-отчёт МТТ строится по игроку, алиасу или группе, а не по всему пулу".into(),
+        ));
+    }
+
+    // Collect the whole span of all periods (stage needs the full tournament anyway).
+    let mut f = filter.clone();
+    f.game_formats = vec![GameFormat::Mtt, GameFormat::Pko, GameFormat::MysteryBounty];
+    let lo = params.periods.iter().map(|p| p.from_ts).collect::<Option<Vec<_>>>();
+    let hi = params.periods.iter().map(|p| p.to_ts).collect::<Option<Vec<_>>>();
+    if let Some(v) = lo.filter(|v| !v.is_empty()) {
+        f.min_timestamp_utc = v.into_iter().min();
+    }
+    if let Some(v) = hi.filter(|v| !v.is_empty()) {
+        f.max_timestamp_utc = v.into_iter().max();
+    }
+    let compiled = f.compile(subject);
+
+    let alias_map: Option<HashMap<u64, Vec<(Option<i64>, Option<i64>)>>> = match subject {
+        Subject::Alias { members, .. } => {
+            let mut m: HashMap<u64, Vec<(Option<i64>, Option<i64>)>> = HashMap::new();
+            for mem in members {
+                m.entry(mem.player_id)
+                    .or_default()
+                    .push((mem.min_timestamp_utc, mem.max_timestamp_utc));
+            }
+            Some(m)
+        }
+        _ => None,
+    };
+    let member_ids: Vec<u64> = match subject {
+        Subject::SinglePlayer(p) => vec![*p],
+        Subject::Cohort { player_ids, .. } => player_ids.clone(),
+        _ => alias_map.as_ref().map(|m| m.keys().copied().collect()).unwrap_or_default(),
+    };
+
+    let segs: Vec<&SegmentReader> = db
+        .segments()
+        .iter()
+        .filter(|seg| {
+            let hdr = seg.header();
+            !(hdr.upload_id != 0 && db.is_upload_tombstoned(hdr.upload_id))
+                && compiled.segment_may_match(hdr)
+                && member_ids.iter().any(|&p| seg.player_csr_entry(p).is_some())
+        })
+        .collect();
+
+    let parts: Vec<Vec<Sample>> = antifraud_pool().install(|| {
+        segs.par_iter()
+            .map(|seg| {
+                if is_cancelled() {
+                    return Err(cancelled());
+                }
+                collect_segment(db, seg, subject, &alias_map, &compiled, is_cancelled)
+            })
+            .collect::<Result<Vec<_>>>()
+    })?;
+
+    // Group by tournament, estimate share of field left per hand.
+    let mut by_t: HashMap<(u8, u64), Vec<Sample>> = HashMap::new();
+    let mut loose: Vec<Sample> = vec![];
+    for s in parts.into_iter().flatten() {
+        if s.thash == 0 || s.avg_stack <= 0.0 {
+            loose.push(s);
+        } else {
+            by_t.entry((s.room, s.thash)).or_default().push(s);
+        }
+    }
+    let mut staged: Vec<(Sample, Option<f64>)> = loose.into_iter().map(|s| (s, None)).collect();
+    let mut start_counts: HashMap<(u8, i64), u64> = HashMap::new();
+    for (_, mut v) in by_t {
+        v.sort_by_key(|s| s.ts);
+        let first = v.iter().take(3).map(|s| s.hero_stack).max().unwrap_or(0) as f64
+            / pd_model::UNIT_SCALE as f64;
+        if first <= 0.0 {
+            staged.extend(v.into_iter().map(|s| (s, None)));
+            continue;
+        }
+        let start = snap_start(first);
+        *start_counts.entry((v[0].room, start as i64)).or_default() += 1;
+        let start_units = start * pd_model::UNIT_SCALE as f64;
+        let raw: Vec<f64> = v.iter().map(|s| start_units / s.avg_stack).collect();
+        let sm = rolling_median(&raw, 9);
+        staged.extend(v.into_iter().zip(sm).map(|(s, f)| (s, Some(f))));
+    }
+
+    let hands_without_stage = staged.iter().filter(|(_, f)| f.is_none()).count() as u64;
+    let itm = params.itm_frac;
+    let late = params.late_frac.max(itm);
+    let stage_idx = |f: f64| -> usize {
+        if f <= itm {
+            5
+        } else if f <= late.min(0.25) {
+            4
+        } else if f <= 0.37 {
+            3
+        } else if f <= 0.50 {
+            2
+        } else if f <= 0.75 {
+            1
+        } else {
+            0
+        }
+    };
+
+    let mut periods = vec![];
+    let all_period = [MttEvPeriod { label: "all".into(), from_ts: None, to_ts: None }];
+    let plist: &[MttEvPeriod] = if params.periods.is_empty() { &all_period } else { &params.periods };
+    for p in plist {
+        if is_cancelled() {
+            return Err(cancelled());
+        }
+        let (mut total, mut top, mut lt, mut it) =
+            (Acc::default(), Acc::default(), Acc::default(), Acc::default());
+        let mut st: Vec<Acc> = (0..STAGES.len()).map(|_| Acc::default()).collect();
+        let (mut first_ts, mut last_ts) = (None::<i64>, None::<i64>);
+        let mut buyins: HashMap<(u8, u64), i32> = HashMap::new();
+        for (s, f) in &staged {
+            if p.from_ts.is_some_and(|x| s.ts < x) || p.to_ts.is_some_and(|x| s.ts > x) {
+                continue;
+            }
+            total.add(s);
+            first_ts = Some(first_ts.map_or(s.ts, |x| x.min(s.ts)));
+            last_ts = Some(last_ts.map_or(s.ts, |x| x.max(s.ts)));
+            if s.thash != 0 && s.buyin_usd_cents > 0 {
+                buyins.insert((s.room, s.thash), s.buyin_usd_cents);
+            }
+            if s.buyin_usd_cents >= params.top_buyin_cents {
+                top.add(s);
+            }
+            if let Some(f) = f {
+                if *f <= late {
+                    lt.add(s);
+                }
+                if *f <= itm {
+                    it.add(s);
+                }
+                st[stage_idx(*f)].add(s);
+            }
+        }
+        let abi = (!buyins.is_empty())
+            .then(|| buyins.values().map(|&c| c as i64).sum::<i64>() / buyins.len() as i64);
+        periods.push(MttEvPeriodResult {
+            label: p.label.clone(),
+            from_ts: p.from_ts,
+            to_ts: p.to_ts,
+            total: total.cell(),
+            top: top.cell(),
+            late: lt.cell(),
+            itm: it.cell(),
+            stages: STAGES
+                .iter()
+                .zip(st.iter())
+                .map(|((k, _, _), a)| (k.to_string(), a.cell()))
+                .collect(),
+            first_ts,
+            last_ts,
+            abi_usd_cents: abi,
+        });
+    }
+
+    let mut start_stacks: Vec<(u8, i64, u64)> =
+        start_counts.into_iter().map(|((r, s), n)| (r, s, n)).collect();
+    start_stacks.sort_by(|a, b| b.2.cmp(&a.2));
+    start_stacks.truncate(12);
+
+    Ok(MttEvReport {
+        subject_label,
+        params: Some(params.clone()),
+        periods,
+        hands_without_stage,
+        start_stacks,
+        eval_ms: t0.elapsed().as_secs_f64() * 1000.0,
+    })
+}

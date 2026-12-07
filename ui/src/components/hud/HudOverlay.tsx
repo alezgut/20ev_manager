@@ -174,16 +174,6 @@ export function HudOverlay() {
   const [dyn, setDyn] = useState<HudDynResponse | null>(null);
   const [cfg, setCfg] = useState<HudConfig | null>(null);
   const [hoverSeat, setHoverSeat] = useState<number | null>(null);
-  /** Cards pinned open by a left click on the capsule, keyed "seat:nick" (a new player in the
-   * seat does not inherit the pin). Not persisted. */
-  const [pinned, setPinned] = useState<ReadonlySet<string>>(() => new Set());
-  const togglePin = useCallback((key: string) => {
-    setPinned((prev) => {
-      const next = new Set(prev);
-      if (!next.delete(key)) next.add(key);
-      return next;
-    });
-  }, []);
   const rootRef = useRef<HTMLDivElement | null>(null);
   const lastRegion = useRef<string>('');
   const popupIdRef = useRef<number | null>(null);
@@ -529,6 +519,15 @@ export function HudOverlay() {
     setPosVersion((v) => v + 1);
   };
 
+  const resetPos = (slot: number) => {
+    try {
+      window.localStorage.removeItem(posKey(tableMax, slot));
+    } catch {
+      /* ignore */
+    }
+    setPosVersion((v) => v + 1);
+  };
+
   return (
     <div
       ref={rootRef}
@@ -749,22 +748,20 @@ export function HudOverlay() {
                 setDrag(null);
               }}
               onContextMenu={(e) => {
-                // Right click pins / unpins the card (it used to reset the panel position).
                 e.preventDefault();
-                togglePin(`${seat.seat_no}:${seat.name}`);
+                resetPos(idx);
               }}
             >
               <HudStatPanelBody
                 stats={st}
-                expanded={(hoverSeat === seat.seat_no || pinned.has(`${seat.seat_no}:${seat.name}`)) && !drag}
-                pinned={pinned.has(`${seat.seat_no}:${seat.name}`)}
+                expanded={hoverSeat === seat.seat_no && !drag}
                 playerId={seat.player_id}
                 placement={hudCardPlacement(pos.x, pos.y)}
                 name={seat.sitting_stats ? null : seat.name}
                 note={
                   seat.sitting_stats
                     ? 'инкогнито: только эта сессия'
-                    : 'клик — попап · ПКМ — закрепить'
+                    : 'клик — попап · ПКМ — сброс места'
                 }
               />
             </div>

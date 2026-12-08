@@ -1610,8 +1610,14 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
         return result.by_pot_type;
       case 'hand_strength':
         return result.by_hand_strength ?? [];
-      case 'river_spr':
-        return result.by_river_spr ?? [];
+      case 'river_spr': {
+        // Each SPR row followed by its hero-river-strength sub-rows (key `spr:strength`).
+        const sub = result.by_river_spr_strength ?? [];
+        return (result.by_river_spr ?? []).flatMap((row) => [
+          row,
+          ...sub.filter((x) => x.key.startsWith(`${row.key}:`) && x.hands > 0),
+        ]);
+      }
       case 'mtt_entries':
         return [];
     }
@@ -3224,15 +3230,24 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                         const isSelected = activeDrill?.key === rowKey;
                         const wr = r.bb_per_100 ?? 0;
                         const barW = r.hands > 0 ? Math.min(44, (Math.abs(wr) / maxAbsBb100) * 44) : 0;
+                        const isSubRow = breakdownTab === 'river_spr' && r.key.includes(':');
+                        const rowLabel = isSubRow ? r.label.split(' · ').slice(1).join(' · ') || r.label : r.label;
                         return (
                           <tr
                             key={r.key}
                             className={`${r.hands > 0 ? 'pots-row-click' : 'pots-row-empty'} ${isSelected ? 'pots-row-active' : ''}`}
                             onClick={() => handleSelectBucketRow(breakdownTab, r, idx)}
                           >
-                            <td style={{ fontWeight: 600, whiteSpace: 'nowrap' }}>
+                            <td
+                              style={{
+                                fontWeight: isSubRow ? 400 : 600,
+                                whiteSpace: 'nowrap',
+                                paddingLeft: isSubRow ? 26 : undefined,
+                              }}
+                              className={isSubRow ? 'faint' : undefined}
+                            >
                               <div style={{ display: 'inline-flex', alignItems: 'center', gap: 7 }}>
-                                <span>{r.label}</span>
+                                <span>{rowLabel}</span>
                                 {r.hands > 0 ? (
                                   <span
                                     className="pots-mini-bar"

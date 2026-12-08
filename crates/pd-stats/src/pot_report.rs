@@ -563,6 +563,9 @@ pub struct PotReportResult {
     /// River SPR (effective stack / pot at hero's first river decision): `< 1`, `1–1.2`, `> 1.2`.
     #[serde(default)]
     pub by_river_spr: Vec<PotBucketRow>,
+    /// River SPR × hero's river hand strength group; key `"<spr_key>:<strength_key>"`.
+    #[serde(default)]
+    pub by_river_spr_strength: Vec<PotBucketRow>,
     pub top_won: Vec<PotTopHand>,
     pub top_lost: Vec<PotTopHand>,
     pub largest_pots: Vec<PotTopHand>,
@@ -1081,6 +1084,8 @@ struct AnalyzedHand {
     river_spr_bucket: u8,
     river_bet: bool,
     river_bet_folded: bool,
+    /// Hero's river hand strength group (`RIVER_STRENGTH_ROWS` index), `0xFF` without a river decision.
+    river_strength_group: u8,
     /// After a called/raised river bet: 1 = hero won, 0 = split, −1 = hero lost or folded.
     river_outcome: i8,
     /// Result of the river money alone for a called/raised river bet, bb.
@@ -1404,6 +1409,13 @@ fn analyze_hand(
     if river.triple_barrel_bb {
         stas_mask |= StasFilterTag::TripleBarrelBb.bit();
     }
+    let river_strength_group = if river.spr_bucket == RIVER_SPR_NONE {
+        RIVER_SPR_NONE
+    } else {
+        river_strength_group(
+            crate::distributions::resolve_postflop_strength_slot(hand, player, pd_model::Street::River),
+        )
+    };
     let (river_outcome, river_value_bb) = river_called_outcome(&river, player.net_units, invested_bb, bb);
 
     AnalyzedHand {
@@ -1434,6 +1446,7 @@ fn analyze_hand(
         river_spr_bucket: river.spr_bucket,
         river_bet: river.river_bet,
         river_bet_folded: river.river_bet_folded,
+        river_strength_group,
         river_outcome,
         river_value_bb,
     }
@@ -1468,6 +1481,45 @@ const RIVER_SPR_ROWS: [(&str, &str); 3] = [
     ("spr_1_1_2", "SPR 1–1.2"),
     ("spr_gt_1_2", "SPR > 1.2"),
 ];
+
+/// Hero's river hand strength, grouped for value analysis.
+const RIVER_STRENGTH_ROWS: [(&str, &str); 6] = [
+    ("two_pair_plus", "Две пары+"),
+    ("top_pair_strong", "Топ-пара (сил.) / оверпара"),
+    ("top_pair_weak", "Топ-пара (сл. кикер)"),
+    ("mid_pair", "Средняя / слабая пара"),
+    ("no_pair", "Без пары"),
+    ("unknown", "Карты неизвестны"),
+];
+
+/// H2N 19-slot strength (see `H2N_STRENGTH_META`) → `RIVER_STRENGTH_ROWS` index.
+#[inline]
+fn river_strength_group(slot: Option<u8>) -> u8 {
+    match slot {
+        Some(13..=18) => 0,
+        Some(11 | 12) => 1,
+        Some(10) => 2,
+        Some(6..=9) => 3,
+        Some(0..=5) => 4,
+        _ => 5,
+    }
+}
+
+/// Drill key `spr_key` or `spr_key:strength_key` against a hand's buckets.
+#[inline]
+fn river_spr_drill_matches(key: &str, spr_bucket: u8, strength_group: u8) -> bool {
+    let (spr_key, strength_key) = match key.trim().split_once(':') {
+        Some((a, b)) => (a, Some(b)),
+        None => (key.trim(), None),
+    };
+    if river_spr_bucket_from_key(spr_key) != Some(spr_bucket) {
+        return false;
+    }
+    match strength_key {
+        None => true,
+        Some(k) => RIVER_STRENGTH_ROWS.iter().position(|(rk, _)| *rk == k) == Some(strength_group as usize),
+    }
+}
 
 /// `< 1` strictly, `[1; 1.2]` inclusive, `> 1.2` strictly; SPR is rounded to 0.01 first.
 #[inline]
@@ -1804,6 +1856,8 @@ pub struct CachedPotHand {
     pub hole_cards: [u8; 6],
     /// `RIVER_SPR_*` bucket of the hand (`RIVER_SPR_NONE` without a hero river decision).
     pub river_spr_bucket: u8,
+    /// `RIVER_STRENGTH_ROWS` index of hero's river hand (`0xFF` without a river decision).
+    pub river_strength_group: u8,
 }
 
 #[derive(Clone, Debug)]
@@ -1827,6 +1881,7 @@ struct ReportState {
     by_hand_strength: Vec<BucketAcc>, // len H2N_STRENGTH_SLOTS
     hand_strength_unknown: BucketAcc,
     by_river_spr: Vec<BucketAcc>, // len RIVER_SPR_ROWS.len()
+    by_river_spr_strength: Vec<BucketAcc>, // len RIVER_SPR_ROWS.len() * RIVER_STRENGTH_ROWS.len()
     top_won: TopHandBuf,
     top_lost: TopHandBuf,
     largest_pots: TopHandBuf,
@@ -1876,6 +1931,9 @@ impl ReportState {
             by_hand_strength,
             hand_strength_unknown: BucketAcc::new(),
             by_river_spr: (0..RIVER_SPR_ROWS.len()).map(|_| BucketAcc::new()).collect(),
+            by_river_spr_strength: (0..RIVER_SPR_ROWS.len() * RIVER_STRENGTH_ROWS.len())
+                .map(|_| BucketAcc::new())
+                .collect(),
             top_won: TopHandBuf::new(),
             top_lost: TopHandBuf::new(),
             largest_pots: TopHandBuf::new(),
@@ -1929,6 +1987,9 @@ impl ReportState {
         self.hand_strength_unknown
             .merge(other.hand_strength_unknown, sample_cap);
         for (a, b) in self.by_river_spr.iter_mut().zip(other.by_river_spr) {
+            a.merge(b, sample_cap);
+        }
+        for (a, b) in self.by_river_spr_strength.iter_mut().zip(other.by_river_spr_strength) {
             a.merge(b, sample_cap);
         }
         if top_cap > 0 {
@@ -2353,6 +2414,7 @@ fn record_matched_hand(
                 strength_slot: a.strength_slot,
                 hole_cards: player.hole_cards,
                 river_spr_bucket: a.river_spr_bucket,
+                river_strength_group: a.river_strength_group,
             });
         }
     }
@@ -2422,6 +2484,13 @@ fn record_matched_hand(
     if spec.sections.by_river_spr {
         if let Some(b) = st.by_river_spr.get_mut(a.river_spr_bucket as usize) {
             b.add(a, sample_cap);
+        }
+        if (a.river_spr_bucket as usize) < RIVER_SPR_ROWS.len()
+            && (a.river_strength_group as usize) < RIVER_STRENGTH_ROWS.len()
+        {
+            let idx = a.river_spr_bucket as usize * RIVER_STRENGTH_ROWS.len()
+                + a.river_strength_group as usize;
+            st.by_river_spr_strength[idx].add(a, sample_cap);
         }
     }
     if spec.sections.top_hands && top_cap > 0 {
@@ -4382,6 +4451,20 @@ fn finalize_report(
     } else {
         Vec::new()
     };
+    let by_river_spr_strength = if sections.by_river_spr {
+        st.by_river_spr_strength
+            .into_iter()
+            .enumerate()
+            .filter(|(_, acc)| acc.hands > 0)
+            .map(|(i, acc)| {
+                let (sk, sl) = RIVER_SPR_ROWS[i / RIVER_STRENGTH_ROWS.len()];
+                let (hk, hl) = RIVER_STRENGTH_ROWS[i % RIVER_STRENGTH_ROWS.len()];
+                acc.into_row(format!("{sk}:{hk}"), format!("{sl} · {hl}"), sample_cap)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     let top_won = st.top_won.finish(top_cap, cmp_won);
     let top_lost = st.top_lost.finish(top_cap, cmp_lost);
@@ -4403,6 +4486,7 @@ fn finalize_report(
         by_stas_filters,
         by_hand_strength,
         by_river_spr,
+        by_river_spr_strength,
         top_won,
         top_lost,
         largest_pots,
@@ -4580,6 +4664,15 @@ pub fn pot_report_to_dashboard_json(title: &str, res: &PotReportResult) -> serde
             is_cash,
         ));
     }
+    if !res.by_river_spr_strength.is_empty() {
+        blocks.push(bucket_rows_to_table_block(
+            "by_river_spr_strength",
+            "SPR ривера × сила руки",
+            &res.by_river_spr_strength,
+            s,
+            is_cash,
+        ));
+    }
     if !res.top_won.is_empty() {
         blocks.push(top_hands_to_table_block(
             "top_won",
@@ -4742,7 +4835,7 @@ fn matches_drill(a: &AnalyzedHand, drill: &PotBucketDrill) -> bool {
         },
         PotBucketDrill::HandStrength { slot, .. } => a.strength_slot == *slot,
         PotBucketDrill::RiverSpr { key } => {
-            river_spr_bucket_from_key(key) == Some(a.river_spr_bucket)
+            river_spr_drill_matches(key, a.river_spr_bucket, a.river_strength_group)
         }
     }
 }
@@ -4852,7 +4945,7 @@ fn matches_cached_drill(c: &CachedPotHand, drill: &PotBucketDrill) -> bool {
         }
         PotBucketDrill::HandStrength { slot, .. } => c.strength_slot == *slot,
         PotBucketDrill::RiverSpr { key } => {
-            river_spr_bucket_from_key(key) == Some(c.river_spr_bucket)
+            river_spr_drill_matches(key, c.river_spr_bucket, c.river_strength_group)
         }
     }
 }
@@ -6233,6 +6326,19 @@ mod tests {
         assert_eq!(river_spr_bucket(0.99), RIVER_SPR_LT_1);
         assert_eq!(river_spr_bucket(1.204), RIVER_SPR_1_TO_1_2);
         assert_eq!(river_spr_bucket(1.21), RIVER_SPR_GT_1_2);
+
+        assert_eq!(river_strength_group(Some(13)), 0);
+        assert_eq!(river_strength_group(Some(18)), 0);
+        assert_eq!(river_strength_group(Some(12)), 1);
+        assert_eq!(river_strength_group(Some(10)), 2);
+        assert_eq!(river_strength_group(Some(9)), 3);
+        assert_eq!(river_strength_group(Some(6)), 3);
+        assert_eq!(river_strength_group(Some(5)), 4);
+        assert_eq!(river_strength_group(None), 5);
+        assert!(river_spr_drill_matches("spr_lt_1", RIVER_SPR_LT_1, 3));
+        assert!(river_spr_drill_matches("spr_lt_1:mid_pair", RIVER_SPR_LT_1, 3));
+        assert!(!river_spr_drill_matches("spr_lt_1:no_pair", RIVER_SPR_LT_1, 3));
+        assert!(!river_spr_drill_matches("spr_gt_1_2:mid_pair", RIVER_SPR_LT_1, 3));
     }
 
     #[test]

@@ -2000,6 +2000,8 @@ export interface PotReportResult {
   by_stas_filters: PotBucketRow[];
   by_hand_strength?: PotBucketRow[];
   by_river_spr?: PotBucketRow[];
+  /** River SPR × hero river hand strength; key `spr_key:strength_key`. */
+  by_river_spr_strength?: PotBucketRow[];
   top_won: PotTopHand[];
   top_lost: PotTopHand[];
   largest_pots: PotTopHand[];

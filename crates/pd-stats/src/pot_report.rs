@@ -146,16 +146,21 @@ pub enum StasFilterTag {
     /// Tournament bust (`is_tourney && starting_stack + net_units <= 100`)
     #[serde(rename = "bust")]
     Bust,
+    /// Hero open-raised an unopened pot, only the BB called, then hero bet flop, turn and river
+    /// heads-up (BB checked to hero and called the flop/turn bets).
+    #[serde(rename = "triple_barrel_bb", alias = "3barrel_bb")]
+    TripleBarrelBb,
 }
 
 impl StasFilterTag {
-    pub const ALL: [Self; 6] = [
+    pub const ALL: [Self; 7] = [
         Self::Net2To13,
         Self::Net13To30,
         Self::NetGt30,
         Self::Way3Flop,
         Self::AllinPf,
         Self::Bust,
+        Self::TripleBarrelBb,
     ];
 
     pub const fn bit(self) -> u8 {
@@ -166,6 +171,7 @@ impl StasFilterTag {
             Self::Way3Flop => 1 << 3,
             Self::AllinPf => 1 << 4,
             Self::Bust => 1 << 5,
+            Self::TripleBarrelBb => 1 << 6,
         }
     }
 
@@ -177,6 +183,7 @@ impl StasFilterTag {
             Self::Way3Flop => "way3_flop",
             Self::AllinPf => "allin_pf",
             Self::Bust => "bust",
+            Self::TripleBarrelBb => "triple_barrel_bb",
         }
     }
 
@@ -188,6 +195,7 @@ impl StasFilterTag {
             Self::Way3Flop => "3-way на флопе",
             Self::AllinPf => "Олл-ин префлоп",
             Self::Bust => "Вылет (MTT)",
+            Self::TripleBarrelBb => "3 барреля vs BB",
         }
     }
 }
@@ -230,6 +238,8 @@ pub struct PotReportSections {
     #[serde(default = "default_true")]
     pub by_hand_strength: bool,
     #[serde(default = "default_true")]
+    pub by_river_spr: bool,
+    #[serde(default = "default_true")]
     pub top_hands: bool,
 }
 
@@ -243,6 +253,7 @@ impl Default for PotReportSections {
             by_pot_type: true,
             by_stas_filters: true,
             by_hand_strength: true,
+            by_river_spr: true,
             top_hands: true,
         }
     }
@@ -380,6 +391,12 @@ pub struct PotBucketRow {
     pub min_net_bb: Option<f64>,
     pub max_net_bb: Option<f64>,
     pub std_dev_bb: Option<f64>,
+    /// Hands where hero made the first bet on the river.
+    #[serde(default)]
+    pub river_bet_hands: u64,
+    /// Share of those river bets that got no call (every opponent folded), %.
+    #[serde(default)]
+    pub river_fold_pct: Option<f64>,
     pub sample_hand_uids: Vec<u64>,
 }
 
@@ -533,6 +550,9 @@ pub struct PotReportResult {
     pub by_stas_filters: Vec<PotBucketRow>,
     #[serde(default)]
     pub by_hand_strength: Vec<PotBucketRow>,
+    /// River SPR (effective stack / pot at hero's first river decision): `< 1`, `1–1.2`, `> 1.2`.
+    #[serde(default)]
+    pub by_river_spr: Vec<PotBucketRow>,
     pub top_won: Vec<PotTopHand>,
     pub top_lost: Vec<PotTopHand>,
     pub largest_pots: Vec<PotTopHand>,
@@ -570,6 +590,8 @@ struct BucketAcc {
     wwsf_won_count: u64,
     min_net_bb: f64,
     max_net_bb: f64,
+    river_bet_hands: u64,
+    river_fold_hands: u64,
     /// Deterministic bounded sample prioritized by `|net_bb|` (score, hand_uid).
     samples: Vec<(f64, u64)>,
 }
@@ -600,6 +622,8 @@ impl BucketAcc {
             wwsf_won_count: 0,
             min_net_bb: f64::INFINITY,
             max_net_bb: f64::NEG_INFINITY,
+            river_bet_hands: 0,
+            river_fold_hands: 0,
             samples: Vec::new(),
         }
     }
@@ -660,6 +684,12 @@ impl BucketAcc {
         if h.net_bb > self.max_net_bb {
             self.max_net_bb = h.net_bb;
         }
+        if h.river_bet {
+            self.river_bet_hands += 1;
+            if h.river_bet_folded {
+                self.river_fold_hands += 1;
+            }
+        }
         if sample_cap > 0 {
             let score = h.net_bb.abs() + h.pot_bb * 0.01;
             push_top_sample(&mut self.samples, (score, h.hand_uid), sample_cap);
@@ -708,6 +738,8 @@ impl BucketAcc {
         if other.max_net_bb > self.max_net_bb {
             self.max_net_bb = other.max_net_bb;
         }
+        self.river_bet_hands += other.river_bet_hands;
+        self.river_fold_hands += other.river_fold_hands;
         if sample_cap > 0 && !other.samples.is_empty() {
             self.samples.extend(other.samples);
             trim_top_samples(&mut self.samples, sample_cap);
@@ -746,6 +778,8 @@ impl BucketAcc {
                 min_net_bb: None,
                 max_net_bb: None,
                 std_dev_bb: None,
+                river_bet_hands: 0,
+                river_fold_pct: None,
                 sample_hand_uids: Vec::new(),
             };
         }
@@ -803,6 +837,14 @@ impl BucketAcc {
             min_net_bb: Some(round2(self.min_net_bb)),
             max_net_bb: Some(round2(self.max_net_bb)),
             std_dev_bb: Some(round2(std_dev)),
+            river_bet_hands: self.river_bet_hands,
+            river_fold_pct: if self.river_bet_hands > 0 {
+                Some(round1(
+                    self.river_fold_hands as f64 * 100.0 / self.river_bet_hands as f64,
+                ))
+            } else {
+                None
+            },
             sample_hand_uids,
         }
     }
@@ -988,6 +1030,10 @@ struct AnalyzedHand {
     busted: bool,
     stas_mask: u8,
     strength_slot: Option<u8>,
+    /// River SPR bucket (`RIVER_SPR_*`), `RIVER_SPR_NONE` when hero had no river decision.
+    river_spr_bucket: u8,
+    river_bet: bool,
+    river_bet_folded: bool,
 }
 
 fn analyze_hand(
@@ -1303,6 +1349,10 @@ fn analyze_hand(
     if busted {
         stas_mask |= StasFilterTag::Bust.bit();
     }
+    let river = analyze_river_line(events, hero_seat, bb_seat);
+    if river.triple_barrel_bb {
+        stas_mask |= StasFilterTag::TripleBarrelBb.bit();
+    }
 
     AnalyzedHand {
         hand_uid: hand.hand_uid,
@@ -1329,6 +1379,166 @@ fn analyze_hand(
         busted,
         stas_mask,
         strength_slot,
+        river_spr_bucket: river.spr_bucket,
+        river_bet: river.river_bet,
+        river_bet_folded: river.river_bet_folded,
+    }
+}
+
+pub const RIVER_SPR_LT_1: u8 = 0;
+pub const RIVER_SPR_1_TO_1_2: u8 = 1;
+pub const RIVER_SPR_GT_1_2: u8 = 2;
+pub const RIVER_SPR_NONE: u8 = 0xFF;
+const RIVER_SPR_ROWS: [(&str, &str); 3] = [
+    ("spr_lt_1", "SPR < 1"),
+    ("spr_1_1_2", "SPR 1–1.2"),
+    ("spr_gt_1_2", "SPR > 1.2"),
+];
+
+/// `< 1` strictly, `[1; 1.2]` inclusive, `> 1.2` strictly; SPR is rounded to 0.01 first.
+#[inline]
+fn river_spr_bucket(spr: f64) -> u8 {
+    let r = (spr * 100.0).round() / 100.0;
+    if r < 1.0 {
+        RIVER_SPR_LT_1
+    } else if r <= 1.2 {
+        RIVER_SPR_1_TO_1_2
+    } else {
+        RIVER_SPR_GT_1_2
+    }
+}
+
+#[inline]
+fn river_spr_bucket_from_key(key: &str) -> Option<u8> {
+    RIVER_SPR_ROWS
+        .iter()
+        .position(|(k, _)| *k == key.trim())
+        .map(|i| i as u8)
+}
+
+struct RiverLineInfo {
+    triple_barrel_bb: bool,
+    spr_bucket: u8,
+    river_bet: bool,
+    river_bet_folded: bool,
+}
+
+#[inline]
+fn ev_is_bet_like(act: ActionKind, flags: u32) -> bool {
+    matches!(act, ActionKind::Bet | ActionKind::Raise)
+        || (act == ActionKind::AllIn && (flags & ev_flags::IS_AGGRESSIVE) != 0)
+}
+
+/// River SPR at hero's first river decision, hero's first-bet-on-river outcome, and the line
+/// "hero open-raises an unopened pot → only the BB calls → hero bets flop, turn and river"
+/// (BB checks to hero on every street and calls the flop and turn bets).
+fn analyze_river_line(events: &[EventV2Rec], hero_seat: u8, bb_seat: u8) -> RiverLineInfo {
+    let mut spr_bucket = RIVER_SPR_NONE;
+    let mut river_bet = false;
+    let mut river_called = false;
+    let mut river_aggr_seen = false;
+
+    let mut line_ok = hero_seat != bb_seat && bb_seat != 0xFF;
+    let mut opened = false;
+    let mut bb_called = false;
+    let mut cur_street: u8 = 0;
+    let mut hero_bet_on_street = [false; 4];
+
+    for ev in events {
+        let act = ActionKind::from_u8(ev.action);
+        if !act.is_decision() {
+            continue;
+        }
+        let st = ev.street;
+        if st > 3 {
+            continue;
+        }
+        let seat = ev.actor_seat;
+        let is_hero = seat == hero_seat;
+        let bet_like = ev_is_bet_like(act, ev.flags);
+
+        // River SPR and fold-to-river-bet (independent of the line).
+        if st == 3 {
+            if is_hero && spr_bucket == RIVER_SPR_NONE {
+                let pot = if ev.street_initial_pot > 0 {
+                    ev.street_initial_pot
+                } else {
+                    ev.pot_before
+                };
+                if pot > 0 && ev.eff_stack_at_decision > 0 {
+                    spr_bucket = river_spr_bucket(ev.eff_stack_at_decision as f64 / pot as f64);
+                }
+            }
+            if is_hero && bet_like && !river_aggr_seen {
+                river_bet = true;
+            } else if !is_hero && river_bet && act != ActionKind::Fold {
+                river_called = true;
+            }
+            if bet_like {
+                river_aggr_seen = true;
+            }
+        }
+
+        if !line_ok {
+            continue;
+        }
+        if st != cur_street {
+            if cur_street == 0 && !(opened && bb_called) {
+                line_ok = false;
+                continue;
+            }
+            if cur_street >= 1 && !hero_bet_on_street[cur_street as usize] {
+                line_ok = false;
+                continue;
+            }
+            cur_street = st;
+        }
+        if st == 0 {
+            if !opened {
+                if is_hero {
+                    if bet_like {
+                        opened = true;
+                    } else {
+                        line_ok = false;
+                    }
+                } else if act != ActionKind::Fold {
+                    line_ok = false;
+                }
+            } else if is_hero {
+                line_ok = false; // hero acts again preflop = faced a re-raise
+            } else if seat == bb_seat {
+                if act == ActionKind::Call && !bb_called {
+                    bb_called = true;
+                } else {
+                    line_ok = false;
+                }
+            } else if act != ActionKind::Fold {
+                line_ok = false;
+            }
+            continue;
+        }
+        if !hero_bet_on_street[st as usize] {
+            if is_hero {
+                if bet_like {
+                    hero_bet_on_street[st as usize] = true;
+                } else {
+                    line_ok = false;
+                }
+            } else if !(seat == bb_seat && act == ActionKind::Check) {
+                line_ok = false;
+            }
+        } else if st < 3 && !(seat == bb_seat && act == ActionKind::Call) {
+            line_ok = false;
+        }
+    }
+    RiverLineInfo {
+        triple_barrel_bb: line_ok
+            && hero_bet_on_street[1]
+            && hero_bet_on_street[2]
+            && hero_bet_on_street[3],
+        spr_bucket,
+        river_bet,
+        river_bet_folded: river_bet && !river_called,
     }
 }
 
@@ -1498,6 +1708,8 @@ pub struct CachedPotHand {
     pub hole_len: u8,
     pub strength_slot: Option<u8>,
     pub hole_cards: [u8; 6],
+    /// `RIVER_SPR_*` bucket of the hand (`RIVER_SPR_NONE` without a hero river decision).
+    pub river_spr_bucket: u8,
 }
 
 #[derive(Clone, Debug)]
@@ -1517,9 +1729,10 @@ struct ReportState {
     by_stack: Vec<BucketAcc>,
     by_pot: Vec<BucketAcc>,
     by_pot_type: Vec<BucketAcc>, // len 9
-    by_stas: Vec<BucketAcc>,     // len 6
+    by_stas: Vec<BucketAcc>,     // len StasFilterTag::ALL.len()
     by_hand_strength: Vec<BucketAcc>, // len H2N_STRENGTH_SLOTS
     hand_strength_unknown: BucketAcc,
+    by_river_spr: Vec<BucketAcc>, // len RIVER_SPR_ROWS.len()
     top_won: TopHandBuf,
     top_lost: TopHandBuf,
     largest_pots: TopHandBuf,
@@ -1544,8 +1757,8 @@ impl ReportState {
         for _ in 0..9 {
             by_pot_type.push(BucketAcc::new());
         }
-        let mut by_stas = Vec::with_capacity(6);
-        for _ in 0..6 {
+        let mut by_stas = Vec::with_capacity(StasFilterTag::ALL.len());
+        for _ in 0..StasFilterTag::ALL.len() {
             by_stas.push(BucketAcc::new());
         }
         let mut by_hand_strength =
@@ -1568,6 +1781,7 @@ impl ReportState {
             by_stas,
             by_hand_strength,
             hand_strength_unknown: BucketAcc::new(),
+            by_river_spr: (0..RIVER_SPR_ROWS.len()).map(|_| BucketAcc::new()).collect(),
             top_won: TopHandBuf::new(),
             top_lost: TopHandBuf::new(),
             largest_pots: TopHandBuf::new(),
@@ -1620,6 +1834,9 @@ impl ReportState {
         }
         self.hand_strength_unknown
             .merge(other.hand_strength_unknown, sample_cap);
+        for (a, b) in self.by_river_spr.iter_mut().zip(other.by_river_spr) {
+            a.merge(b, sample_cap);
+        }
         if top_cap > 0 {
             self.top_won
                 .merge(other.top_won, top_cap, cmp_won, |h| h.net_bb);
@@ -1751,6 +1968,11 @@ fn passes_cheap_prefilter(hand: &HandRec, raw_rec: &PlayerHandRec, spec: &PotRep
             }
             StasFilterTag::AllinPf => {
                 if no_flop {
+                    return false;
+                }
+            }
+            StasFilterTag::TripleBarrelBb => {
+                if hand.board_lens[0] < 5 || (flags & pf_flags::PFR) == 0 {
                     return false;
                 }
             }
@@ -2036,6 +2258,7 @@ fn record_matched_hand(
                 hole_len: player.hole_len,
                 strength_slot: a.strength_slot,
                 hole_cards: player.hole_cards,
+                river_spr_bucket: a.river_spr_bucket,
             });
         }
     }
@@ -2100,6 +2323,11 @@ fn record_matched_hand(
             st.by_hand_strength[slot as usize].add(a, sample_cap);
         } else {
             st.hand_strength_unknown.add(a, sample_cap);
+        }
+    }
+    if spec.sections.by_river_spr {
+        if let Some(b) = st.by_river_spr.get_mut(a.river_spr_bucket as usize) {
+            b.add(a, sample_cap);
         }
     }
     if spec.sections.top_hands && top_cap > 0 {
@@ -4051,6 +4279,16 @@ fn finalize_report(
         Vec::new()
     };
 
+    let by_river_spr = if sections.by_river_spr {
+        st.by_river_spr
+            .into_iter()
+            .zip(RIVER_SPR_ROWS)
+            .map(|(acc, (k, lbl))| acc.into_row(k.to_string(), lbl.to_string(), sample_cap))
+            .collect()
+    } else {
+        Vec::new()
+    };
+
     let top_won = st.top_won.finish(top_cap, cmp_won);
     let top_lost = st.top_lost.finish(top_cap, cmp_lost);
     let largest_pots = st.largest_pots.finish(top_cap, cmp_largest_pot);
@@ -4070,6 +4308,7 @@ fn finalize_report(
         by_pot_type,
         by_stas_filters,
         by_hand_strength,
+        by_river_spr,
         top_won,
         top_lost,
         largest_pots,
@@ -4099,6 +4338,7 @@ fn bucket_rows_to_table_block(
                 "mean_pot": r.mean_pot_bb,
                 "mean_inv": r.mean_invested_bb,
                 "win_pct": r.win_pct,
+                "river_fold_pct": r.river_fold_pct,
                 "sample_hand_uids": r.sample_hand_uids,
             })
         })
@@ -4120,6 +4360,7 @@ fn bucket_rows_to_table_block(
         serde_json::json!({ "key": "mean_pot", "label": "Ср. банк", "format": "bb" }),
         serde_json::json!({ "key": "mean_inv", "label": "Ср. влож.", "format": "bb" }),
         serde_json::json!({ "key": "win_pct", "label": "Win %", "format": "pct" }),
+        serde_json::json!({ "key": "river_fold_pct", "label": "Фолд на ривер-бет", "format": "pct" }),
     ]);
     serde_json::json!({
         "id": id,
@@ -4230,6 +4471,15 @@ pub fn pot_report_to_dashboard_json(title: &str, res: &PotReportResult) -> serde
             is_cash,
         ));
     }
+    if !res.by_river_spr.is_empty() {
+        blocks.push(bucket_rows_to_table_block(
+            "by_river_spr",
+            "SPR ривера",
+            &res.by_river_spr,
+            s,
+            is_cash,
+        ));
+    }
     if !res.top_won.is_empty() {
         blocks.push(top_hands_to_table_block(
             "top_won",
@@ -4318,6 +4568,10 @@ pub enum PotBucketDrill {
         #[serde(default)]
         street: HandStrengthStreet,
     },
+    /// Row key of `by_river_spr` (`spr_lt_1` / `spr_1_1_2` / `spr_gt_1_2`).
+    RiverSpr {
+        key: String,
+    },
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -4387,6 +4641,9 @@ fn matches_drill(a: &AnalyzedHand, drill: &PotBucketDrill) -> bool {
             _ => true,
         },
         PotBucketDrill::HandStrength { slot, .. } => a.strength_slot == *slot,
+        PotBucketDrill::RiverSpr { key } => {
+            river_spr_bucket_from_key(key) == Some(a.river_spr_bucket)
+        }
     }
 }
 
@@ -4494,6 +4751,9 @@ fn matches_cached_drill(c: &CachedPotHand, drill: &PotBucketDrill) -> bool {
             }
         }
         PotBucketDrill::HandStrength { slot, .. } => c.strength_slot == *slot,
+        PotBucketDrill::RiverSpr { key } => {
+            river_spr_bucket_from_key(key) == Some(c.river_spr_bucket)
+        }
     }
 }
 
@@ -5698,6 +5958,112 @@ mod tests {
             eff_stack_vpiped: 0,
             actor_invested_before: 0,
         }
+    }
+
+    #[test]
+    fn triple_barrel_vs_bb_line_river_spr_and_fold() {
+        // seats: 0 = SB, 1 = BB, 2 = hero (BTN), 3 = CO
+        let ev = |street: u8, seat: u8, act: ActionKind| -> EventV2Rec {
+            let mut e = zero_event();
+            e.street = street;
+            e.actor_seat = seat;
+            e.action = act as u8;
+            e
+        };
+        let river_hero = |kind: ActionKind, pot: i64, eff: i64| -> EventV2Rec {
+            let mut e = ev(3, 2, kind);
+            e.street_initial_pot = pot;
+            e.pot_before = pot;
+            e.eff_stack_at_decision = eff;
+            e
+        };
+        let mut post_sb = ev(0, 0, ActionKind::PostSb);
+        post_sb.amount = 50;
+        let mut post_bb = ev(0, 1, ActionKind::PostBb);
+        post_bb.amount = 100;
+        let base = |river: Vec<EventV2Rec>| -> Vec<EventV2Rec> {
+            let mut v = vec![
+                post_sb,
+                post_bb,
+                ev(0, 3, ActionKind::Fold),
+                ev(0, 2, ActionKind::Raise),
+                ev(0, 0, ActionKind::Fold),
+                ev(0, 1, ActionKind::Call),
+                ev(1, 1, ActionKind::Check),
+                ev(1, 2, ActionKind::Bet),
+                ev(1, 1, ActionKind::Call),
+                ev(2, 1, ActionKind::Check),
+                ev(2, 2, ActionKind::Bet),
+                ev(2, 1, ActionKind::Call),
+                ev(3, 1, ActionKind::Check),
+            ];
+            v.extend(river);
+            v
+        };
+
+        // BB folds to the river bet, SPR exactly 1.2 -> middle bucket.
+        let r = analyze_river_line(
+            &base(vec![river_hero(ActionKind::Bet, 1000, 1200), ev(3, 1, ActionKind::Fold)]),
+            2,
+            1,
+        );
+        assert!(r.triple_barrel_bb);
+        assert!(r.river_bet && r.river_bet_folded);
+        assert_eq!(r.spr_bucket, RIVER_SPR_1_TO_1_2);
+
+        // BB calls the river: line holds, not a fold; SPR 0.8 -> `< 1`.
+        let r = analyze_river_line(
+            &base(vec![river_hero(ActionKind::Bet, 1000, 800), ev(3, 1, ActionKind::Call)]),
+            2,
+            1,
+        );
+        assert!(r.triple_barrel_bb && r.river_bet && !r.river_bet_folded);
+        assert_eq!(r.spr_bucket, RIVER_SPR_LT_1);
+
+        // River all-in jam counts as the third barrel; SPR 1.5 -> `> 1.2`.
+        let mut jam = river_hero(ActionKind::AllIn, 1000, 1500);
+        jam.flags = ev_flags::IS_AGGRESSIVE;
+        let r = analyze_river_line(&base(vec![jam, ev(3, 1, ActionKind::Fold)]), 2, 1);
+        assert!(r.triple_barrel_bb && r.river_bet_folded);
+        assert_eq!(r.spr_bucket, RIVER_SPR_GT_1_2);
+
+        // Hero checks the river: no third barrel.
+        let r = analyze_river_line(
+            &base(vec![river_hero(ActionKind::Check, 1000, 1500), ev(3, 1, ActionKind::Check)]),
+            2,
+            1,
+        );
+        assert!(!r.triple_barrel_bb && !r.river_bet);
+        assert_eq!(r.spr_bucket, RIVER_SPR_GT_1_2);
+
+        // A limper before hero: not an open raise from an unopened pot.
+        let mut v = base(vec![river_hero(ActionKind::Bet, 1000, 1500), ev(3, 1, ActionKind::Fold)]);
+        v[2] = ev(0, 3, ActionKind::Call);
+        assert!(!analyze_river_line(&v, 2, 1).triple_barrel_bb);
+
+        // SB calls too (multiway) -> not the line.
+        let mut v = base(vec![river_hero(ActionKind::Bet, 1000, 1500), ev(3, 1, ActionKind::Fold)]);
+        v[4] = ev(0, 0, ActionKind::Call);
+        assert!(!analyze_river_line(&v, 2, 1).triple_barrel_bb);
+
+        // BB check-raises the flop -> not the line.
+        let mut v = base(vec![river_hero(ActionKind::Bet, 1000, 1500), ev(3, 1, ActionKind::Fold)]);
+        v[8] = ev(1, 1, ActionKind::Raise);
+        assert!(!analyze_river_line(&v, 2, 1).triple_barrel_bb);
+
+        // BB donks the turn -> not the line.
+        let mut v = base(vec![river_hero(ActionKind::Bet, 1000, 1500), ev(3, 1, ActionKind::Fold)]);
+        v[9] = ev(2, 1, ActionKind::Bet);
+        assert!(!analyze_river_line(&v, 2, 1).triple_barrel_bb);
+
+        // Hero is the BB himself -> never the line.
+        assert!(!analyze_river_line(&base(Vec::new()), 1, 1).triple_barrel_bb);
+
+        // Buckets: rounding to 0.01.
+        assert_eq!(river_spr_bucket(0.999), RIVER_SPR_1_TO_1_2);
+        assert_eq!(river_spr_bucket(0.99), RIVER_SPR_LT_1);
+        assert_eq!(river_spr_bucket(1.204), RIVER_SPR_1_TO_1_2);
+        assert_eq!(river_spr_bucket(1.21), RIVER_SPR_GT_1_2);
     }
 
     #[test]

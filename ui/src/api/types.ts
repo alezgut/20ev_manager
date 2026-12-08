@@ -1744,7 +1744,14 @@ export type TriFilter = 'any' | 'only' | 'exclude';
 export type FlopPlayersFilter = 'any' | 'hu' | 'three_way' | 'multiway';
 export type PotReportStackBasis = 'effective' | 'own';
 export type PotTypeFilter = 'unopened' | 'limped' | 'srp' | 'three_bet' | 'four_bet_plus' | 'bvb';
-export type StasFilterTag = 'net_2_13' | 'net_13_30' | 'net_gt_30' | 'way3_flop' | 'allin_pf' | 'bust';
+export type StasFilterTag =
+  | 'net_2_13'
+  | 'net_13_30'
+  | 'net_gt_30'
+  | 'way3_flop'
+  | 'allin_pf'
+  | 'bust'
+  | 'triple_barrel_bb';
 export type PotHandsSort =
   | 'won_desc'
   | 'lost_asc'
@@ -1771,7 +1778,8 @@ export type PotBucketDrill =
   | { kind: 'pot_bucket'; min_bb?: number | null; max_bb?: number | null }
   | { kind: 'stas_tag'; tag: StasFilterTag }
   | { kind: 'pot_type_row'; key: string }
-  | { kind: 'hand_strength'; slot: number | null; street: HandStrengthStreet };
+  | { kind: 'hand_strength'; slot: number | null; street: HandStrengthStreet }
+  | { kind: 'river_spr'; key: string };
 
 export interface PotHandsPageResult {
   eval_ms: number;
@@ -1797,6 +1805,7 @@ export interface PotReportSections {
   by_pot_type: boolean;
   by_stas_filters: boolean;
   by_hand_strength?: boolean;
+  by_river_spr?: boolean;
   top_hands: boolean;
 }
 
@@ -1862,6 +1871,10 @@ export interface PotBucketRow {
   won_hands: number;
   lost_hands: number;
   win_pct: number | null;
+  /** Hands where hero made the first river bet. */
+  river_bet_hands?: number;
+  /** % of those river bets that got no call. */
+  river_fold_pct?: number | null;
   vpip_pct: number | null;
   pfr_pct: number | null;
   saw_flop_pct: number | null;
@@ -1980,6 +1993,7 @@ export interface PotReportResult {
   by_pot_type: PotBucketRow[];
   by_stas_filters: PotBucketRow[];
   by_hand_strength?: PotBucketRow[];
+  by_river_spr?: PotBucketRow[];
   top_won: PotTopHand[];
   top_lost: PotTopHand[];
   largest_pots: PotTopHand[];

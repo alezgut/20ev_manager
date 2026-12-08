@@ -207,6 +207,7 @@ const ALL_SECTIONS: PotReportSections = {
   by_pot_type: true,
   by_stas_filters: true,
   by_hand_strength: true,
+  by_river_spr: true,
   top_hands: false, // live view uses uncapped /pots-report/hands pagination
 };
 
@@ -256,7 +257,15 @@ function describeSpotSpec(spec: Record<string, unknown> | null, fallbackName?: s
   return parts.join(' · ') || 'Условие линии';
 }
 
-type BreakdownTab = 'position' | 'stack' | 'pot' | 'stas' | 'spot' | 'hand_strength' | 'mtt_entries';
+type BreakdownTab =
+  | 'position'
+  | 'stack'
+  | 'pot'
+  | 'stas'
+  | 'spot'
+  | 'hand_strength'
+  | 'river_spr'
+  | 'mtt_entries';
 
 interface ActiveDrill {
   label: string;
@@ -310,6 +319,7 @@ function normalizeStasTag(raw: string): StasFilterTag | null {
     case 'way3_flop':
     case 'allin_pf':
     case 'bust':
+    case 'triple_barrel_bb':
       return raw;
     default:
       return null;
@@ -1275,6 +1285,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
       case 'net_gt_30':
       case 'way3_flop':
       case 'allin_pf_stas':
+      case 'triple_barrel_bb':
       case 'bust': {
         const tag: StasFilterTag = id === 'allin_pf_stas' ? 'allin_pf' : (id as StasFilterTag);
         setStasTags([tag]);
@@ -1397,6 +1408,9 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
           slot: rSlotOrNull(row.key),
           street: handStrengthStreet,
         };
+        break;
+      case 'river_spr':
+        drill = { kind: 'river_spr', key: row.key };
         break;
     }
     const nextDrill: ActiveDrill = { key, label: row.label, drill };
@@ -1596,6 +1610,8 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
         return result.by_pot_type;
       case 'hand_strength':
         return result.by_hand_strength ?? [];
+      case 'river_spr':
+        return result.by_river_spr ?? [];
       case 'mtt_entries':
         return [];
     }
@@ -1984,6 +2000,14 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                 title: tr(
                   'Префлоп олл-ин без постфлоп-игры',
                   'Preflop all-in without postflop play'
+                ),
+              },
+              {
+                id: 'triple_barrel_bb',
+                label: tr('3 барреля vs BB', '3 barrels vs BB'),
+                title: tr(
+                  'Опенрейз в неоткрытый банк, коллирует только BB, хиро ставит флоп, тёрн и ривер (BB чекает и коллирует). Срез по SPR — вкладка «SPR ривера»',
+                  'Open-raise unopened, only the BB calls, hero bets flop, turn and river (BB checks and calls). Split by SPR on the «River SPR» tab'
                 ),
               },
               {
@@ -2701,6 +2725,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                     ['stas', tr('Фильтры банков', 'Pot Filters')],
                     ['spot', tr('Типы банков', 'Pot Types')],
                     ['hand_strength', tr('Сила руки', 'Hand Strength')],
+                    ['river_spr', tr('SPR ривера', 'River SPR')],
                     ...(result.mtt_entries
                       ? ([['mtt_entries', tr('Турниры и входы', 'Tournaments & Entries')]] as const)
                       : []),
@@ -3074,7 +3099,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
             ) : (
             (() => {
               const showCashCol = Boolean(result.summary.is_cash);
-              const emptyColSpan = showCashCol ? 9 : 8;
+              const emptyColSpan = showCashCol ? 10 : 9;
               const renderBucketCells = (r: PotBucketRow, isTotal = false) => {
                 const nsd100 = nsdBb100(r);
                 return (
@@ -3097,6 +3122,19 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                     <td className="num">{fmtNum(r.mean_pot_bb, 1)}</td>
                     <td className="num">{fmtNum(r.mean_invested_bb, 1)}</td>
                     <td className="num">{fmtNum(r.win_pct, 1, '%')}</td>
+                    <td
+                      className="num"
+                      title={
+                        r.river_bet_hands
+                          ? tr(
+                              `Ставок на ривере: ${fmtInt(r.river_bet_hands)}`,
+                              `River bets: ${fmtInt(r.river_bet_hands)}`
+                            )
+                          : undefined
+                      }
+                    >
+                      {r.river_bet_hands ? fmtNum(r.river_fold_pct ?? null, 1, '%') : '--'}
+                    </td>
                   </>
                 );
               };
@@ -3114,6 +3152,15 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                       <th className="num">{tr('Ср. банк', 'Avg Pot')}</th>
                       <th className="num">{tr('Ср. влож.', 'Avg Inv')}</th>
                       <th className="num">Win %</th>
+                      <th
+                        className="num"
+                        title={tr(
+                          'Как часто соперники сбрасывают на первую ставку хиро на ривере (в скобках подсказки — число таких ставок)',
+                          'How often opponents fold to hero’s first river bet'
+                        )}
+                      >
+                        {tr('Фолд на ривер-бет', 'Fold vs river bet')}
+                      </th>
                     </tr>
                   </thead>
                   <tbody>

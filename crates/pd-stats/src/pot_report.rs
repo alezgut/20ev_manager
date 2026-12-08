@@ -407,6 +407,10 @@ pub struct PotBucketRow {
     /// (win → +matched river bet, loss → −hero's river money, split → 0).
     #[serde(default)]
     pub river_called_value_bb: Option<f64>,
+    /// EV of hero's river bet vs checking, bb per river bet: called → as `river_called_value_bb`;
+    /// folded → +pot × (1 − hero's showdown win rate when called in the same group).
+    #[serde(default)]
+    pub river_bet_ev_bb: Option<f64>,
     pub sample_hand_uids: Vec<u64>,
 }
 
@@ -608,6 +612,8 @@ struct BucketAcc {
     river_called_hands: u64,
     river_called_won: u64,
     river_called_value_bb_sum: f64,
+    /// Sum of the pot (before hero's river bet) won when the river bet got no call, bb.
+    river_fold_pot_bb_sum: f64,
     /// Deterministic bounded sample prioritized by `|net_bb|` (score, hand_uid).
     samples: Vec<(f64, u64)>,
 }
@@ -643,11 +649,28 @@ impl BucketAcc {
             river_called_hands: 0,
             river_called_won: 0,
             river_called_value_bb_sum: 0.0,
+            river_fold_pot_bb_sum: 0.0,
             samples: Vec::new(),
         }
     }
 
     #[inline]
+    /// Hero's showdown win rate after a called river bet in this bucket (0 without calls).
+    fn river_called_win_rate(&self) -> f64 {
+        if self.river_called_hands > 0 {
+            self.river_called_won as f64 / self.river_called_hands as f64
+        } else {
+            0.0
+        }
+    }
+
+    /// Sum of river-bet EV vs check, bb: folds win the pot hero would otherwise have won only
+    /// with probability `p_win` at showdown; called bets contribute their river-money result.
+    fn river_bet_ev_sum(&self, p_win: Option<f64>) -> f64 {
+        let p = p_win.unwrap_or_else(|| self.river_called_win_rate());
+        self.river_fold_pot_bb_sum * (1.0 - p) + self.river_called_value_bb_sum
+    }
+
     fn add(&mut self, h: &AnalyzedHand, sample_cap: usize) {
         self.hands += 1;
         self.net_bb_sum += h.net_bb;
@@ -707,6 +730,7 @@ impl BucketAcc {
             self.river_bet_hands += 1;
             if h.river_bet_folded {
                 self.river_fold_hands += 1;
+                self.river_fold_pot_bb_sum += h.river_fold_pot_bb;
             } else {
                 self.river_called_hands += 1;
                 if h.river_outcome > 0 {
@@ -768,6 +792,7 @@ impl BucketAcc {
         self.river_called_hands += other.river_called_hands;
         self.river_called_won += other.river_called_won;
         self.river_called_value_bb_sum += other.river_called_value_bb_sum;
+        self.river_fold_pot_bb_sum += other.river_fold_pot_bb_sum;
         if sample_cap > 0 && !other.samples.is_empty() {
             self.samples.extend(other.samples);
             trim_top_samples(&mut self.samples, sample_cap);
@@ -811,6 +836,7 @@ impl BucketAcc {
                 river_call_pct: None,
                 river_called_win_pct: None,
                 river_called_value_bb: None,
+                river_bet_ev_bb: None,
                 sample_hand_uids: Vec::new(),
             };
         }
@@ -819,6 +845,7 @@ impl BucketAcc {
         let var = (self.net_bb_sq_sum / nf - mean_net * mean_net).max(0.0);
         let std_dev = var.sqrt();
         trim_top_samples(&mut self.samples, sample_cap);
+        let river_ev_sum = self.river_bet_ev_sum(None);
         let sample_hand_uids: Vec<u64> = self.samples.into_iter().map(|(_, uid)| uid).collect();
         let sf = self.saw_flop_count;
         let is_cash = self.cash_hands == n;
@@ -892,6 +919,11 @@ impl BucketAcc {
             },
             river_called_value_bb: if self.river_called_hands > 0 {
                 Some(round2(self.river_called_value_bb_sum / self.river_called_hands as f64))
+            } else {
+                None
+            },
+            river_bet_ev_bb: if self.river_bet_hands > 0 {
+                Some(round2(river_ev_sum / self.river_bet_hands as f64))
             } else {
                 None
             },
@@ -1086,6 +1118,8 @@ struct AnalyzedHand {
     river_bet_folded: bool,
     /// Hero's river hand strength group (`RIVER_STRENGTH_ROWS` index), `0xFF` without a river decision.
     river_strength_group: u8,
+    /// Pot before hero's river bet when that bet got no call (else 0), bb.
+    river_fold_pot_bb: f64,
     /// After a called/raised river bet: 1 = hero won, 0 = split, −1 = hero lost or folded.
     river_outcome: i8,
     /// Result of the river money alone for a called/raised river bet, bb.
@@ -1447,6 +1481,7 @@ fn analyze_hand(
         river_bet: river.river_bet,
         river_bet_folded: river.river_bet_folded,
         river_strength_group,
+        river_fold_pot_bb: if river.river_bet_folded { river.river_pot_before as f64 / bb } else { 0.0 },
         river_outcome,
         river_value_bb,
     }
@@ -1551,6 +1586,8 @@ struct RiverLineInfo {
     hero_river_inv: i64,
     opp_river_inv: i64,
     hero_folded_river: bool,
+    /// Pot before hero's first river bet.
+    river_pot_before: i64,
 }
 
 #[inline]
@@ -1576,6 +1613,7 @@ fn analyze_river_line(events: &[EventV2Rec], hero_seat: u8, bb_seat: u8) -> Rive
     let mut hero_river_inv: i64 = 0;
     let mut opp_river_inv = [0i64; 16];
     let mut hero_folded_river = false;
+    let mut river_pot_before: i64 = 0;
 
     for ev in events {
         let act = ActionKind::from_u8(ev.action);
@@ -1614,6 +1652,7 @@ fn analyze_river_line(events: &[EventV2Rec], hero_seat: u8, bb_seat: u8) -> Rive
             }
             if is_hero && bet_like && !river_aggr_seen {
                 river_bet = true;
+                river_pot_before = ev.pot_before;
             } else if !is_hero && river_bet && act != ActionKind::Fold {
                 river_called = true;
             }
@@ -1685,6 +1724,7 @@ fn analyze_river_line(events: &[EventV2Rec], hero_seat: u8, bb_seat: u8) -> Rive
         hero_river_inv,
         opp_river_inv: opp_river_inv.iter().copied().max().unwrap_or(0),
         hero_folded_river,
+        river_pot_before,
     }
 }
 
@@ -4442,11 +4482,39 @@ fn finalize_report(
         Vec::new()
     };
 
+    // River-bet EV vs check: each strength group uses its own showdown win rate (cards unknown
+    // or no calls → the SPR row's rate); an SPR row is the sum over its strength groups.
+    let n_str = RIVER_STRENGTH_ROWS.len();
+    let parent_p: Vec<f64> = st.by_river_spr.iter().map(|a| a.river_called_win_rate()).collect();
+    let sub_ev: Vec<f64> = st
+        .by_river_spr_strength
+        .iter()
+        .enumerate()
+        .map(|(i, acc)| {
+            let unknown = i % n_str == n_str - 1;
+            let p = if unknown || acc.river_called_hands == 0 {
+                parent_p.get(i / n_str).copied()
+            } else {
+                None
+            };
+            acc.river_bet_ev_sum(p)
+        })
+        .collect();
+    let set_ev = |row: &mut PotBucketRow, ev_sum: f64| {
+        if row.river_bet_hands > 0 {
+            row.river_bet_ev_bb = Some(round2(ev_sum / row.river_bet_hands as f64));
+        }
+    };
     let by_river_spr = if sections.by_river_spr {
         st.by_river_spr
             .into_iter()
             .zip(RIVER_SPR_ROWS)
-            .map(|(acc, (k, lbl))| acc.into_row(k.to_string(), lbl.to_string(), sample_cap))
+            .enumerate()
+            .map(|(b, (acc, (k, lbl)))| {
+                let mut row = acc.into_row(k.to_string(), lbl.to_string(), sample_cap);
+                set_ev(&mut row, sub_ev[b * n_str..(b + 1) * n_str].iter().sum());
+                row
+            })
             .collect()
     } else {
         Vec::new()
@@ -4457,9 +4525,11 @@ fn finalize_report(
             .enumerate()
             .filter(|(_, acc)| acc.hands > 0)
             .map(|(i, acc)| {
-                let (sk, sl) = RIVER_SPR_ROWS[i / RIVER_STRENGTH_ROWS.len()];
-                let (hk, hl) = RIVER_STRENGTH_ROWS[i % RIVER_STRENGTH_ROWS.len()];
-                acc.into_row(format!("{sk}:{hk}"), format!("{sl} · {hl}"), sample_cap)
+                let (sk, sl) = RIVER_SPR_ROWS[i / n_str];
+                let (hk, hl) = RIVER_STRENGTH_ROWS[i % n_str];
+                let mut row = acc.into_row(format!("{sk}:{hk}"), format!("{sl} · {hl}"), sample_cap);
+                set_ev(&mut row, sub_ev[i]);
+                row
             })
             .collect()
     } else {
@@ -4520,6 +4590,7 @@ fn bucket_rows_to_table_block(
                 "river_call_pct": r.river_call_pct,
                 "river_called_win_pct": r.river_called_win_pct,
                 "river_called_value_bb": r.river_called_value_bb,
+                "river_bet_ev_bb": r.river_bet_ev_bb,
                 "sample_hand_uids": r.sample_hand_uids,
             })
         })
@@ -4545,6 +4616,7 @@ fn bucket_rows_to_table_block(
         serde_json::json!({ "key": "river_call_pct", "label": "Колл/рейз на ривер-бет", "format": "pct" }),
         serde_json::json!({ "key": "river_called_win_pct", "label": "Выигрыш после колла", "format": "pct" }),
         serde_json::json!({ "key": "river_called_value_bb", "label": "Ривер-ставка после колла, bb", "format": "signed" }),
+        serde_json::json!({ "key": "river_bet_ev_bb", "label": "EV ривер-ставки vs чек, bb", "format": "signed" }),
     ]);
     serde_json::json!({
         "id": id,
@@ -6220,6 +6292,23 @@ mod tests {
         assert_eq!(row.river_call_pct, Some(66.7));
         assert_eq!(row.river_called_win_pct, Some(50.0));
         assert_eq!(row.river_called_value_bb, Some(0.0));
+
+        // EV vs check: bluff (win rate 0 when called) folds 10 bb pot once, called once for −6.
+        let mut acc = BucketAcc::new();
+        for (folded, outcome, value, pot) in [(true, 0i8, 0.0, 10.0), (false, -1, -6.0, 0.0)] {
+            let mut h = test_analyzed_hand();
+            h.river_bet = true;
+            h.river_bet_folded = folded;
+            h.river_outcome = outcome;
+            h.river_value_bb = value;
+            h.river_fold_pot_bb = pot;
+            acc.add(&h, 0);
+        }
+        assert_eq!(acc.river_bet_ev_sum(None), 4.0);
+        // Same folds for a hand that wins 80% at showdown: the fold gains only 20% of the pot.
+        assert!((acc.river_bet_ev_sum(Some(0.8)) - (-4.0)).abs() < 1e-9);
+        let row = acc.into_row("k".into(), "k".into(), 0);
+        assert_eq!(row.river_bet_ev_bb, Some(2.0));
     }
 
     #[test]

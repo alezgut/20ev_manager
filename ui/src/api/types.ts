@@ -1881,6 +1881,8 @@ export interface PotBucketRow {
   river_called_win_pct?: number | null;
   /** Of called/raised river bets: mean result of the river money alone, bb. */
   river_called_value_bb?: number | null;
+  /** River bet EV vs check, bb per river bet. */
+  river_bet_ev_bb?: number | null;
   vpip_pct: number | null;
   pfr_pct: number | null;
   saw_flop_pct: number | null;

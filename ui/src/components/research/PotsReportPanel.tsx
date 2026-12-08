@@ -3106,7 +3106,7 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
             (() => {
               const showCashCol = Boolean(result.summary.is_cash);
               const showValueCols = breakdownTab === 'river_spr';
-              const emptyColSpan = (showCashCol ? 10 : 9) + (showValueCols ? 3 : 0);
+              const emptyColSpan = (showCashCol ? 10 : 9) + (showValueCols ? 4 : 0);
               const renderBucketCells = (r: PotBucketRow, isTotal = false) => {
                 const nsd100 = nsdBb100(r);
                 return (
@@ -3155,6 +3155,12 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                           style={{ color: toneColor(r.river_called_value_bb ?? null), fontWeight: 600 }}
                         >
                           {r.river_call_pct ? fmtSigned(r.river_called_value_bb ?? null, 2) : '--'}
+                        </td>
+                        <td
+                          className="num"
+                          style={{ color: toneColor(r.river_bet_ev_bb ?? null), fontWeight: 700 }}
+                        >
+                          {r.river_bet_hands ? fmtSigned(r.river_bet_ev_bb ?? null, 2) : '--'}
                         </td>
                       </>
                     ) : null}
@@ -3212,6 +3218,15 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                             )}
                           >
                             {tr('Ривер-ставка после колла, bb', 'River bet when called, bb')}
+                          </th>
+                          <th
+                            className="num"
+                            title={tr(
+                              'Сколько сама ставка на ривере приносит по сравнению с чеком, bb на одну ставку. Колл: +заколлированная сумма при выигрыше, −своя ставка при проигрыше. Фолд: +банк × (1 − доля выигрыша на вскрытии после колла в той же группе силы руки), т.е. блеф получает почти весь банк, а сильная рука — только ту часть, которую проиграла бы на чеке. Деньги, вложенные до ривера, не учитываются.',
+                              'River bet EV vs checking, bb per bet: called → ±river money; folded → +pot × (1 − showdown win rate when called in the same strength group). Money invested before the river is excluded.'
+                            )}
+                          >
+                            {tr('EV ривер-ставки vs чек, bb', 'River bet EV vs check, bb')}
                           </th>
                         </>
                       ) : null}

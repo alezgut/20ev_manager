@@ -3099,7 +3099,8 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
             ) : (
             (() => {
               const showCashCol = Boolean(result.summary.is_cash);
-              const emptyColSpan = showCashCol ? 10 : 9;
+              const showValueCols = breakdownTab === 'river_spr';
+              const emptyColSpan = (showCashCol ? 10 : 9) + (showValueCols ? 3 : 0);
               const renderBucketCells = (r: PotBucketRow, isTotal = false) => {
                 const nsd100 = nsdBb100(r);
                 return (
@@ -3135,6 +3136,22 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                     >
                       {r.river_bet_hands ? fmtNum(r.river_fold_pct ?? null, 1, '%') : '--'}
                     </td>
+                    {showValueCols ? (
+                      <>
+                        <td className="num">
+                          {r.river_bet_hands ? fmtNum(r.river_call_pct ?? null, 1, '%') : '--'}
+                        </td>
+                        <td className="num">
+                          {r.river_call_pct ? fmtNum(r.river_called_win_pct ?? null, 1, '%') : '--'}
+                        </td>
+                        <td
+                          className="num"
+                          style={{ color: toneColor(r.river_called_value_bb ?? null), fontWeight: 600 }}
+                        >
+                          {r.river_call_pct ? fmtSigned(r.river_called_value_bb ?? null, 2) : '--'}
+                        </td>
+                      </>
+                    ) : null}
                   </>
                 );
               };
@@ -3161,6 +3178,37 @@ export const PotsReportPanel: React.FC<PotsReportPanelProps> = ({
                       >
                         {tr('Фолд на ривер-бет', 'Fold vs river bet')}
                       </th>
+                      {showValueCols ? (
+                        <>
+                          <th
+                            className="num"
+                            title={tr(
+                              'Как часто на ставку хиро на ривере ответили коллом или рейзом',
+                              'How often hero’s river bet got called or raised'
+                            )}
+                          >
+                            {tr('Колл/рейз на ривер-бет', 'Called river bet')}
+                          </th>
+                          <th
+                            className="num"
+                            title={tr(
+                              'Из заколлированных ривер-ставок: сколько раз хиро выиграл (фолд хиро на рейз = проигрыш, сплит = не выигрыш)',
+                              'Of called river bets: how often hero won (folding to a raise = loss)'
+                            )}
+                          >
+                            {tr('Выигрыш после колла', 'Won when called')}
+                          </th>
+                          <th
+                            className="num"
+                            title={tr(
+                              'Средний результат только денег ривер-ставки на одну заколлированную ставку, bb: выигрыш = +заколлированная сумма, проигрыш = −вложенное хиро на ривере, сплит = 0. Это чистая цена вэлью-ставки против чека.',
+                              'Average result of the river bet money alone per called bet, bb (win = +called amount, loss = −hero river money, split = 0)'
+                            )}
+                          >
+                            {tr('Ривер-ставка после колла, bb', 'River bet when called, bb')}
+                          </th>
+                        </>
+                      ) : null}
                     </tr>
                   </thead>
                   <tbody>

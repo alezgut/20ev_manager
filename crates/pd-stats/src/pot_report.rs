@@ -397,6 +397,16 @@ pub struct PotBucketRow {
     /// Share of those river bets that got no call (every opponent folded), %.
     #[serde(default)]
     pub river_fold_pct: Option<f64>,
+    /// Share of hero's river bets that got called or raised, %.
+    #[serde(default)]
+    pub river_call_pct: Option<f64>,
+    /// Of the called/raised river bets: share hero won (hero folding to a raise = loss), %.
+    #[serde(default)]
+    pub river_called_win_pct: Option<f64>,
+    /// Of the called/raised river bets: mean result of the river money alone, bb
+    /// (win → +matched river bet, loss → −hero's river money, split → 0).
+    #[serde(default)]
+    pub river_called_value_bb: Option<f64>,
     pub sample_hand_uids: Vec<u64>,
 }
 
@@ -592,6 +602,9 @@ struct BucketAcc {
     max_net_bb: f64,
     river_bet_hands: u64,
     river_fold_hands: u64,
+    river_called_hands: u64,
+    river_called_won: u64,
+    river_called_value_bb_sum: f64,
     /// Deterministic bounded sample prioritized by `|net_bb|` (score, hand_uid).
     samples: Vec<(f64, u64)>,
 }
@@ -624,6 +637,9 @@ impl BucketAcc {
             max_net_bb: f64::NEG_INFINITY,
             river_bet_hands: 0,
             river_fold_hands: 0,
+            river_called_hands: 0,
+            river_called_won: 0,
+            river_called_value_bb_sum: 0.0,
             samples: Vec::new(),
         }
     }
@@ -688,6 +704,12 @@ impl BucketAcc {
             self.river_bet_hands += 1;
             if h.river_bet_folded {
                 self.river_fold_hands += 1;
+            } else {
+                self.river_called_hands += 1;
+                if h.river_outcome > 0 {
+                    self.river_called_won += 1;
+                }
+                self.river_called_value_bb_sum += h.river_value_bb;
             }
         }
         if sample_cap > 0 {
@@ -740,6 +762,9 @@ impl BucketAcc {
         }
         self.river_bet_hands += other.river_bet_hands;
         self.river_fold_hands += other.river_fold_hands;
+        self.river_called_hands += other.river_called_hands;
+        self.river_called_won += other.river_called_won;
+        self.river_called_value_bb_sum += other.river_called_value_bb_sum;
         if sample_cap > 0 && !other.samples.is_empty() {
             self.samples.extend(other.samples);
             trim_top_samples(&mut self.samples, sample_cap);
@@ -780,6 +805,9 @@ impl BucketAcc {
                 std_dev_bb: None,
                 river_bet_hands: 0,
                 river_fold_pct: None,
+                river_call_pct: None,
+                river_called_win_pct: None,
+                river_called_value_bb: None,
                 sample_hand_uids: Vec::new(),
             };
         }
@@ -842,6 +870,25 @@ impl BucketAcc {
                 Some(round1(
                     self.river_fold_hands as f64 * 100.0 / self.river_bet_hands as f64,
                 ))
+            } else {
+                None
+            },
+            river_call_pct: if self.river_bet_hands > 0 {
+                Some(round1(
+                    self.river_called_hands as f64 * 100.0 / self.river_bet_hands as f64,
+                ))
+            } else {
+                None
+            },
+            river_called_win_pct: if self.river_called_hands > 0 {
+                Some(round1(
+                    self.river_called_won as f64 * 100.0 / self.river_called_hands as f64,
+                ))
+            } else {
+                None
+            },
+            river_called_value_bb: if self.river_called_hands > 0 {
+                Some(round2(self.river_called_value_bb_sum / self.river_called_hands as f64))
             } else {
                 None
             },
@@ -1034,6 +1081,10 @@ struct AnalyzedHand {
     river_spr_bucket: u8,
     river_bet: bool,
     river_bet_folded: bool,
+    /// After a called/raised river bet: 1 = hero won, 0 = split, −1 = hero lost or folded.
+    river_outcome: i8,
+    /// Result of the river money alone for a called/raised river bet, bb.
+    river_value_bb: f64,
 }
 
 fn analyze_hand(
@@ -1353,6 +1404,7 @@ fn analyze_hand(
     if river.triple_barrel_bb {
         stas_mask |= StasFilterTag::TripleBarrelBb.bit();
     }
+    let (river_outcome, river_value_bb) = river_called_outcome(&river, player.net_units, invested_bb, bb);
 
     AnalyzedHand {
         hand_uid: hand.hand_uid,
@@ -1382,7 +1434,29 @@ fn analyze_hand(
         river_spr_bucket: river.spr_bucket,
         river_bet: river.river_bet,
         river_bet_folded: river.river_bet_folded,
+        river_outcome,
+        river_value_bb,
     }
+}
+
+/// Outcome of a called/raised river bet and the result of the river money alone, bb.
+/// Win: +the river money hero won from the caller (matched part). Loss (showdown or folding
+/// to a raise): −hero's river money. Split pot: 0. Not called → (0, 0.0).
+fn river_called_outcome(river: &RiverLineInfo, net_units: i64, invested_bb: f64, bb: f64) -> (i8, f64) {
+    if !river.river_bet || river.river_bet_folded {
+        return (0, 0.0);
+    }
+    let lose = -(river.hero_river_inv as f64) / bb;
+    if river.hero_folded_river {
+        return (-1, lose);
+    }
+    if net_units > 0 {
+        return (1, river.hero_river_inv.min(river.opp_river_inv) as f64 / bb);
+    }
+    if (net_units as f64) <= -0.9 * invested_bb * bb {
+        return (-1, lose);
+    }
+    (0, 0.0)
 }
 
 pub const RIVER_SPR_LT_1: u8 = 0;
@@ -1421,6 +1495,10 @@ struct RiverLineInfo {
     spr_bucket: u8,
     river_bet: bool,
     river_bet_folded: bool,
+    /// Hero's / the biggest opponent's money put in on the river (after uncalled returns).
+    hero_river_inv: i64,
+    opp_river_inv: i64,
+    hero_folded_river: bool,
 }
 
 #[inline]
@@ -1443,9 +1521,22 @@ fn analyze_river_line(events: &[EventV2Rec], hero_seat: u8, bb_seat: u8) -> Rive
     let mut bb_called = false;
     let mut cur_street: u8 = 0;
     let mut hero_bet_on_street = [false; 4];
+    let mut hero_river_inv: i64 = 0;
+    let mut opp_river_inv = [0i64; 16];
+    let mut hero_folded_river = false;
 
     for ev in events {
         let act = ActionKind::from_u8(ev.action);
+        if ev.street == 3 && (act.is_decision() || act == ActionKind::UncalledReturn) {
+            if ev.actor_seat == hero_seat {
+                hero_river_inv = ev.total_street_bet;
+                if act == ActionKind::Fold && river_bet {
+                    hero_folded_river = true;
+                }
+            } else if (ev.actor_seat as usize) < opp_river_inv.len() {
+                opp_river_inv[ev.actor_seat as usize] = ev.total_street_bet;
+            }
+        }
         if !act.is_decision() {
             continue;
         }
@@ -1539,6 +1630,9 @@ fn analyze_river_line(events: &[EventV2Rec], hero_seat: u8, bb_seat: u8) -> Rive
         spr_bucket,
         river_bet,
         river_bet_folded: river_bet && !river_called,
+        hero_river_inv,
+        opp_river_inv: opp_river_inv.iter().copied().max().unwrap_or(0),
+        hero_folded_river,
     }
 }
 
@@ -4339,6 +4433,9 @@ fn bucket_rows_to_table_block(
                 "mean_inv": r.mean_invested_bb,
                 "win_pct": r.win_pct,
                 "river_fold_pct": r.river_fold_pct,
+                "river_call_pct": r.river_call_pct,
+                "river_called_win_pct": r.river_called_win_pct,
+                "river_called_value_bb": r.river_called_value_bb,
                 "sample_hand_uids": r.sample_hand_uids,
             })
         })
@@ -4361,6 +4458,9 @@ fn bucket_rows_to_table_block(
         serde_json::json!({ "key": "mean_inv", "label": "Ср. влож.", "format": "bb" }),
         serde_json::json!({ "key": "win_pct", "label": "Win %", "format": "pct" }),
         serde_json::json!({ "key": "river_fold_pct", "label": "Фолд на ривер-бет", "format": "pct" }),
+        serde_json::json!({ "key": "river_call_pct", "label": "Колл/рейз на ривер-бет", "format": "pct" }),
+        serde_json::json!({ "key": "river_called_win_pct", "label": "Выигрыш после колла", "format": "pct" }),
+        serde_json::json!({ "key": "river_called_value_bb", "label": "Ривер-ставка после колла, bb", "format": "signed" }),
     ]);
     serde_json::json!({
         "id": id,
@@ -5935,6 +6035,10 @@ mod tests {
         }
     }
 
+    fn test_analyzed_hand() -> AnalyzedHand {
+        analyze_hand(&zero_hand(), &zero_player(), &[], PotReportStackBasis::Effective, AllInMode::default(), None)
+    }
+
     fn zero_event() -> EventV2Rec {
         EventV2Rec {
             actor_seat: 0,
@@ -5958,6 +6062,71 @@ mod tests {
             eff_stack_vpiped: 0,
             actor_invested_before: 0,
         }
+    }
+
+    #[test]
+    fn river_called_outcome_value_of_river_bet() {
+        let ev = |seat: u8, act: ActionKind, tsb: i64| -> EventV2Rec {
+            let mut e = zero_event();
+            e.street = 3;
+            e.actor_seat = seat;
+            e.action = act as u8;
+            e.total_street_bet = tsb;
+            e
+        };
+        // hero (2) bets 600, BB (1) calls 600.
+        let called = analyze_river_line(
+            &[ev(1, ActionKind::Check, 0), ev(2, ActionKind::Bet, 600), ev(1, ActionKind::Call, 600)],
+            2,
+            1,
+        );
+        assert_eq!((called.hero_river_inv, called.opp_river_inv), (600, 600));
+        // win
+        assert_eq!(river_called_outcome(&called, 1500, 30.0, 100.0), (1, 6.0));
+        // loss: lost the whole investment
+        assert_eq!(river_called_outcome(&called, -3000, 30.0, 100.0), (-1, -6.0));
+        // split: lost only rake
+        assert_eq!(river_called_outcome(&called, -20, 30.0, 100.0), (0, 0.0));
+
+        // BB raises to 1800, hero folds: loses its 600.
+        let mut ret = ev(1, ActionKind::UncalledReturn, 600);
+        ret.action = ActionKind::UncalledReturn as u8;
+        let raised = analyze_river_line(
+            &[
+                ev(1, ActionKind::Check, 0),
+                ev(2, ActionKind::Bet, 600),
+                ev(1, ActionKind::Raise, 1800),
+                ev(2, ActionKind::Fold, 600),
+                ret,
+            ],
+            2,
+            1,
+        );
+        assert!(raised.river_bet && !raised.river_bet_folded && raised.hero_folded_river);
+        assert_eq!(river_called_outcome(&raised, 900, 30.0, 100.0), (-1, -6.0));
+
+        // BB folds: no called outcome.
+        let folded = analyze_river_line(
+            &[ev(1, ActionKind::Check, 0), ev(2, ActionKind::Bet, 600), ev(1, ActionKind::Fold, 0)],
+            2,
+            1,
+        );
+        assert_eq!(river_called_outcome(&folded, 1500, 30.0, 100.0), (0, 0.0));
+
+        // Bucket accumulator: one win (+6), one loss (−6), one fold.
+        let mut acc = BucketAcc::new();
+        for (folded, outcome, value) in [(false, 1i8, 6.0), (false, -1, -6.0), (true, 0, 0.0)] {
+            let mut h = test_analyzed_hand();
+            h.river_bet = true;
+            h.river_bet_folded = folded;
+            h.river_outcome = outcome;
+            h.river_value_bb = value;
+            acc.add(&h, 0);
+        }
+        let row = acc.into_row("k".into(), "k".into(), 0);
+        assert_eq!(row.river_call_pct, Some(66.7));
+        assert_eq!(row.river_called_win_pct, Some(50.0));
+        assert_eq!(row.river_called_value_bb, Some(0.0));
     }
 
     #[test]

@@ -1875,6 +1875,12 @@ export interface PotBucketRow {
   river_bet_hands?: number;
   /** % of those river bets that got no call. */
   river_fold_pct?: number | null;
+  /** % of hero's river bets that got called or raised. */
+  river_call_pct?: number | null;
+  /** Of called/raised river bets: % hero won. */
+  river_called_win_pct?: number | null;
+  /** Of called/raised river bets: mean result of the river money alone, bb. */
+  river_called_value_bb?: number | null;
   vpip_pct: number | null;
   pfr_pct: number | null;
   saw_flop_pct: number | null;

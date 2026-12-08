@@ -2802,6 +2802,7 @@ fn mtt_ev_stat_results<F: Fn() -> bool + Sync>(
             top_buyin_cents: top * 100,
             late_frac: 0.25,
             itm_frac: 0.15,
+            buyin_tiers_cents: vec![],
         };
         let Ok(rep) =
             build_mtt_ev_report_cancellable(db, subject, String::new(), qf, &params, is_aborted)

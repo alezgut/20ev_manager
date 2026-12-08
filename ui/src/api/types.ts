@@ -2994,6 +2994,19 @@ export interface MttEvParams {
   top_buyin_cents: number;
   late_frac: number;
   itm_frac: number;
+  /** Buy-in tiers of the matrix in USD cents; an "all buy-ins" row comes first. */
+  buyin_tiers_cents?: number[];
+}
+
+export interface MttEvTierRow {
+  /** 0 = all buy-ins. */
+  min_buyin_cents: number;
+  total: MttEvCell;
+  early: MttEvCell;
+  mid: MttEvCell;
+  late: MttEvCell;
+  itm: MttEvCell;
+  stages: [string, MttEvCell][];
 }
 
 export interface MttEvCell {
@@ -3012,6 +3025,7 @@ export interface MttEvPeriodResult {
   late: MttEvCell;
   itm: MttEvCell;
   stages: [string, MttEvCell][];
+  matrix?: MttEvTierRow[];
   first_ts: number | null;
   last_ts: number | null;
   abi_usd_cents: number | null;

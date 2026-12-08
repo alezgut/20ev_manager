@@ -54,7 +54,7 @@ pub use similarity::{
     PRE_STAT_KEYS,
 };
 pub use mtt_ev::{
-    build_mtt_ev_report_cancellable, MttEvCell, MttEvParams, MttEvPeriod, MttEvPeriodResult,
+    build_mtt_ev_report_cancellable, MttEvCell, MttEvParams, MttEvPeriod, MttEvPeriodResult, MttEvTierRow,
     MttEvReport,
 };
 pub use spin_blast::{

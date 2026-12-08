@@ -51,6 +51,7 @@ import { ResearchCompareMatrix } from '../components/research/ResearchCompareMat
 import { PotsReportPanel } from '../components/research/PotsReportPanel';
 import { SpinReportPanel } from '../components/research/SpinReportPanel';
 import { MttEvReportPanel } from '../components/research/MttEvReportPanel';
+import type { DateRangeSpec } from '../utils/uiPrefs';
 import { ResearchFolderTree } from '../components/research/ResearchFolderTree';
 import { ReportCanvas, ReportDisplayToggles } from '../components/research/ReportCanvas';
 import { useI18n } from '../i18n';
@@ -75,6 +76,9 @@ interface ResearchViewProps {
   subject: SubjectSpec;
   subjectLabel: string;
   filter: FilterSpec | null;
+  /** Global date filter (the MTT EV report's period buttons write into it). */
+  dateRange?: DateRangeSpec;
+  onDateRangeChange?: (next: DateRangeSpec) => void;
   isSpinScope?: boolean;
   bulochkaStatus?: BulochkaStatusDto | null;
   pendingInnerTab?: ResearchInnerTab | null;
@@ -135,6 +139,8 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
   subject,
   subjectLabel,
   filter,
+  dateRange,
+  onDateRangeChange,
   isSpinScope = false,
   bulochkaStatus = null,
   pendingInnerTab = null,
@@ -1137,6 +1143,8 @@ export const ResearchView: React.FC<ResearchViewProps> = ({
             subject={subject}
             subjectLabel={subjectLabel}
             filter={filter}
+            dateRange={dateRange}
+            onDateRangeChange={onDateRangeChange}
             onNotify={onNotify}
           />
         </div>

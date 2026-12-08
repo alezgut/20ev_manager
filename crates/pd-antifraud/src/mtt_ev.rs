@@ -63,7 +63,17 @@ pub struct MttEvParams {
     pub late_frac: f64,
     /// In the money: share of field left ≤ this (≈ paid places share).
     pub itm_frac: f64,
+    /// Buy-in tiers of the matrix ("$30+", "$50+", …) in USD cents; an "all buy-ins" row comes first.
+    #[serde(default = "default_buyin_tiers")]
+    pub buyin_tiers_cents: Vec<i32>,
 }
+
+fn default_buyin_tiers() -> Vec<i32> {
+    vec![3000, 5000, 10000]
+}
+
+/// Boundary between the early and the middle stage of the matrix (share of field left).
+pub const MID_FRAC: f64 = 0.50;
 
 impl Default for MttEvParams {
     fn default() -> Self {
@@ -72,8 +82,27 @@ impl Default for MttEvParams {
             top_buyin_cents: 5000,
             late_frac: 0.25,
             itm_frac: 0.15,
+            buyin_tiers_cents: default_buyin_tiers(),
         }
     }
+}
+
+/// One row of the buy-in × stage matrix.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct MttEvTierRow {
+    /// Buy-in ≥ this many USD cents; 0 = all buy-ins (hands with an unknown buy-in included).
+    pub min_buyin_cents: i32,
+    /// The whole tournament, from the first hand.
+    pub total: MttEvCell,
+    /// More than half of the field left, before the money.
+    pub early: MttEvCell,
+    /// From half of the field down to the late threshold, before the money.
+    pub mid: MttEvCell,
+    /// Late threshold and below, ITM included (the fund's "late").
+    pub late: MttEvCell,
+    pub itm: MttEvCell,
+    /// Wizard stages in `STAGES` order.
+    pub stages: Vec<(String, MttEvCell)>,
 }
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -95,6 +124,10 @@ pub struct MttEvPeriodResult {
     pub itm: MttEvCell,
     /// Wizard stages in `STAGES` order.
     pub stages: Vec<(String, MttEvCell)>,
+    /// Buy-in × stage matrix: "all" first, then each tier of `buyin_tiers_cents`.
+    #[serde(default)]
+    pub matrix: Vec<MttEvTierRow>,
+    /// First and last counted hand with a valid date (hands dated before 2000 are left out).
     pub first_ts: Option<i64>,
     pub last_ts: Option<i64>,
     pub abi_usd_cents: Option<i64>,
@@ -160,6 +193,62 @@ impl Acc {
             tournaments: self.tours.len() as u64,
             ev_bb_per_100: per100(self.ev_bb),
             bb_per_100: per100(self.net_bb),
+        }
+    }
+}
+
+/// Hands dated before 2000-01-01 have a broken timestamp: counted, but not used for the date range.
+const MIN_VALID_TS: i64 = 946_684_800;
+
+/// Accumulators of one buy-in tier of the matrix.
+struct TierAcc {
+    total: Acc,
+    early: Acc,
+    mid: Acc,
+    late: Acc,
+    itm: Acc,
+    stages: Vec<Acc>,
+}
+
+impl TierAcc {
+    fn new() -> Self {
+        Self {
+            total: Acc::default(),
+            early: Acc::default(),
+            mid: Acc::default(),
+            late: Acc::default(),
+            itm: Acc::default(),
+            stages: (0..STAGES.len()).map(|_| Acc::default()).collect(),
+        }
+    }
+    fn add(&mut self, s: &Sample, f: Option<f64>, in_money: bool, late: f64) {
+        self.total.add(s);
+        let Some(f) = f else { return };
+        if in_money {
+            self.itm.add(s);
+            self.late.add(s);
+        } else if f <= late {
+            self.late.add(s);
+        } else if f <= MID_FRAC {
+            self.mid.add(s);
+        } else {
+            self.early.add(s);
+        }
+        self.stages[stage_idx(f, in_money)].add(s);
+    }
+    fn row(&self, min_buyin_cents: i32) -> MttEvTierRow {
+        MttEvTierRow {
+            min_buyin_cents,
+            total: self.total.cell(),
+            early: self.early.cell(),
+            mid: self.mid.cell(),
+            late: self.late.cell(),
+            itm: self.itm.cell(),
+            stages: STAGES
+                .iter()
+                .zip(self.stages.iter())
+                .map(|((k, _, _), a)| (k.to_string(), a.cell()))
+                .collect(),
         }
     }
 }
@@ -506,6 +595,11 @@ pub fn build_mtt_ev_report_cancellable<F: Fn() -> bool + Sync>(
         let (mut total, mut top, mut lt, mut it) =
             (Acc::default(), Acc::default(), Acc::default(), Acc::default());
         let mut st: Vec<Acc> = (0..STAGES.len()).map(|_| Acc::default()).collect();
+        let mut tiers: Vec<i32> = params.buyin_tiers_cents.iter().copied().filter(|&c| c > 0).collect();
+        tiers.sort_unstable();
+        tiers.dedup();
+        tiers.insert(0, 0);
+        let mut mx: Vec<TierAcc> = tiers.iter().map(|_| TierAcc::new()).collect();
         let (mut first_ts, mut last_ts) = (None::<i64>, None::<i64>);
         let mut buyins: HashMap<(u8, u64), i32> = HashMap::new();
         for (s, f, in_money) in &staged {
@@ -513,8 +607,15 @@ pub fn build_mtt_ev_report_cancellable<F: Fn() -> bool + Sync>(
                 continue;
             }
             total.add(s);
-            first_ts = Some(first_ts.map_or(s.ts, |x| x.min(s.ts)));
-            last_ts = Some(last_ts.map_or(s.ts, |x| x.max(s.ts)));
+            if s.ts >= MIN_VALID_TS {
+                first_ts = Some(first_ts.map_or(s.ts, |x| x.min(s.ts)));
+                last_ts = Some(last_ts.map_or(s.ts, |x| x.max(s.ts)));
+            }
+            for (ti, &min_c) in tiers.iter().enumerate() {
+                if min_c == 0 || s.buyin_usd_cents >= min_c {
+                    mx[ti].add(s, *f, *in_money, late);
+                }
+            }
             if s.thash != 0 && s.buyin_usd_cents > 0 {
                 buyins.insert((s.room, s.thash), s.buyin_usd_cents);
             }
@@ -546,6 +647,7 @@ pub fn build_mtt_ev_report_cancellable<F: Fn() -> bool + Sync>(
                 .zip(st.iter())
                 .map(|((k, _, _), a)| (k.to_string(), a.cell()))
                 .collect(),
+            matrix: tiers.iter().zip(mx.iter()).map(|(&c, a)| a.row(c)).collect(),
             first_ts,
             last_ts,
             abi_usd_cents: abi,
@@ -597,6 +699,42 @@ mod tests {
         assert_eq!(stage_idx(0.20, false), 4);
         assert_eq!(stage_idx(0.10, false), 4);
         assert_eq!(stage_idx(0.10, true), 5);
+    }
+
+    fn sample(buyin: i32) -> Sample {
+        Sample {
+            pid: 1,
+            ts: 1_700_000_000,
+            room: 1,
+            thash: 7,
+            buyin_usd_cents: buyin,
+            bb: 100,
+            hero_stack: 10_000,
+            avg_stack: 10_000.0,
+            net: 0,
+            ev: 0,
+            counted: true,
+        }
+    }
+
+    #[test]
+    fn matrix_columns_split_by_field_share() {
+        let mut t = TierAcc::new();
+        let s = sample(5000);
+        t.add(&s, Some(0.80), false, 0.25); // early
+        t.add(&s, Some(0.40), false, 0.25); // mid
+        t.add(&s, Some(0.20), false, 0.25); // late
+        t.add(&s, Some(0.10), true, 0.25); // late + itm
+        t.add(&s, None, false, 0.25); // total only
+        let r = t.row(0);
+        assert_eq!(
+            (r.total.hands, r.early.hands, r.mid.hands, r.late.hands, r.itm.hands),
+            (5, 1, 1, 2, 1)
+        );
+        // A late threshold above the middle bound leaves the middle column empty.
+        let mut t = TierAcc::new();
+        t.add(&s, Some(0.45), false, 0.50);
+        assert_eq!((t.row(0).mid.hands, t.row(0).late.hands), (0, 1));
     }
 
     #[test]

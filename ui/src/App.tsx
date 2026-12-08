@@ -2871,6 +2871,8 @@ export const App: React.FC = () => {
               subject={subjectInfo.spec}
               subjectLabel={subjectInfo.spec.kind === 'all' ? tr('Вся база', 'All Hands') : subjectInfo.label}
               filter={activeFilter}
+              dateRange={dateRange}
+              onDateRangeChange={setDateRange}
               isSpinScope={isSpinScope}
               bulochkaStatus={bulochkaStatus}
               pendingInnerTab={pendingResearchTab}

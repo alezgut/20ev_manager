@@ -31,7 +31,20 @@ import { useTheme, type UiTheme } from '../theme';
 import { HudSettingsSection } from './hud/HudSettingsSection';
 import { cleanPath, cleanText, fileBasename, fmtBytes, fmtInt } from '../utils/format';
 import { buildBulochkaPackFilename } from '../utils/packFilename';
-import { getUiPref, setUiPref } from '../utils/uiPrefs';
+import { getUiPref, setUiPref, subscribeUiPrefs } from '../utils/uiPrefs';
+import {
+  APP_ZOOM_PRESETS,
+  getCurrentAppZoom,
+  setAppZoom,
+  stepAppZoom,
+  subscribeAppZoom,
+} from '../utils/appZoom';
+import {
+  POPUP_DECIMALS_EVENT,
+  readStoredPopupDecimals,
+  writeStoredPopupDecimals,
+  type PopupDecimals,
+} from '../views/PopupsView';
 import { Modal } from './Modal';
 import { PdSelect } from './PdSelect';
 import { PopupConflictModal } from './popups/PopupConflictModal';
@@ -108,6 +121,23 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
 }) => {
   const { lang, setLang, tr } = useI18n();
   const { theme, setTheme } = useTheme();
+  const [popupDecimals, setPopupDecimalsState] = useState<PopupDecimals>(() =>
+    readStoredPopupDecimals()
+  );
+  const [appZoom, setAppZoomState] = useState<number>(() => getCurrentAppZoom());
+
+  useEffect(() => {
+    const syncDecimals = () => setPopupDecimalsState(readStoredPopupDecimals());
+    const unsubPrefs = subscribeUiPrefs(syncDecimals);
+    window.addEventListener(POPUP_DECIMALS_EVENT, syncDecimals);
+    setAppZoomState(getCurrentAppZoom());
+    const unsubZoom = subscribeAppZoom(setAppZoomState);
+    return () => {
+      unsubPrefs();
+      unsubZoom();
+      window.removeEventListener(POPUP_DECIMALS_EVENT, syncDecimals);
+    };
+  }, []);
 
   const [popups, setPopups] = useState<PopupSummaryDto[]>([]);
   const [selectedPopupIds, setSelectedPopupIds] = useState<Set<number>>(new Set());
@@ -122,6 +152,13 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
   const [busyExport, setBusyExport] = useState(false);
   const [busyImport, setBusyImport] = useState(false);
   const [busyStarter, setBusyStarter] = useState(false);
+  const [pendingDelete, setPendingDelete] = useState<
+    | { kind: 'popup'; item: PopupSummaryDto }
+    | { kind: 'preset'; item: ResearchPresetDto }
+    | { kind: 'custom_stat'; item: CustomStatDto }
+    | null
+  >(null);
+  const [deletingItem, setDeletingItem] = useState(false);
   const [popupConflictPref, setPopupConflictPref] = useState<'ask' | PopupConflictPolicy>(() =>
     getUiPref<'ask' | PopupConflictPolicy>('h2n5:popup-import-conflict-policy', 'ask')
   );
@@ -265,7 +302,10 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       onUpdateStatusChanged?.(st);
       onNotify(
         'info',
-        tr('Запущен установщик .msi. Закройте Bulochka-h5 во время установки, если мастер попросит.', 'Launched .msi installer wizard.')
+        tr(
+          'Запущен установщик .msi — Bulochka-h5 сейчас закроется для чистого обновления.',
+          'Launched .msi installer — Bulochka-h5 is closing for a clean update.'
+        )
       );
     } catch (err: unknown) {
       onNotify('bad', err instanceof Error ? err.message : tr('Не удалось запустить установщик', 'Failed to launch installer'));
@@ -323,23 +363,30 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         )
       );
       let tries = 0;
+      let pollBusy = false;
       clearBulPollTimer();
       const timer = window.setInterval(async () => {
-        tries += 1;
-        if (tries > 45) {
-          clearBulPollTimer();
-          return;
-        }
+        if (pollBusy) return;
+        pollBusy = true;
         try {
-          const st = await api.bulochkaStatus(true);
-          if (st.connected) {
+          tries += 1;
+          if (tries > 45) {
             clearBulPollTimer();
-            setBulLocal(st);
-            onBulochkaChanged?.();
-            onNotify('good', tr('Bulochka.gg подключена!', 'Bulochka.gg connected!'));
+            return;
           }
-        } catch {
-          // ignore
+          try {
+            const st = await api.bulochkaStatus(true);
+            if (st.connected) {
+              clearBulPollTimer();
+              setBulLocal(st);
+              onBulochkaChanged?.();
+              onNotify('good', tr('Bulochka.gg подключена!', 'Bulochka.gg connected!'));
+            }
+          } catch {
+            // ignore
+          }
+        } finally {
+          pollBusy = false;
         }
       }, 2500);
       bulPollTimerRef.current = timer;
@@ -497,8 +544,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
       onNotify(
         'good',
         tr(
-          `Экспортировано: попапов ${res.popups_count}, алиасов ${res.aliases_count ?? 0}, статов ${res.custom_stats_count}, шаблонов ${res.research_presets_count} (${fmtBytes(res.bytes_written)})`,
-          `Exported: ${res.popups_count} popups, ${res.aliases_count ?? 0} aliases, ${res.custom_stats_count} stats, ${res.research_presets_count} templates (${fmtBytes(res.bytes_written)})`
+          `Экспортировано: попапов ${res.popups_count}, алиасов ${res.aliases_count ?? 0}, статов ${res.custom_stats_count}, шаблонов ${res.research_presets_count} (${fmtBytes(res.bytes_written, lang)})`,
+          `Exported: ${res.popups_count} popups, ${res.aliases_count ?? 0} aliases, ${res.custom_stats_count} stats, ${res.research_presets_count} templates (${fmtBytes(res.bytes_written, lang)})`
         )
       );
     } catch (err: unknown) {
@@ -718,19 +765,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     }
   };
 
-  const handleDeletePopup = async (p: PopupSummaryDto) => {
-    const ok = window.confirm(
-      tr(`Удалить попап «${cleanText(p.name)}»?`, `Delete popup "${cleanText(p.name)}"?`)
-    );
-    if (!ok) return;
-    try {
-      await api.deletePopup(p.popup_id);
-      await refreshData();
-      onPopupsChanged?.();
-      onNotify('info', tr(`Попап «${cleanText(p.name)}» удалён`, `Deleted popup "${cleanText(p.name)}"`));
-    } catch (err: unknown) {
-      onNotify('bad', err instanceof Error ? err.message : tr('Ошибка удаления попапа', 'Failed to delete popup'));
-    }
+  const handleDeletePopup = (p: PopupSummaryDto) => {
+    setPendingDelete({ kind: 'popup', item: p });
   };
 
   const togglePopupSel = (pid: number) => {
@@ -751,33 +787,49 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
     });
   };
 
-  const handleDeletePreset = async (pr: ResearchPresetDto) => {
-    const ok = window.confirm(
-      tr(`Удалить шаблон ресерча «${pr.name}»?`, `Delete research template "${pr.name}"?`)
-    );
-    if (!ok) return;
-    try {
-      await api.deleteResearchPreset(pr.preset_id);
-      await refreshData();
-      onPresetsChanged?.();
-      onNotify('info', tr(`Шаблон «${pr.name}» удалён`, `Deleted template "${pr.name}"`));
-    } catch (err: unknown) {
-      onNotify('bad', err instanceof Error ? err.message : tr('Ошибка удаления шаблона', 'Failed to delete template'));
-    }
+  const handleDeletePreset = (pr: ResearchPresetDto) => {
+    setPendingDelete({ kind: 'preset', item: pr });
   };
 
-  const handleDeleteCustomStat = async (st: CustomStatDto) => {
-    const ok = window.confirm(
-      tr(`Удалить кастомный стат «${st.stat_id}»?`, `Delete custom stat "${st.stat_id}"?`)
-    );
-    if (!ok) return;
+  const handleDeleteCustomStat = (st: CustomStatDto) => {
+    setPendingDelete({ kind: 'custom_stat', item: st });
+  };
+
+  const executePendingDelete = async () => {
+    if (!pendingDelete) return;
+    const target = pendingDelete;
+    setDeletingItem(true);
     try {
-      await api.deleteCustomStat(st.stat_id);
-      await refreshData();
-      onCatalogChanged?.();
-      onNotify('info', tr(`Стат «${st.stat_id}» удалён`, `Deleted stat "${st.stat_id}"`));
+      if (target.kind === 'popup') {
+        await api.deletePopup(target.item.popup_id);
+        await refreshData();
+        onPopupsChanged?.();
+        onNotify(
+          'info',
+          tr(`Попап «${cleanText(target.item.name)}» удалён`, `Deleted popup "${cleanText(target.item.name)}"`)
+        );
+      } else if (target.kind === 'preset') {
+        await api.deleteResearchPreset(target.item.preset_id);
+        await refreshData();
+        onPresetsChanged?.();
+        onNotify('info', tr(`Шаблон «${target.item.name}» удалён`, `Deleted template "${target.item.name}"`));
+      } else {
+        await api.deleteCustomStat(target.item.stat_id);
+        await refreshData();
+        onCatalogChanged?.();
+        onNotify('info', tr(`Стат «${target.item.stat_id}» удалён`, `Deleted stat "${target.item.stat_id}"`));
+      }
+      setPendingDelete(null);
     } catch (err: unknown) {
-      onNotify('bad', err instanceof Error ? err.message : tr('Ошибка удаления стата', 'Failed to delete stat'));
+      const fallback =
+        target.kind === 'popup'
+          ? tr('Ошибка удаления попапа', 'Failed to delete popup')
+          : target.kind === 'preset'
+            ? tr('Ошибка удаления шаблона', 'Failed to delete template')
+            : tr('Ошибка удаления стата', 'Failed to delete stat');
+      onNotify('bad', err instanceof Error ? err.message : fallback);
+    } finally {
+      setDeletingItem(false);
     }
   };
 
@@ -827,13 +879,33 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   {
                     id: 'neon' as UiTheme,
                     label: 'Neon',
+                    title: 'Neon',
                     bg: '#070a14',
                     panel: '#121a34',
                     accent: '#00e5ff',
                     hero: '#a855f7',
                     bar: '#2b3966',
                   },
-                ] as const
+                  {
+                    id: 'aqua' as UiTheme,
+                    label: 'Aqua Splash',
+                    title: 'Aqua Splash — PANTONE 14-4812',
+                    bg: '#0c1417',
+                    panel: '#18272c',
+                    accent: '#85ced1',
+                    hero: '#4ce0a6',
+                    bar: '#2a434b',
+                  },
+                ] as readonly {
+                  id: UiTheme;
+                  label: string;
+                  title?: string;
+                  bg: string;
+                  panel: string;
+                  accent: string;
+                  hero: string;
+                  bar: string;
+                }[]
               ).map((t) => {
                 const active = theme === t.id;
                 return (
@@ -841,6 +913,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                     key={t.id}
                     type="button"
                     className="theme-card"
+                    data-testid={`theme-card-${t.id}`}
+                    title={t.title ?? t.label}
                     aria-pressed={active}
                     onClick={() => setTheme(t.id)}
                   >
@@ -851,6 +925,8 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         boxShadow:
                           t.id === 'neon'
                             ? 'inset 0 0 0 1px rgba(0, 229, 255, 0.35), 0 0 10px rgba(0, 229, 255, 0.14)'
+                            : t.id === 'aqua'
+                            ? 'inset 0 0 0 1px rgba(133, 206, 209, 0.35), 0 0 10px rgba(133, 206, 209, 0.14)'
                             : undefined,
                       }}
                     >
@@ -860,7 +936,12 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           className="theme-card-dot"
                           style={{
                             background: t.accent,
-                            boxShadow: t.id === 'neon' ? '0 0 8px #00e5ff' : undefined,
+                            boxShadow:
+                              t.id === 'neon'
+                                ? '0 0 8px #00e5ff'
+                                : t.id === 'aqua'
+                                ? '0 0 8px #85ced1'
+                                : undefined,
                           }}
                         />
                       </div>
@@ -902,6 +983,147 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
               </button>
               <button type="button" aria-pressed={lang === 'en'} onClick={() => setLang('en')}>
                 English (EN)
+              </button>
+            </div>
+          </div>
+
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10,
+              flexWrap: 'wrap',
+              paddingTop: 10,
+              borderTop: '1px solid var(--line)',
+            }}
+          >
+            <b style={{ fontSize: 13.5 }}>
+              {tr('Знаки после запятой в попапах', 'Popup Decimal Places')}
+            </b>
+            <div
+              className="pd-seg"
+              role="group"
+              aria-label={tr('Знаки после запятой в попапах', 'Popup Decimal Places')}
+            >
+              <button
+                type="button"
+                data-testid="settings-popup-decimals-0"
+                aria-pressed={popupDecimals === 0}
+                onClick={() => {
+                  setPopupDecimalsState(0);
+                  writeStoredPopupDecimals(0);
+                }}
+              >
+                {tr('0 (целые · 46)', '0 (whole · 46)')}
+              </button>
+              <button
+                type="button"
+                data-testid="settings-popup-decimals-1"
+                aria-pressed={popupDecimals === 1}
+                onClick={() => {
+                  setPopupDecimalsState(1);
+                  writeStoredPopupDecimals(1);
+                }}
+              >
+                {tr('1 (десятые · 45.6)', '1 (tenths · 45.6)')}
+              </button>
+            </div>
+          </div>
+
+          <div
+            style={{
+              display: 'flex',
+              alignItems: 'center',
+              justifyContent: 'space-between',
+              gap: 10,
+              flexWrap: 'wrap',
+              paddingTop: 10,
+              borderTop: '1px solid var(--line)',
+            }}
+          >
+            <div style={{ display: 'grid', gap: 2 }}>
+              <b style={{ fontSize: 13.5 }}>{tr('Масштаб интерфейса', 'Interface Scale')}</b>
+              <span className="faint" style={{ fontSize: 11.5 }}>
+                {tr('Ctrl + колесо или Ctrl + +/−/0 во всех окнах', 'Ctrl + wheel or Ctrl + +/−/0 across windows')}
+              </span>
+            </div>
+            <div
+              style={{
+                display: 'inline-flex',
+                alignItems: 'center',
+                gap: 6,
+                flexWrap: 'wrap',
+                maxWidth: '100%',
+              }}
+            >
+              <button
+                type="button"
+                className="pd-btn xs"
+                data-testid="settings-app-zoom-dec"
+                disabled={appZoom <= 0.505}
+                title={tr('Уменьшить на 5% (Ctrl −)', 'Zoom out 5% (Ctrl −)')}
+                aria-label={tr('Уменьшить масштаб интерфейса', 'Decrease interface scale')}
+                onClick={() => void stepAppZoom(-0.05)}
+              >
+                −
+              </button>
+              <div
+                className="pd-seg"
+                role="group"
+                aria-label={tr('Масштаб интерфейса', 'Interface Scale')}
+              >
+                {APP_ZOOM_PRESETS.map((preset) => {
+                  const pct = Math.round(preset * 100);
+                  const active = Math.abs(appZoom - preset) < 0.005;
+                  return (
+                    <button
+                      key={pct}
+                      type="button"
+                      data-testid={`settings-app-zoom-${pct}`}
+                      aria-pressed={active}
+                      onClick={() => void setAppZoom(preset)}
+                    >
+                      {pct}%
+                    </button>
+                  );
+                })}
+              </div>
+              <button
+                type="button"
+                className="pd-btn xs"
+                data-testid="settings-app-zoom-inc"
+                disabled={appZoom >= 1.995}
+                title={tr('Увеличить на 5% (Ctrl +)', 'Zoom in 5% (Ctrl +)')}
+                aria-label={tr('Увеличить масштаб интерфейса', 'Increase interface scale')}
+                onClick={() => void stepAppZoom(0.05)}
+              >
+                +
+              </button>
+              <button
+                type="button"
+                className="pd-badge"
+                data-testid="settings-app-zoom-value"
+                title={
+                  Math.abs(appZoom - 1.0) >= 0.005
+                    ? tr('Сбросить масштаб до 100% (Ctrl 0)', 'Reset interface scale to 100% (Ctrl 0)')
+                    : tr('Текущий масштаб', 'Current scale')
+                }
+                style={{
+                  minWidth: 48,
+                  justifyContent: 'center',
+                  cursor: Math.abs(appZoom - 1.0) >= 0.005 ? 'pointer' : 'default',
+                  border: '1px solid var(--line)',
+                  background: 'var(--panel-2)',
+                  color: Math.abs(appZoom - 1.0) >= 0.005 ? 'var(--accent)' : 'var(--dim)',
+                }}
+                onClick={() => {
+                  if (Math.abs(appZoom - 1.0) >= 0.005) {
+                    void setAppZoom(1.0);
+                  }
+                }}
+              >
+                {Math.round(appZoom * 100)}%
               </button>
             </div>
           </div>
@@ -1016,7 +1238,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                   ) : null}
                   {updDisplay.msi_size_bytes ? (
                     <span className="faint mono" style={{ fontSize: 11.5 }}>
-                      {fmtBytes(updDisplay.msi_size_bytes)}
+                      {fmtBytes(updDisplay.msi_size_bytes, lang)}
                     </span>
                   ) : null}
                 </div>
@@ -1485,6 +1707,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           <button
                             type="button"
                             className="pd-btn xs ghost icon-only"
+                            disabled={busyExport}
                             title={tr('Экспортировать только этот попап', 'Export only this popup')}
                             onClick={() => void handleExportPack([p.popup_id], popupLabel)}
                           >
@@ -1494,7 +1717,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                             type="button"
                             className="pd-btn xs ghost-danger icon-only"
                             title={tr('Удалить попап', 'Delete popup')}
-                            onClick={() => void handleDeletePopup(p)}
+                            onClick={() => handleDeletePopup(p)}
                           >
                             <Trash2 size={12} />
                           </button>
@@ -1564,6 +1787,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                         <button
                           type="button"
                           className="pd-btn xs ghost icon-only"
+                          disabled={busyExport}
                           title={tr('Экспортировать только этот шаблон', 'Export only this template')}
                           onClick={() => void handleExportPack(undefined, safeFile, [pr.preset_id])}
                         >
@@ -1573,7 +1797,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                           type="button"
                           className="pd-btn xs ghost-danger icon-only"
                           title={tr('Удалить шаблон', 'Delete template')}
-                          onClick={() => void handleDeletePreset(pr)}
+                          onClick={() => handleDeletePreset(pr)}
                         >
                           <Trash2 size={12} />
                         </button>
@@ -1617,7 +1841,7 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
                       className="pd-btn xs ghost-danger icon-only"
                       style={{ marginLeft: 'auto' }}
                       title={tr('Удалить стат', 'Delete stat')}
-                      onClick={() => void handleDeleteCustomStat(st)}
+                      onClick={() => handleDeleteCustomStat(st)}
                     >
                       <Trash2 size={12} />
                     </button>
@@ -1785,6 +2009,59 @@ export const SettingsModal: React.FC<SettingsModalProps> = ({
         }}
         onCancel={() => setPendingPackConflict(null)}
       />
+
+      <Modal
+        open={pendingDelete !== null}
+        onClose={() => {
+          if (!deletingItem) setPendingDelete(null);
+        }}
+        title={
+          pendingDelete?.kind === 'popup'
+            ? tr('Удалить попап?', 'Delete Popup?')
+            : pendingDelete?.kind === 'preset'
+              ? tr('Удалить шаблон ресерча?', 'Delete Research Template?')
+              : tr('Удалить кастомный стат?', 'Delete Custom Stat?')
+        }
+        footer={
+          <>
+            <button
+              type="button"
+              className="pd-btn ghost"
+              disabled={deletingItem}
+              onClick={() => setPendingDelete(null)}
+            >
+              {tr('Отмена', 'Cancel')}
+            </button>
+            <button
+              type="button"
+              className="pd-btn danger"
+              disabled={deletingItem}
+              onClick={() => void executePendingDelete()}
+            >
+              {deletingItem ? tr('Удаляю…', 'Deleting…') : tr('Удалить', 'Delete')}
+            </button>
+          </>
+        }
+      >
+        <p style={{ margin: 0, fontSize: 13 }}>
+          {pendingDelete?.kind === 'popup'
+            ? tr(
+                `Удалить попап «${cleanText(pendingDelete.item.name)}»? Это действие нельзя отменить.`,
+                `Delete popup "${cleanText(pendingDelete.item.name)}"? This cannot be undone.`
+              )
+            : pendingDelete?.kind === 'preset'
+              ? tr(
+                  `Удалить шаблон ресерча «${pendingDelete.item.name}»? Это действие нельзя отменить.`,
+                  `Delete research template "${pendingDelete.item.name}"? This cannot be undone.`
+                )
+              : pendingDelete?.kind === 'custom_stat'
+                ? tr(
+                    `Удалить кастомный стат «${pendingDelete.item.stat_id}»? Это действие нельзя отменить.`,
+                    `Delete custom stat "${pendingDelete.item.stat_id}"? This cannot be undone.`
+                  )
+                : null}
+        </p>
+      </Modal>
     </Modal>
   );
 };

@@ -197,7 +197,7 @@ fn assign_non_blind_positions(rem: &[usize], positions: &mut [Position]) {
             positions[rem[5]] = Position::Co;
         }
         _ => {
-            // 10+ max: earliest seats get UTG, last 5 get UTG1, UTG2, LJ, HJ, CO
+            // 10+ max: earliest seats get EP, last 6 get EP1(Utg), EP2(Utg1), MP(Utg2), LJ, HJ, CO
             for (k, &idx) in rem.iter().enumerate() {
                 let from_end = m - 1 - k;
                 positions[idx] = match from_end {
@@ -206,7 +206,8 @@ fn assign_non_blind_positions(rem: &[usize], positions: &mut [Position]) {
                     2 => Position::Lj,
                     3 => Position::Utg2,
                     4 => Position::Utg1,
-                    _ => Position::Utg,
+                    5 => Position::Utg,
+                    _ => Position::Ep,
                 };
             }
         }
@@ -386,12 +387,14 @@ fn canonicalize_inner(
             any_timings = true;
         }
 
-        if ev.street == Street::Showdown {
+        if ev.street == Street::Showdown
+            && !matches!(ev.action, ActionKind::Show | ActionKind::Muck)
+        {
             seen_showdown = true;
         }
 
         // Strict street transition validation (prevents out-of-order streets like TURN before FLOP)
-        if ev.street.is_betting_street() {
+        if ev.street.is_betting_street() && !matches!(ev.action, ActionKind::Show | ActionKind::Muck) {
             if seen_showdown {
                 return Err(QuarantineReason::InvalidAction(format!(
                     "betting street {:?} event after showdown",
@@ -407,7 +410,10 @@ fn canonicalize_inner(
         }
 
         // Street transition resets street bets & action counters
-        if ev.street.is_betting_street() && ev.street != current_street {
+        if ev.street.is_betting_street()
+            && !matches!(ev.action, ActionKind::Show | ActionKind::Muck)
+            && ev.street != current_street
+        {
             let req_board_len = match ev.street {
                 Street::Flop => 3u8,
                 Street::Turn => 4u8,
@@ -457,7 +463,7 @@ fn canonicalize_inner(
             };
             if saw_bit != 0 {
                 for i in 0..n {
-                    if !folded[i] {
+                    if !folded[i] && !sitting_out[i] {
                         pf_bits[i] |= saw_bit;
                     }
                 }
@@ -531,7 +537,7 @@ fn canonicalize_inner(
         // Actor's total available behind + already committed on street
         let actor_total_available = own_stack_before + invested_street[idx];
         for j in 0..n {
-            if !folded[j] {
+            if !folded[j] && !sitting_out[j] {
                 players_in_pot += 1;
                 let rem_j = if is_allin_seat[j] { 0 } else { stacks[j] };
                 if rem_j > 0 {
@@ -553,7 +559,7 @@ fn canonicalize_inner(
         }
         // Remaining stack-based effective stack at decision = min(own_stack_before, max_other_available_vs_actor_bet)
         let max_other_stack = (0..n)
-            .filter(|&j| j != idx && !folded[j])
+            .filter(|&j| j != idx && !folded[j] && !sitting_out[j])
             .map(|j| {
                 let rem_j = if is_allin_seat[j] { 0 } else { stacks[j] };
                 (rem_j + invested_street[j] - invested_street[idx]).max(0)
@@ -563,7 +569,7 @@ fn canonicalize_inner(
         let eff_stack_at_decision = own_stack_before.min(max_other_stack);
         let eff_stack_vpiped = if has_vpiped_other {
             let max_vpip_stack = (0..n)
-                .filter(|&j| j != idx && !folded[j] && vpiped[j])
+                .filter(|&j| j != idx && !folded[j] && !sitting_out[j] && vpiped[j])
                 .map(|j| {
                     let rem_j = if is_allin_seat[j] { 0 } else { stacks[j] };
                     (rem_j + invested_street[j] - invested_street[idx]).max(0)
@@ -592,6 +598,7 @@ fn canonicalize_inner(
         }
 
         if ev.action.is_decision() {
+            sitting_out[idx] = false;
             if folded[idx] {
                 return Err(QuarantineReason::InvalidAction(format!(
                     "seat {} acted after folding on {:?}",
@@ -856,7 +863,7 @@ fn canonicalize_inner(
 
                 // Effective bet amount capped by maximum opponent total available behind
                 let max_other_behind_total = (0..n)
-                    .filter(|&j| j != idx && !folded[j])
+                    .filter(|&j| j != idx && !folded[j] && !sitting_out[j])
                     .map(|j| {
                         let rem_j = if is_allin_seat[j] { 0 } else { stacks[j] };
                         rem_j + invested_street[j]
@@ -918,15 +925,19 @@ fn canonicalize_inner(
                     flags |= ev_flags::IS_AGGRESSIVE;
 
                     if current_street == Street::Preflop {
-                        preflop_raise_count = preflop_raise_count.saturating_add(1);
-                        pfa_seat = idx as u8;
                         pf_bits[idx] |= pf_flags::PFR;
-                        if preflop_raise_count == 1 && !preflop_limp_seen {
-                            pf_bits[idx] |= pf_flags::RFI;
-                        } else if preflop_raise_count == 2 {
-                            pf_bits[idx] |= pf_flags::THREE_BET;
-                        } else if preflop_raise_count == 3 {
-                            pf_bits[idx] |= pf_flags::FOUR_BET;
+                        if is_full_raise {
+                            preflop_raise_count = preflop_raise_count.saturating_add(1);
+                            pfa_seat = idx as u8;
+                            if preflop_raise_count == 1 && !preflop_limp_seen {
+                                pf_bits[idx] |= pf_flags::RFI;
+                            } else if preflop_raise_count == 2 {
+                                pf_bits[idx] |= pf_flags::THREE_BET;
+                            } else if preflop_raise_count == 3 {
+                                pf_bits[idx] |= pf_flags::FOUR_BET;
+                            }
+                        } else if preflop_raise_count == 0 {
+                            preflop_limp_seen = true;
                         }
                     } else if current_street == Street::Flop && is_full_raise {
                         flop_full_bet_count = flop_full_bet_count.saturating_add(1);

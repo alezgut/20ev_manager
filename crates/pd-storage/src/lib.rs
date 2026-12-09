@@ -8,6 +8,7 @@ pub mod segment;
 pub use bulochka_cabinet::{
     compute_global_eval_key, BulochkaCabinetAskRecord, BulochkaCabinetMistakeRecord,
     BulochkaCabinetStore, BulochkaGlobalEvalRecord, BulochkaGlobalStudySetHandRecord,
+    CabinetEvalFilterRow, CabinetMistakeBadgeRow, GlobalEvalBadgeRow,
 };
 pub use config_store::{
     default_global_config_path, folder_ancestors, normalize_folder_path, parent_folder,
@@ -166,6 +167,10 @@ pub struct HeaderBackfillReport {
     pub segments_scanned: usize,
     pub segments_written: usize,
     pub hands_updated: u64,
+    /// iPoker tournament hands whose stored raw block (the `<game>` element) lacks the session
+    /// header with `<tournamentcode>`/`<buyin>`, so they cannot be reclassified here.
+    #[serde(default)]
+    pub hands_not_reclassifiable: u64,
 }
 
 pub const DB_FORMAT_VERSION: u32 = 2;
@@ -1271,6 +1276,19 @@ impl Database {
         self.manifest.summary_dirty || self.summary_dirty_on_open
     }
 
+    #[doc(hidden)]
+    pub fn debug_force_summary_dirty_delta(&mut self, player_id: u64, hands_delta: i64) -> Result<()> {
+        self.meta.apply_player_summary_deltas(&[(
+            player_id,
+            PlayerSummaryDelta {
+                hands: hands_delta,
+                ..Default::default()
+            },
+        )])?;
+        self.manifest.summary_dirty = true;
+        Ok(())
+    }
+
     pub fn manifest(&self) -> &DbManifest {
         &self.manifest
     }
@@ -2187,6 +2205,13 @@ impl Database {
             self.manifest.updated_at = now_unix_secs();
             self.save_manifest()?;
         }
+        if !new_dedup_entries.is_empty() && self.meta.has_hand_bookmarks_with_dedup()? {
+            let rebind_pairs: Vec<(u64, u64)> = new_dedup_entries
+                .iter()
+                .map(|e| (e.dedup_key, e.hand_uid))
+                .collect();
+            let _ = self.meta.rebind_hand_bookmarks_by_dedup(&rebind_pairs)?;
+        }
         self.invalidate_disk_bytes_cache();
 
         Ok(ChunkReceipt {
@@ -2800,6 +2825,22 @@ impl Database {
         Some(base_hand.timestamp_utc)
     }
 
+    /// Zero-allocation liveness check by `hand_uid`, returning `false` if absent or tombstoned.
+    pub fn hand_uid_is_live(&self, hand_uid: u64) -> bool {
+        self.hand_timestamp_utc_by_uid(hand_uid).is_some()
+    }
+
+    /// Zero-allocation header `dedup_key` lookup by `hand_uid`, returning `None` if absent or tombstoned.
+    pub fn hand_dedup_key_by_uid(&self, hand_uid: u64) -> Option<u64> {
+        let loc = self.find_hand_location_by_uid(hand_uid)?;
+        let seg = self.segment_by_id(loc.segment_id)?;
+        let base_hand = seg.hand(loc.local_idx)?;
+        if self.tombstoned_uploads.contains(&base_hand.upload_id) {
+            return None;
+        }
+        Some(base_hand.dedup_key)
+    }
+
     /// Fast summary-only hand lookup (`HandRec` + `Vec<PlayerHandRec>` with card overlays),
     /// skipping decompression of `events.zst` and `raw_blocks.zst`. Ideal for mistake/hand cards.
     pub fn get_hand_summary_by_uid(&self, hand_uid: u64) -> Result<Option<(HandRec, Vec<PlayerHandRec>)>> {
@@ -3270,6 +3311,20 @@ impl Database {
                 "cannot rollback an upload while an import is in progress".into(),
             ));
         }
+        let missing_uids = self.meta.list_hand_bookmark_uids_missing_dedup()?;
+        if !missing_uids.is_empty() {
+            let mut pairs = Vec::with_capacity(missing_uids.len());
+            for uid in missing_uids {
+                if let Some(dk) = self.hand_dedup_key_by_uid(uid) {
+                    if dk != 0 {
+                        pairs.push((uid, dk));
+                    }
+                }
+            }
+            if !pairs.is_empty() {
+                let _ = self.meta.backfill_hand_bookmarks_dedup(&pairs)?;
+            }
+        }
         let updated = self.meta.rollback_upload(upload_id)?;
         if updated {
             self.tombstoned_uploads.insert(upload_id);
@@ -3540,7 +3595,19 @@ impl Database {
         let seg_has_raw = seg.has_raw_text();
         let hp_idx = seg.hand_players_index();
         let players_buf = if hp_idx.is_some() {
-            Some(seg.read_all_player_hands_ephemeral()?)
+            let buf = seg.read_all_player_hands_ephemeral()?;
+            // Like unreadable event blocks, unreadable player blocks must abort compaction, not drop rows.
+            if buf.len() != hdr.n_player_hands as usize {
+                return Err(StorageError::Corrupt {
+                    path: seg.dir().join("player_blocks.idx"),
+                    detail: format!(
+                        "segment header promises {} player-hand rows, {} could be read",
+                        hdr.n_player_hands,
+                        buf.len()
+                    ),
+                });
+            }
+            Some(buf)
         } else {
             None
         };
@@ -3787,23 +3854,23 @@ impl Database {
         }
         self.manifest = next_manifest;
 
-        // `manifest.json` now references the compacted segments; never clean them up on dedup swap error.
-        let (overlays_kept, overlays_purged) = self.dedup.commit_compacted_stage(staged_dedup)?;
-        self.manifest.compaction_dedup_pending = false;
-        self.manifest.compaction_remove_masks = false;
-        self.manifest.updated_at = now_unix_secs();
-        self.save_manifest()?;
-
+        // `manifest.json` now references the compacted segments; swap live readers immediately and
+        // release old Windows mmap handles before finalizing dedup indices or cleaning old dirs.
         let new_readers = std::mem::take(&mut batch.new_readers);
         let mut new_idx_map = HashMap::with_capacity(new_readers.len());
         for (idx, r) in new_readers.iter().enumerate() {
             new_idx_map.insert(r.segment_id(), idx);
         }
-        // Dropping `old_segments` here releases all Windows file mapping handles before callers delete `old_dirs`!
         let old_segments = std::mem::replace(&mut self.segments, new_readers);
         self.segment_idx_by_id = new_idx_map;
         drop(old_segments);
         self.invalidate_disk_bytes_cache();
+
+        let (overlays_kept, overlays_purged) = self.dedup.commit_compacted_stage(staged_dedup)?;
+        self.manifest.compaction_dedup_pending = false;
+        self.manifest.compaction_remove_masks = false;
+        self.manifest.updated_at = now_unix_secs();
+        self.save_manifest()?;
 
         let report = CompactionReport {
             segments_before: plan.segments_before,
@@ -4058,6 +4125,7 @@ impl Database {
         }
 
         type SegDelta = Vec<(u32, u8, i32, i32, u8, u32)>;
+        let not_reclassifiable = AtomicU64::new(0);
         let scan_one = |seg_idx: usize| -> Result<(usize, SegDelta)> {
             let seg = &self.segments[seg_idx];
             let upload_id = seg.header().upload_id;
@@ -4080,6 +4148,11 @@ impl Database {
                             reclassify(Room::from_u8(h.room_id), src_path, raw_text, h)
                         {
                             deltas.push((local_idx, fmt, bi, bp, cur, flg));
+                        } else if h.room_id == Room::IPoker as u8
+                            && raw_text.trim_start().starts_with('<')
+                            && find_ascii_ci(raw_text, b"<tournamentcode>").is_none()
+                        {
+                            not_reclassifiable.fetch_add(1, Ordering::Relaxed);
                         }
                     }
                 },
@@ -4109,7 +4182,10 @@ impl Database {
             out
         };
 
-        let mut report = HeaderBackfillReport::default();
+        let mut report = HeaderBackfillReport {
+            hands_not_reclassifiable: not_reclassifiable.load(Ordering::Relaxed),
+            ..HeaderBackfillReport::default()
+        };
         for (seg_idx, deltas) in outcomes {
             report.segments_scanned += 1;
             if deltas.is_empty() {
@@ -4158,18 +4234,27 @@ impl Database {
             drop(removed);
 
             let _ = fs::remove_file(seg_dir.join(MIX_COUNTS_FILE));
-            let rename_res = fs::rename(&hands_tmp, seg_dir.join("hands.bin"))
-                .and_then(|()| fs::rename(&hdr_tmp, seg_dir.join("header.bin")));
+            let rename_res = Self::rename_with_retry(&hands_tmp, &seg_dir.join("hands.bin"))
+                .and_then(|()| Self::rename_with_retry(&hdr_tmp, &seg_dir.join("header.bin")));
             if let Err(err) = rename_res {
                 // Best-effort recovery of original segment reader before returning error.
                 if let Ok(orig) = SegmentReader::open(&seg_dir) {
                     self.segments.insert(seg_idx, orig);
+                } else {
+                    self.rebuild_segment_idx_map();
                 }
                 return Err(err.into());
             }
 
-            let reopened = SegmentReader::open(&seg_dir)?;
+            let reopened = match SegmentReader::open(&seg_dir) {
+                Ok(r) => r,
+                Err(err) => {
+                    self.rebuild_segment_idx_map();
+                    return Err(err);
+                }
+            };
             self.segments.insert(seg_idx, reopened);
+            self.rebuild_segment_idx_map();
             report.segments_written += 1;
             report.hands_updated = report.hands_updated.saturating_add(updated_len);
         }
@@ -4328,16 +4413,25 @@ impl Database {
             drop(removed);
 
             let _ = fs::remove_file(seg_dir.join(MIX_COUNTS_FILE));
-            let rename_res = fs::rename(&hands_tmp, seg_dir.join("hands.bin"))
-                .and_then(|()| fs::rename(&hdr_tmp, seg_dir.join("header.bin")));
+            let rename_res = Self::rename_with_retry(&hands_tmp, &seg_dir.join("hands.bin"))
+                .and_then(|()| Self::rename_with_retry(&hdr_tmp, &seg_dir.join("header.bin")));
             if let Err(err) = rename_res {
                 if let Ok(orig) = SegmentReader::open(&seg_dir) {
                     self.segments.insert(seg_idx, orig);
+                } else {
+                    self.rebuild_segment_idx_map();
                 }
                 return Err(err.into());
             }
-            let reopened = SegmentReader::open(&seg_dir)?;
+            let reopened = match SegmentReader::open(&seg_dir) {
+                Ok(r) => r,
+                Err(err) => {
+                    self.rebuild_segment_idx_map();
+                    return Err(err);
+                }
+            };
             self.segments.insert(seg_idx, reopened);
+            self.rebuild_segment_idx_map();
             any_seg_written = true;
             total_hands_updated += updated_len;
         }
@@ -4353,6 +4447,28 @@ impl Database {
     }
 
     #[inline]
+    fn rebuild_segment_idx_map(&mut self) {
+        self.segment_idx_by_id.clear();
+        for (idx, seg) in self.segments.iter().enumerate() {
+            self.segment_idx_by_id.insert(seg.segment_id(), idx);
+        }
+    }
+
+    /// Rename a segment file with short retries for transient Windows antivirus/indexer locks.
+    fn rename_with_retry(from: &Path, to: &Path) -> std::io::Result<()> {
+        let mut last_err: Option<std::io::Error> = None;
+        for delay_ms in [0u64, 15, 30, 60] {
+            if delay_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            }
+            match fs::rename(from, to) {
+                Ok(()) => return Ok(()),
+                Err(e) => last_err = Some(e),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| std::io::Error::other("rename failed")))
+    }
+
     /// Fast cached/estimated on-disk database byte size (O(1) for huge 100M+ hand DBs,
     /// avoiding 60,000+ `stat` syscalls before starting an import).
     pub fn fast_disk_bytes(&self) -> u64 {
@@ -4732,8 +4848,14 @@ impl Database {
         folder_id: Option<Option<i64>>,
     ) -> Result<HandBookmarkRecord> {
         self.require_writable()?;
-        self.meta
-            .upsert_hand_bookmark(hand_uid, target_player_id, note, folder_id)
+        let dedup_key = self.hand_dedup_key_by_uid(hand_uid).unwrap_or(0);
+        self.meta.upsert_hand_bookmark_with_dedup(
+            hand_uid,
+            dedup_key,
+            target_player_id,
+            note,
+            folder_id,
+        )
     }
 
     pub fn get_hand_bookmark(&self, hand_uid: u64) -> Result<Option<HandBookmarkRecord>> {
@@ -5033,8 +5155,17 @@ impl Database {
     }
 
     pub fn upsert_bulochka_hand_eval(&self, rec: &BulochkaHandEvalRecord) -> Result<()> {
+        self.upsert_bulochka_hand_eval_with_flags(rec, false)
+    }
+
+    pub fn upsert_bulochka_hand_eval_with_flags(
+        &self,
+        rec: &BulochkaHandEvalRecord,
+        overwrite_flags: bool,
+    ) -> Result<()> {
         self.require_writable()?;
-        self.meta.upsert_bulochka_hand_eval(rec)
+        self.meta
+            .upsert_bulochka_hand_eval_with_flags(rec, overwrite_flags)
     }
 
     pub fn get_bulochka_hand_eval(
@@ -5371,7 +5502,7 @@ fn find_ascii_ci(haystack: &str, needle_lower: &[u8]) -> Option<usize> {
 /// Fast room-aware tournament ID extraction from raw hand history headers (first ~6 non-empty lines)
 /// used by [`Database::backfill_tournament_hashes`] across PS, GGPoker, CoinPoker, WPN, Winamax,
 /// 888poker, iPoker, Chico, ClubGG, WPT, and Suprema.
-fn extract_tournament_id_from_raw(room: Room, raw_text: &str) -> Option<String> {
+pub fn extract_tournament_id_from_raw(room: Room, raw_text: &str) -> Option<String> {
     let trimmed = raw_text.trim_start_matches('\u{feff}');
 
     // iPoker native XML (`<tournamentcode>...</tournamentcode>`)
@@ -8988,5 +9119,61 @@ mod tests {
             db.get_tournament_summaries_map().unwrap().get(&(Room::GGPoker as u8, th)).unwrap().hero_prize_cents,
             Some(40000)
         );
+    }
+
+    #[test]
+    fn v5077_segment_idx_map_stays_synced_on_removal_and_compaction() {
+        let dir = TempDbDir::new("pd_storage_v5077_seg_idx");
+        let mut db = Database::open_or_create(&dir.0).unwrap();
+        let h1 = make_sample_hand(
+            Room::PokerStars,
+            "H_SEG1",
+            1_796_600_100,
+            "Hero1",
+            "As Kd",
+            "Villain1",
+            "Qc Jh",
+            "Villain2",
+            "",
+            "Hand #H_SEG1".to_string(),
+        );
+        let h2 = make_sample_hand(
+            Room::PokerStars,
+            "H_SEG2",
+            1_796_600_200,
+            "Hero2",
+            "Ac Kc",
+            "Villain3",
+            "Qs Jd",
+            "Villain4",
+            "",
+            "Hand #H_SEG2".to_string(),
+        );
+        let rep1 = db.ingest_hands("u1.txt", vec![h1], vec![]).unwrap();
+        let rep2 = db.ingest_hands("u2.txt", vec![h2], vec![]).unwrap();
+        let uid2 = rep2.first_hand_uid.unwrap();
+        assert_eq!(db.segments().len(), 2);
+        let seg1_id = db.segments()[0].segment_id();
+        let seg2_id = db.segments()[1].segment_id();
+        assert_eq!(db.segment_by_id(seg1_id).unwrap().segment_id(), seg1_id);
+        assert_eq!(db.segment_by_id(seg2_id).unwrap().segment_id(), seg2_id);
+
+        // Simulate missing segment reader recovery path + rebuild_segment_idx_map
+        let removed = db.segments.remove(0);
+        drop(removed);
+        db.rebuild_segment_idx_map();
+        assert!(db.segment_by_id(seg1_id).is_none());
+        assert_eq!(db.segment_by_id(seg2_id).unwrap().segment_id(), seg2_id);
+        drop(db);
+
+        // Clean reopen + tombstone upload 1 + compact -> verifies compaction swap preserves index map
+        let mut db2 = Database::open_or_create(&dir.0).unwrap();
+        db2.rollback_upload(rep1.upload_id).unwrap();
+        let comp = db2.compact_segments().unwrap();
+        assert_eq!(comp.hands_kept, 1);
+        for (idx, s) in db2.segments().iter().enumerate() {
+            assert_eq!(db2.segment_idx_by_id.get(&s.segment_id()).copied(), Some(idx));
+        }
+        assert!(db2.get_hand_by_uid(uid2).unwrap().is_some());
     }
 }

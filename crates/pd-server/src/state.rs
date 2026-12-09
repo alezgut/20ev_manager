@@ -503,6 +503,16 @@ pub trait DesktopWindowHost: Send + Sync {
         mode: Option<String>,
         auto_fit: bool,
     ) -> Result<(), String>;
+    fn get_main_zoom(&self) -> f64 {
+        1.0
+    }
+    fn set_main_zoom(&self, zoom: f64) -> Result<f64, String> {
+        Ok(zoom)
+    }
+    /// Requests the desktop host to gracefully close after an in-app update installer launches.
+    fn request_graceful_exit(&self) -> Result<(), String> {
+        Ok(())
+    }
 }
 
 /// Live progress & error state for an asynchronous background `.pddb` open (e.g. 270M-hand DBs on startup).
@@ -521,6 +531,7 @@ pub struct AppState {
     pub global_config: Mutex<GlobalConfigStore>,
     pub import_jobs: ImportJobManager,
     pub compact_jobs: CompactJobManager,
+    pub export_jobs: ExportJobManager,
     /// Active import lockout set keyed by canonical DB path (`409 Conflict` on duplicate import).
     pub active_import_dbs: Arc<Mutex<HashSet<PathBuf>>>,
     /// Per-DB lockout preventing concurrent Bulochka.gg Vychitka uploads (double-click double-charge guard).
@@ -638,6 +649,7 @@ impl AppState {
             global_config: Mutex::new(store),
             import_jobs: ImportJobManager::new(),
             compact_jobs: CompactJobManager::new(),
+            export_jobs: ExportJobManager::new(),
             active_import_dbs: Arc::new(Mutex::new(HashSet::new())),
             active_bulochka_uploads: Mutex::new(HashSet::new()),
             active_study_cancels: Mutex::new(std::collections::HashMap::new()),
@@ -670,7 +682,7 @@ impl AppState {
             inactive_db_cache: Mutex::new(HashMap::new()),
             window_host: RwLock::new(None),
             bulochka_http: reqwest::Client::builder()
-                .user_agent(concat!("Hand2Note5/", env!("H2N5_APP_VERSION")))
+                .user_agent(concat!("Bulochka-h5/", env!("H2N5_APP_VERSION")))
                 .timeout(Duration::from_secs(90))
                 .connect_timeout(Duration::from_secs(12))
                 .build()
@@ -1016,6 +1028,7 @@ impl AppState {
         }
         self.import_jobs.cancel_all();
         self.compact_jobs.cancel_all();
+        self.export_jobs.cancel_all();
     }
 
     /// Cancels any active background database open and joins its worker thread up to `timeout`.
@@ -1617,7 +1630,7 @@ impl AppState {
         if let Ok(cfg) = self.global_config.lock() {
             if let Ok(Some(raw)) = cfg.get_setting(SETTING_UI_THEME) {
                 let norm = raw.trim().to_ascii_lowercase();
-                if norm == "dark" || norm == "light" || norm == "neon" {
+                if matches!(norm.as_str(), "dark" | "light" | "neon" | "aqua") {
                     return norm;
                 }
             }
@@ -2413,6 +2426,139 @@ impl CompactJobManager {
                 }
             })
             .collect()
+    }
+}
+
+// ============================================================================
+// Background Non-Blocking Streaming Hand Export Job Registry
+// ============================================================================
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ExportJobStatusDto {
+    pub job_id: String,
+    /// `"running" | "done" | "cancelled" | "error"`
+    pub status: String,
+    /// `"preparing" | "writing" | "finalizing" | "done" | "cancelled" | "error"`
+    pub phase: String,
+    pub total_matched: u64,
+    pub exported: u64,
+    pub skipped: u64,
+    pub bytes_written: u64,
+    pub files_written: u32,
+    pub output_path: String,
+    pub elapsed_sec: f64,
+    pub hands_per_sec: f64,
+    pub error: Option<String>,
+}
+
+pub struct ExportJobHandle {
+    pub job_id: String,
+    pub started_at: Instant,
+    pub cancel: Arc<AtomicBool>,
+    state: Mutex<ExportJobStatusDto>,
+}
+
+impl ExportJobHandle {
+    pub fn snapshot(&self) -> ExportJobStatusDto {
+        let mut dto = self.state.lock().unwrap().clone();
+        if dto.status == "running" {
+            let elapsed = self.started_at.elapsed().as_secs_f64();
+            dto.elapsed_sec = elapsed;
+            if elapsed > 0.05 && dto.exported > 0 {
+                dto.hands_per_sec = dto.exported as f64 / elapsed;
+            }
+        }
+        dto
+    }
+
+    pub fn update<F: FnOnce(&mut ExportJobStatusDto)>(&self, f: F) {
+        if let Ok(mut g) = self.state.lock() {
+            f(&mut g);
+            if g.status == "running" {
+                let elapsed = self.started_at.elapsed().as_secs_f64();
+                g.elapsed_sec = elapsed;
+                if elapsed > 0.05 && g.exported > 0 {
+                    g.hands_per_sec = g.exported as f64 / elapsed;
+                }
+            }
+        }
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.cancel.load(Ordering::Relaxed)
+    }
+}
+
+pub struct ExportJobManager {
+    seq: AtomicU64,
+    jobs: RwLock<HashMap<String, Arc<ExportJobHandle>>>,
+    order: Mutex<VecDeque<String>>,
+}
+
+impl Default for ExportJobManager {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ExportJobManager {
+    pub fn new() -> Self {
+        Self {
+            seq: AtomicU64::new(1),
+            jobs: RwLock::new(HashMap::new()),
+            order: Mutex::new(VecDeque::new()),
+        }
+    }
+
+    pub fn create_job(&self, total_matched: u64, output_path: String) -> Arc<ExportJobHandle> {
+        let id_num = self.seq.fetch_add(1, Ordering::Relaxed);
+        let job_id = format!("exp-{id_num}");
+        let dto = ExportJobStatusDto {
+            job_id: job_id.clone(),
+            status: "running".to_string(),
+            phase: "preparing".to_string(),
+            total_matched,
+            exported: 0,
+            skipped: 0,
+            bytes_written: 0,
+            files_written: 0,
+            output_path,
+            elapsed_sec: 0.0,
+            hands_per_sec: 0.0,
+            error: None,
+        };
+        let handle = Arc::new(ExportJobHandle {
+            job_id: job_id.clone(),
+            started_at: Instant::now(),
+            cancel: Arc::new(AtomicBool::new(false)),
+            state: Mutex::new(dto),
+        });
+        if let Ok(mut map) = self.jobs.write() {
+            map.insert(job_id.clone(), Arc::clone(&handle));
+        }
+        if let Ok(mut ord) = self.order.lock() {
+            ord.push_front(job_id);
+            while ord.len() > 20 {
+                if let Some(old_id) = ord.pop_back() {
+                    if let Ok(mut map) = self.jobs.write() {
+                        map.remove(&old_id);
+                    }
+                }
+            }
+        }
+        handle
+    }
+
+    pub fn get(&self, job_id: &str) -> Option<Arc<ExportJobHandle>> {
+        self.jobs.read().ok()?.get(job_id).cloned()
+    }
+
+    pub fn cancel_all(&self) {
+        if let Ok(map) = self.jobs.read() {
+            for h in map.values() {
+                h.cancel.store(true, Ordering::Relaxed);
+            }
+        }
     }
 }
 

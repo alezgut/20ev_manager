@@ -592,10 +592,23 @@ fn is_legacy_unedited_starter_popup(popup: &ImportedPopup) -> bool {
     if popup.pages.len() == 2 {
         let p0 = &popup.pages[0];
         let p1 = &popup.pages[1];
-        return p0.id == "starter_preflop"
-            && p1.id == "starter_postflop"
-            && ((p0.cells.len() == 59 && p1.cells.len() == 46)
-                || (p0.cells.len() == 63 && p1.cells.len() == 48));
+        if p0.id == "starter_preflop" && p1.id == "starter_postflop" {
+            if p0.cells.len() == 59 && p1.cells.len() == 46 {
+                return true;
+            }
+            if p0.cells.len() == 63 && p1.cells.len() == 48 {
+                // Auto-upgrade unmodified Starter Demo once if it still uses legacy `RFI_UTG` / `RFI_UTG+1` / `RFI_UTG+2`
+                // OR old `BB_PER_100` naming (`UTG` instead of `EP1`).
+                return p0.cells.iter().any(|c| {
+                    matches!(
+                        c.content,
+                        ImportedCellKind::BoundStat { ref stat_key, .. }
+                            if matches!(stat_key.as_str(), "RFI_UTG" | "RFI_UTG+1" | "RFI_UTG+2")
+                    )
+                });
+            }
+        }
+        return false;
     }
     if popup.pages.len() == 1 {
         let p0 = &popup.pages[0];
@@ -659,8 +672,8 @@ pub(crate) fn build_open_source_starter_popup() -> ImportedPopup {
 
     let rfi_rows = [
         ("RFI Total", "RFI"),
-        ("UTG (9m)", "RFI_UTG"),
-        ("UTG+1 (8m)", "RFI_UTG+1"),
+        ("EP1 (9m)", "RFI_EP1"),
+        ("EP2 (8m)", "RFI_EP2"),
         ("MP (7m)", "RFI_MP"),
         ("LJ (6m)", "RFI_LJ"),
         ("HJ", "RFI_HJ"),
@@ -2922,7 +2935,7 @@ fn build_eval_cell_from_result(
 }
 
 fn exact_player_hands_o1(db: &pd_storage::Database, pid: u64) -> Option<u64> {
-    if db.count_player_summaries().unwrap_or(0) > 0 {
+    if !db.is_summary_dirty() && db.count_player_summaries().unwrap_or(0) > 0 {
         Some(db.get_player_summary(pid).ok().flatten().map_or(0, |s| s.hands))
     } else if db.tombstoned_uploads().is_empty() {
         Some(db.player_hand_count(pid))

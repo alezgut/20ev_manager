@@ -200,6 +200,8 @@ pub struct PlainViewDto {
 #[derive(Serialize)]
 pub struct HandDetailResponse {
     pub hand_uid: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub room_hand_id: Option<String>,
     pub room: String,
     pub game_type: &'static str,
     pub format: &'static str,
@@ -219,6 +221,13 @@ pub struct HandDetailResponse {
     pub buyin_currency_symbol: &'static str,
     pub buyin_usd_cents: i32,
     pub buyin_known: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tournament_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tournament_title: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tournament_buyin_raw: Option<String>,
+    pub tournament_level: i16,
     pub rake: f64,
     pub splash: f64,
     pub total_pot: f64,
@@ -1176,6 +1185,23 @@ fn build_hand_detail_core(
     }
 
     let plain_text = plain_lines.join("\n");
+    let room_hand_id = crate::handlers_bulochka::extract_room_hand_id_from_raw(&raw_text);
+    let (tournament_id, tournament_title, tournament_buyin_raw, tournament_level) =
+        if format.is_tournament() {
+            let tid = pd_parsers::tournament_meta::extract_tournament_id_from_raw(room, &raw_text);
+            let bi_raw =
+                pd_parsers::tournament_meta::extract_tournament_buyin_raw_from_raw(room, &raw_text);
+            let raw_title =
+                pd_parsers::tournament_meta::extract_tournament_title_from_raw(room, &raw_text);
+            let clean_title = pd_parsers::tournament_meta::clean_tournament_display_title(
+                raw_title.as_deref(),
+                tid.as_deref(),
+                bi_raw.as_deref(),
+            );
+            (tid, clean_title, bi_raw, h.tournament_level.max(0))
+        } else {
+            (None, None, None, 0)
+        };
     let has_raw_text = !raw_text.is_empty();
     let raw_text_opt = if has_raw_text { Some(raw_text) } else { None };
     let bi_cur = Currency::from_u8(h.buyin_currency);
@@ -1183,6 +1209,7 @@ fn build_hand_detail_core(
 
     Ok(HandDetailResponse {
         hand_uid: h.hand_uid,
+        room_hand_id,
         room: room.as_str().to_string(),
         game_type: game_type_str(game_type),
         format: game_format_str(format),
@@ -1210,6 +1237,10 @@ fn build_hand_detail_core(
         },
         buyin_usd_cents: if bi_known { h.buyin_usd_cents() } else { 0 },
         buyin_known: bi_known,
+        tournament_id,
+        tournament_title,
+        tournament_buyin_raw,
+        tournament_level,
         rake,
         splash,
         total_pot,
@@ -1464,17 +1495,30 @@ fn build_folders_snapshot(
     all_bookmarks: &[HandBookmarkRecord],
 ) -> ApiResult<(Vec<HandBookmarkFolderDto>, HashMap<i64, String>, usize, usize)> {
     let raw_folders = db.list_hand_bookmark_folders()?;
-    let mut folders = Vec::with_capacity(raw_folders.len());
     let mut names = HashMap::with_capacity(raw_folders.len());
-    for (rec, count) in raw_folders {
+    for (rec, _) in &raw_folders {
         names.insert(rec.folder_id, rec.name.clone());
-        folders.push(HandBookmarkFolderDto::from_record(rec, count));
     }
-    let total_all = all_bookmarks.len();
-    let unfiled_count = all_bookmarks
-        .iter()
-        .filter(|b| b.folder_id.is_none_or(|fid| !names.contains_key(&fid)))
-        .count();
+    let mut live_counts: HashMap<i64, usize> = HashMap::with_capacity(raw_folders.len());
+    let mut total_all = 0usize;
+    let mut unfiled_count = 0usize;
+    for b in all_bookmarks {
+        if !db.hand_uid_is_live(b.hand_uid) {
+            continue;
+        }
+        total_all += 1;
+        match b.folder_id.filter(|fid| names.contains_key(fid)) {
+            Some(fid) => *live_counts.entry(fid).or_insert(0) += 1,
+            None => unfiled_count += 1,
+        }
+    }
+    let folders = raw_folders
+        .into_iter()
+        .map(|(rec, _)| {
+            let cnt = live_counts.get(&rec.folder_id).copied().unwrap_or(0);
+            HandBookmarkFolderDto::from_record(rec, cnt)
+        })
+        .collect();
     Ok((folders, names, unfiled_count, total_all))
 }
 
@@ -1679,6 +1723,7 @@ pub async fn list_starred_hand_ids(
         let (folders, names, unfiled_count, total_all) = build_folders_snapshot(&db, &all)?;
         let items: Vec<HandBookmarkDto> = all
             .into_iter()
+            .filter(|r| db.hand_uid_is_live(r.hand_uid))
             .map(|r| HandBookmarkDto::from_record(r, &names))
             .collect();
         Ok(StarredHandIdsResponse {
@@ -1711,6 +1756,7 @@ pub async fn list_starred_hands(
             .map_err(|_| ApiError::internal("db lock poisoned"))?;
         let all = db.list_hand_bookmarks()?;
         let (folders, names, unfiled_count, total_all) = build_folders_snapshot(&db, &all)?;
+        let mut stale_count = 0usize;
         let filtered: Vec<HandBookmarkRecord> = all
             .into_iter()
             .filter(|b| {
@@ -1722,15 +1768,21 @@ pub async fn list_starred_hands(
                     true
                 }
             })
+            .filter(|b| {
+                if db.hand_uid_is_live(b.hand_uid) {
+                    true
+                } else {
+                    stale_count += 1;
+                    false
+                }
+            })
             .collect();
         let total = filtered.len();
         let start = offset.min(total);
-        let mut stale_count = 0usize;
         let mut items = Vec::with_capacity(limit.min(total.saturating_sub(start)));
 
         for b in filtered.into_iter().skip(start).take(limit) {
             let Some(stored) = db.get_hand_by_uid(b.hand_uid)? else {
-                stale_count += 1;
                 continue;
             };
             let preview = build_hand_preview_item(&db, &stored, b.target_player_id);
@@ -1974,7 +2026,11 @@ pub async fn delete_starred_hand(
             .write()
             .map_err(|_| ApiError::internal("db lock poisoned"))?;
         let removed = db.delete_hand_bookmark(uid)?;
-        let total_starred = db.list_hand_bookmarks()?.len();
+        let total_starred = db
+            .list_hand_bookmarks()?
+            .into_iter()
+            .filter(|b| db.hand_uid_is_live(b.hand_uid))
+            .count();
         Ok(DeleteStarredHandResponse {
             removed,
             total_starred,
@@ -2126,7 +2182,9 @@ pub struct OpenPopupWindowApiRequest {
     #[serde(default)]
     pub db_pinned: bool,
     #[serde(default)]
-    pub zoom: Option<u32>,
+    pub zoom: Option<f64>,
+    #[serde(default)]
+    pub zoom_mode: Option<String>,
     #[serde(default)]
     pub title: Option<String>,
 }
@@ -2322,8 +2380,17 @@ pub async fn open_popup_window(
             q.push_str("&db_pinned=1");
         }
     }
-    if let Some(z) = req.zoom {
-        q.push_str(&format!("&zoom={}", z.clamp(50, 200)));
+    if let Some(zm) = req
+        .zoom_mode
+        .as_deref()
+        .map(str::trim)
+        .filter(|m| matches!(*m, "fit" | "fit-width"))
+    {
+        q.push_str(&format!("&zoom={zm}"));
+    } else if let Some(raw_z) = req.zoom.filter(|z| z.is_finite() && *z > 0.0) {
+        let scaled = if raw_z > 10.0 { raw_z / 100.0 } else { raw_z };
+        let z = (scaled.clamp(0.50, 1.40) * 100.0).round() / 100.0;
+        q.push_str(&format!("&zoom={z:.2}"));
     }
 
     let title = req
@@ -2399,7 +2466,6 @@ pub async fn pin_detached_window(
     })))
 }
 
-
 #[derive(Deserialize)]
 pub struct ResizeWindowRequest {
     pub width: u32,
@@ -2440,6 +2506,103 @@ pub async fn resize_detached_window(
     })))
 }
 
+fn normalize_app_zoom(raw: f64) -> Option<f64> {
+    if !raw.is_finite() || raw <= 0.0 {
+        return None;
+    }
+    let clamped = raw.clamp(0.50, 2.00);
+    Some((clamped * 100.0).round() / 100.0)
+}
+
+pub async fn get_window_zoom(
+    State(state): State<Arc<AppState>>,
+) -> ApiResult<Json<serde_json::Value>> {
+    if let Some(host) = state.window_host() {
+        let zoom = normalize_app_zoom(host.get_main_zoom()).unwrap_or(1.0);
+        return Ok(Json(serde_json::json!({
+            "ok": true,
+            "native": true,
+            "zoom": zoom
+        })));
+    }
+    let zoom = tokio::task::spawn_blocking(move || -> ApiResult<f64> {
+        let cfg = state
+            .global_config
+            .lock()
+            .map_err(|_| ApiError::internal("global config lock poisoned"))?;
+        let stored = cfg
+            .get_setting(pd_storage::SETTING_UI_PREFS)?
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .and_then(|v| v.get("app_zoom").and_then(|z| z.as_f64()))
+            .and_then(normalize_app_zoom)
+            .unwrap_or(1.0);
+        Ok(stored)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "native": false,
+        "zoom": zoom
+    })))
+}
+
+#[derive(Deserialize)]
+pub struct SetWindowZoomRequest {
+    pub zoom: f64,
+}
+
+pub async fn set_window_zoom(
+    State(state): State<Arc<AppState>>,
+    Json(req): Json<SetWindowZoomRequest>,
+) -> ApiResult<Json<serde_json::Value>> {
+    let Some(z) = normalize_app_zoom(req.zoom) else {
+        return Err(ApiError::bad_request(
+            "zoom must be a positive finite number",
+        ));
+    };
+    if let Some(host) = state.window_host() {
+        let actual = tokio::task::spawn_blocking(move || host.set_main_zoom(z))
+            .await
+            .map_err(|e| ApiError::internal(format!("join error: {e}")))?
+            .map_err(|e| ApiError::internal(format!("set main zoom failed: {e}")))?;
+        let norm = normalize_app_zoom(actual).unwrap_or(z);
+        return Ok(Json(serde_json::json!({
+            "ok": true,
+            "native": true,
+            "zoom": norm
+        })));
+    }
+    let saved = tokio::task::spawn_blocking(move || -> ApiResult<f64> {
+        let mut cfg = state
+            .global_config
+            .lock()
+            .map_err(|_| ApiError::internal("global config lock poisoned"))?;
+        let mut map: serde_json::Map<String, serde_json::Value> = cfg
+            .get_setting(pd_storage::SETTING_UI_PREFS)?
+            .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
+            .and_then(|v| v.as_object().cloned())
+            .unwrap_or_default();
+        if (z - 1.0).abs() < 0.005 {
+            map.remove("app_zoom");
+        } else {
+            map.insert("app_zoom".to_string(), serde_json::json!(z));
+        }
+        let raw = serde_json::to_string(&serde_json::Value::Object(map))?;
+        if raw.len() <= 256 * 1024 {
+            cfg.set_setting(pd_storage::SETTING_UI_PREFS, &raw)?;
+        }
+        Ok(z)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+    Ok(Json(serde_json::json!({
+        "ok": true,
+        "native": false,
+        "zoom": saved
+    })))
+}
+
 // ============================================================================
 // Universal Raw Hand History Exporter (Verbatim Raw OR Synthesized PokerStars HH)
 // ============================================================================
@@ -2454,7 +2617,7 @@ fn fmt_chips_export(units: i64) -> String {
     }
 }
 
-fn cash_currency_ps(c: Currency) -> (&'static str, &'static str) {
+pub(crate) fn cash_currency_ps(c: Currency) -> (&'static str, &'static str) {
     match c {
         Currency::Eur => ("€", "EUR"),
         Currency::Gbp => ("£", "GBP"),
@@ -2487,8 +2650,10 @@ fn fmt_cards_ps(raw: &[u8], len: usize) -> String {
 }
 
 fn roman_level_ps(lvl: i16) -> String {
-    let n = lvl.clamp(1, 50) as u32;
+    let n = lvl.clamp(1, 399) as u32;
     let table = [
+        (100, "C"),
+        (90, "XC"),
         (50, "L"),
         (40, "XL"),
         (10, "X"),
@@ -2508,19 +2673,335 @@ fn roman_level_ps(lvl: i16) -> String {
     out
 }
 
-/// Builds a copy-ready raw hand history string for `PlainHandCard`: returns stored verbatim `raw_text`
-/// when present, or synthesizes a clean PokerStars HH for Cash/Tournament and NLH/PLO4/5/6/ShortDeck
-/// when the database was imported without raw texts (`--no-raw`).
+#[derive(Copy, Clone, Debug, Default, PartialEq, Eq)]
+pub struct ExportHhOptions {
+    pub force_ps_format: bool,
+    pub anonymize: bool,
+}
+
+fn compute_synth_hand_id(h: &HandRec, room_hand_id_num: u64) -> u64 {
+    if Room::from_u8(h.room_id) == Room::PokerStars && room_hand_id_num > 0 {
+        return room_hand_id_num;
+    }
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(h.dedup_key.to_le_bytes());
+    hasher.update([h.room_id, h.n_players, h.game_type, h.format, h.board_lens[0]]);
+    hasher.update(h.timestamp_utc.to_le_bytes());
+    hasher.update(h.sb_units.to_le_bytes());
+    hasher.update(h.bb_units.to_le_bytes());
+    hasher.update(h.boards);
+    hasher.update(room_hand_id_num.to_le_bytes());
+    if h.dedup_key == 0 {
+        hasher.update(h.hand_uid.to_le_bytes());
+    }
+    let digest = hasher.finalize();
+    let v = u64::from_le_bytes(digest[..8].try_into().unwrap());
+    10_000_000_000u64 + (v % 89_999_999_999_000u64)
+}
+
+fn anonymize_fallback_raw_hh(raw: &str, hero_nick: Option<&str>) -> String {
+    let want_hero = hero_nick.map(str::trim).filter(|s| !s.is_empty());
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut seat_names: Vec<String> = Vec::new();
+    for line in raw.lines() {
+        let t = line.trim();
+        let Some(rest) = t.strip_prefix("Seat ") else {
+            continue;
+        };
+        let Some((_, after_colon)) = rest.split_once(": ") else {
+            continue;
+        };
+        if let Some((name, _)) = after_colon.rsplit_once(" (") {
+            let clean = name.trim();
+            if !clean.is_empty() && seen.insert(clean.to_string()) {
+                seat_names.push(clean.to_string());
+            }
+        }
+    }
+    if seat_names.is_empty() {
+        return raw.to_string();
+    }
+    let hero_idx = want_hero
+        .and_then(|hn| seat_names.iter().position(|n| n.eq_ignore_ascii_case(hn)))
+        .or_else(|| {
+            raw.lines().find_map(|line| {
+                let rest = line.trim().strip_prefix("Dealt to ")?;
+                let (name, _) = rest.split_once(" [")?;
+                seat_names.iter().position(|n| n.eq_ignore_ascii_case(name.trim()))
+            })
+        });
+    let mut villain_seq = 0usize;
+    let mut mapping: Vec<(String, String)> = Vec::with_capacity(seat_names.len());
+    for (idx, name) in seat_names.into_iter().enumerate() {
+        let alias = if Some(idx) == hero_idx {
+            "Hero".to_string()
+        } else {
+            villain_seq += 1;
+            format!("Villain_{villain_seq}")
+        };
+        mapping.push((name, alias));
+    }
+    // Replace longer names first so short substrings cannot corrupt longer names.
+    mapping.sort_by(|a, b| b.0.len().cmp(&a.0.len()));
+    let mut out = raw.to_string();
+    for (orig, alias) in &mapping {
+        out = out.replace(&format!(": {orig} ("), &format!(": {alias} ("));
+        out = out.replace(&format!("Dealt to {orig} ["), &format!("Dealt to {alias} ["));
+        out = out.replace(&format!("returned to {orig}"), &format!("returned to {alias}"));
+        for line_pref in [
+            format!("{orig}: "),
+            format!("{orig} collected"),
+            format!("{orig} won"),
+        ] {
+            let rep = line_pref.replacen(orig, alias, 1);
+            out = out.replace(&line_pref, &rep);
+        }
+        out = out.replace(&format!(": {orig} "), &format!(": {alias} "));
+    }
+    out
+}
+
+/// Formats a raw HH string (e.g. from `bulochka_cabinet`) under `opts`: verbatim if
+/// `!opts.force_ps_format && !opts.anonymize`, or converted to PokerStars HH / anonymized (`Hero` / `Villain_1..N`).
+pub fn format_raw_hh_with_options(
+    raw: &str,
+    hero_nick: Option<&str>,
+    opts: ExportHhOptions,
+) -> String {
+    if raw.trim().is_empty() {
+        return String::new();
+    }
+    if !opts.force_ps_format && !opts.anonymize {
+        return raw.to_string();
+    }
+    let want_hero = hero_nick.map(str::trim).filter(|s| !s.is_empty());
+    if let Ok(parsed) = pd_parsers::parse_hand_auto(raw) {
+        let orig_names: HashMap<u8, String> = parsed
+            .seats
+            .iter()
+            .map(|s| {
+                let clean = s.player_name.replace(['\r', '\n', ':'], "_").trim().to_string();
+                (s.seat_no, clean)
+            })
+            .collect();
+        let hero_seat_no = want_hero
+            .and_then(|hn| {
+                parsed
+                    .seats
+                    .iter()
+                    .find(|s| s.player_name.trim().eq_ignore_ascii_case(hn))
+                    .map(|s| s.seat_no)
+            })
+            .or_else(|| parsed.seats.iter().find(|s| s.is_hero).map(|s| s.seat_no))
+            .or_else(|| {
+                parsed
+                    .seats
+                    .iter()
+                    .find(|s| !s.hole_cards.is_empty())
+                    .map(|s| s.seat_no)
+            });
+        let tour_hash = parsed
+            .tournament_id
+            .as_deref()
+            .map(|tid| pd_model::compute_tournament_hash(parsed.room, tid))
+            .unwrap_or(0);
+        let room_hid_num = parsed
+            .room_hand_id
+            .trim()
+            .trim_start_matches(|c: char| !c.is_ascii_digit())
+            .parse::<u64>()
+            .unwrap_or(0);
+        if let Ok(ch) = pd_model::canonicalize_and_verify(parsed, 0, 1) {
+            let raw_players: Vec<PlayerHandRec> = ch.players.iter().map(|cp| cp.rec).collect();
+            let mut players_sorted = raw_players.clone();
+            players_sorted.sort_by_key(|p| p.seat_no);
+            let mut seat_name: HashMap<u8, String> = HashMap::new();
+            let mut used_names: HashSet<String> = HashSet::new();
+            let mut v_idx = 0usize;
+            for p in &players_sorted {
+                let mut nm = if opts.anonymize {
+                    if hero_seat_no.is_some_and(|hs| p.seat_no == hs) {
+                        "Hero".to_string()
+                    } else {
+                        v_idx += 1;
+                        format!("Villain_{v_idx}")
+                    }
+                } else {
+                    let base = orig_names
+                        .get(&p.seat_no)
+                        .filter(|s| !s.is_empty())
+                        .cloned()
+                        .unwrap_or_else(|| format!("Player_{}", p.seat_no));
+                    if used_names.insert(base.clone()) {
+                        base
+                    } else {
+                        format!("{base}_{}", p.seat_no.max(1))
+                    }
+                };
+                if nm.is_empty() {
+                    nm = format!("Player_{}", p.seat_no.max(1));
+                }
+                seat_name.insert(p.seat_idx, nm);
+            }
+            let deal_seat = hero_seat_no
+                .and_then(|hs| players_sorted.iter().find(|p| p.seat_no == hs && p.hole_len > 0))
+                .or_else(|| players_sorted.iter().find(|p| p.hole_len > 0));
+            let export_hand_id = compute_synth_hand_id(&ch.hand_rec, room_hid_num);
+            let tour_id = if tour_hash != 0 {
+                100_000_000u64 + (tour_hash % 8_900_000_000u64)
+            } else {
+                900_000_000u64 + ((ch.hand_rec.buyin_cents.max(0) as u64) % 997)
+            };
+            return synthesize_ps_hh_core(
+                &ch.hand_rec,
+                &ch.events,
+                &raw_players,
+                &players_sorted,
+                export_hand_id,
+                tour_id,
+                &seat_name,
+                deal_seat,
+            );
+        }
+    }
+    if opts.anonymize {
+        anonymize_fallback_raw_hh(raw, want_hero)
+    } else {
+        raw.to_string()
+    }
+}
+
+/// Converts any raw HH text into an anonymized PokerStars-compatible hand history (`Hero` / `Villain_1..N`).
+pub fn anonymize_raw_hh_text(raw: &str, hero_nick: Option<&str>) -> String {
+    format_raw_hh_with_options(
+        raw,
+        hero_nick,
+        ExportHhOptions {
+            force_ps_format: false,
+            anonymize: true,
+        },
+    )
+}
+
+/// Builds a copy-ready raw hand history string: returns stored verbatim `raw_text`
+/// when present and compatible with options, or synthesizes a clean PokerStars HH for
+/// Cash/Tournament and NLH/PLO4/5/6/ShortDeck.
 pub fn build_export_hh(
     db: &Database,
     stored: &StoredHand,
     target_player_id: Option<u64>,
 ) -> String {
-    if !stored.raw_text.trim().is_empty() {
+    build_export_hh_with_options(db, stored, target_player_id, ExportHhOptions::default())
+}
+
+pub fn build_export_hh_with_options(
+    db: &Database,
+    stored: &StoredHand,
+    target_player_id: Option<u64>,
+    opts: ExportHhOptions,
+) -> String {
+    if !opts.force_ps_format && !opts.anonymize && !stored.raw_text.trim().is_empty() {
         return stored.raw_text.clone();
     }
 
     let h = &stored.hand;
+    let mut players_sorted = stored.players.clone();
+    players_sorted.sort_by_key(|p| p.seat_no);
+
+    let deal_seat = target_player_id
+        .and_then(|pid| {
+            players_sorted
+                .iter()
+                .find(|p| p.player_id == pid && p.hole_len > 0)
+        })
+        .or_else(|| {
+            players_sorted
+                .iter()
+                .find(|p| p.hole_len > 0 && (p.preflop_flags & pf_flags::IS_HERO) != 0)
+        })
+        .or_else(|| players_sorted.iter().find(|p| p.hole_len > 0));
+
+    let hero_seat_idx = if opts.anonymize {
+        target_player_id
+            .and_then(|pid| players_sorted.iter().find(|p| p.player_id == pid))
+            .or_else(|| {
+                players_sorted
+                    .iter()
+                    .find(|p| (p.preflop_flags & pf_flags::IS_HERO) != 0)
+            })
+            .or(deal_seat)
+            .map(|p| p.seat_idx)
+    } else {
+        None
+    };
+
+    let mut seat_name: HashMap<u8, String> = HashMap::new();
+    if opts.anonymize {
+        let mut villain_idx = 0usize;
+        for p in &players_sorted {
+            let clean = if hero_seat_idx == Some(p.seat_idx) {
+                "Hero".to_string()
+            } else {
+                villain_idx += 1;
+                format!("Villain_{villain_idx}")
+            };
+            seat_name.insert(p.seat_idx, clean);
+        }
+    } else {
+        let mut used_names: HashSet<String> = HashSet::new();
+        for p in &players_sorted {
+            let raw_name = db
+                .player_name_owned(p.player_id)
+                .map(|(_, n)| n)
+                .unwrap_or_else(|| format!("Player_{}", p.player_id));
+            let clean = raw_name.replace(['\r', '\n', ':'], "_").trim().to_string();
+            let mut clean = if clean.is_empty() {
+                format!("Player_{}", p.player_id)
+            } else {
+                clean
+            };
+            if !used_names.insert(clean.clone()) {
+                clean = format!("{clean}_{}", p.seat_no.max(1));
+            }
+            seat_name.insert(p.seat_idx, clean);
+        }
+    }
+
+    let export_hand_id = compute_synth_hand_id(h, stored.room_hand_id_num);
+    let tour_hash = db
+        .segment_by_id(stored.segment_id)
+        .map(|seg| seg.tournament_hash(stored.local_idx))
+        .unwrap_or(0);
+    let tour_id = if tour_hash != 0 {
+        100_000_000u64 + (tour_hash % 8_900_000_000u64)
+    } else {
+        900_000_000u64 + ((h.upload_id as u64) * 1000) + ((h.buyin_cents.max(0) as u64) % 997)
+    };
+
+    synthesize_ps_hh_core(
+        h,
+        &stored.events,
+        &stored.players,
+        &players_sorted,
+        export_hand_id,
+        tour_id,
+        &seat_name,
+        deal_seat,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn synthesize_ps_hh_core(
+    h: &HandRec,
+    events: &[EventV2Rec],
+    raw_players: &[PlayerHandRec],
+    players_sorted: &[PlayerHandRec],
+    export_hand_id: u64,
+    tour_id: u64,
+    seat_name: &HashMap<u8, String>,
+    deal_seat: Option<&PlayerHandRec>,
+) -> String {
     let game_type = GameType::from_u8(h.game_type);
     let format = GameFormat::from_u8(h.format);
     let currency = Currency::from_u8(h.currency);
@@ -2536,36 +3017,6 @@ pub fn build_export_hh(
         GameType::ShortDeck => "6+ Hold'em No Limit",
     };
 
-    let mut players_sorted = stored.players.clone();
-    players_sorted.sort_by_key(|p| p.seat_no);
-
-    let mut seat_name: HashMap<u8, String> = HashMap::new();
-    let mut used_names: HashSet<String> = HashSet::new();
-    for p in &players_sorted {
-        let raw_name = db
-            .player_name_owned(p.player_id)
-            .map(|(_, n)| n)
-            .unwrap_or_else(|| format!("Player_{}", p.player_id));
-        let clean = raw_name.replace(['\r', '\n', ':'], "_").trim().to_string();
-        let mut clean = if clean.is_empty() {
-            format!("Player_{}", p.player_id)
-        } else {
-            clean
-        };
-        if !used_names.insert(clean.clone()) {
-            clean = format!("{clean}_{}", p.seat_no.max(1));
-        }
-        seat_name.insert(p.seat_idx, clean);
-    }
-
-    let deal_seat = target_player_id
-        .and_then(|pid| {
-            players_sorted
-                .iter()
-                .find(|p| p.player_id == pid && p.hole_len > 0)
-        })
-        .or_else(|| players_sorted.iter().find(|p| p.hole_len > 0));
-
     let dt = DateTime::<Utc>::from_timestamp(h.timestamp_utc.max(1_577_836_800), 0)
         .unwrap_or_else(Utc::now);
     let ts_utc = dt.format("%Y/%m/%d %H:%M:%S UTC");
@@ -2580,7 +3031,6 @@ pub fn build_export_hh(
 
     let mut out = String::with_capacity(1600);
     if is_tournament {
-        let tour_id = 900_000_000u64 + ((h.upload_id as u64) * 1000) + ((h.buyin_cents.max(0) as u64) % 997);
         let lvl = roman_level_ps(h.tournament_level.max(1));
         let is_pko = matches!(
             format,
@@ -2591,15 +3041,16 @@ pub fn build_export_hh(
         let bi_cur = Currency::from_u8(h.buyin_currency);
         let (bi_sym, bi_iso) = cash_currency_ps(bi_cur);
         let buyin_clause = if h.buyin_cents > 0 {
-            let total = (h.buyin_cents as f64) / 100.0;
+            // Split in integer cents so re-import always sums back to h.buyin_cents cleanly.
+            let total = h.buyin_cents as i64;
+            let rake = total / 10;
+            let rest = total - rake;
+            let cs = |c: i64| format!("{bi_sym}{}.{:02}", c / 100, c % 100);
             if is_pko {
-                let half = total * 0.45;
-                let rake = total * 0.10;
-                format!("{bi_sym}{half:.2}+{bi_sym}{half:.2}+{bi_sym}{rake:.2} {bi_iso} ")
+                let half = rest / 2;
+                format!("{}+{}+{} {bi_iso} ", cs(half), cs(rest - half), cs(rake))
             } else {
-                let prize = total * 0.90;
-                let rake = total * 0.10;
-                format!("{bi_sym}{prize:.2}+{bi_sym}{rake:.2} {bi_iso} ")
+                format!("{}+{} {bi_iso} ", cs(rest), cs(rake))
             }
         } else if h.buyin_is_known() {
             format!("Freeroll {bi_iso} ")
@@ -2608,8 +3059,7 @@ pub fn build_export_hh(
         };
         let _ = writeln!(
             &mut out,
-            "PokerStars Hand #{}: Tournament #{tour_id}, {buyin_clause}{game_label} - Level {lvl} ({}/{}) - {ts_utc} [{ts_utc}]",
-            h.hand_uid,
+            "PokerStars Hand #{export_hand_id}: Tournament #{tour_id}, {buyin_clause}{game_label} - Level {lvl} ({}/{}) - {ts_utc} [{ts_utc}]",
             fmt_chips_export(sb_units),
             fmt_chips_export(bb_units),
         );
@@ -2618,21 +3068,24 @@ pub fn build_export_hh(
             "Table '{tour_id} 1' {table_max}-max Seat #{btn_seat_no} is the button"
         );
     } else {
+        let cash_tag = if currency == Currency::Chips {
+            String::new()
+        } else {
+            format!(" {cash_iso}")
+        };
         let _ = writeln!(
             &mut out,
-            "PokerStars Hand #{}:  {game_label} ({}/{} {cash_iso}) - {ts_utc} [{ts_utc}]",
-            h.hand_uid,
+            "PokerStars Hand #{export_hand_id}:  {game_label} ({}/{}{cash_tag}) - {ts_utc} [{ts_utc}]",
             fmt_export_amt(sb_units, is_chips, cash_sym),
             fmt_export_amt(bb_units, is_chips, cash_sym),
         );
         let _ = writeln!(
             &mut out,
-            "Table 'Hand2Note5 {}' {table_max}-max Seat #{btn_seat_no} is the button",
-            h.hand_uid
+            "Table 'Bulochka {export_hand_id}' {table_max}-max Seat #{btn_seat_no} is the button",
         );
     }
 
-    for p in &players_sorted {
+    for p in players_sorted {
         let nm = seat_name
             .get(&p.seat_idx)
             .map(String::as_str)
@@ -2678,9 +3131,21 @@ pub fn build_export_hh(
         }
     };
 
-    for ev in &stored.events {
+    for ev in events {
         let act = ActionKind::from_u8(ev.action);
         let st = ev.street;
+        if st == Street::Meta as u8
+            && !matches!(
+                act,
+                ActionKind::UncalledReturn
+                    | ActionKind::Collect
+                    | ActionKind::CashOut
+                    | ActionKind::Show
+                    | ActionKind::Muck
+            )
+        {
+            continue;
+        }
         let nm = seat_name
             .get(&ev.actor_seat)
             .map(String::as_str)
@@ -2689,39 +3154,41 @@ pub fn build_export_hh(
             || (ev.own_stack_before > 0 && ev.amount >= ev.own_stack_before && act.is_decision());
         let ai_suffix = if is_ai { " and is all-in" } else { "" };
 
-        if !act.is_post() && !hole_cards_emitted {
+        if !act.is_post() && act != ActionKind::SplashDrop && st < 4 && !hole_cards_emitted {
             emit_hole_cards(&mut out, &mut hole_cards_emitted);
         }
-        if st >= 1 && !flop_emitted && board_len >= 3 {
-            emit_hole_cards(&mut out, &mut hole_cards_emitted);
-            flop_emitted = true;
-            cur_street_u8 = 1;
-            cur_bet = 0;
-            let _ = writeln!(&mut out, "*** FLOP *** [{}]", fmt_cards_ps(&h.boards[0..3], 3));
+        if st < 4 {
+            if st >= 1 && !flop_emitted && board_len >= 3 {
+                emit_hole_cards(&mut out, &mut hole_cards_emitted);
+                flop_emitted = true;
+                cur_street_u8 = 1;
+                cur_bet = 0;
+                let _ = writeln!(&mut out, "*** FLOP *** [{}]", fmt_cards_ps(&h.boards[0..3], 3));
+            }
+            if st >= 2 && !turn_emitted && board_len >= 4 {
+                turn_emitted = true;
+                cur_street_u8 = 2;
+                cur_bet = 0;
+                let _ = writeln!(
+                    &mut out,
+                    "*** TURN *** [{}] [{}]",
+                    fmt_cards_ps(&h.boards[0..3], 3),
+                    fmt_cards_ps(&h.boards[3..4], 1)
+                );
+            }
+            if st >= 3 && !river_emitted && board_len >= 5 {
+                river_emitted = true;
+                cur_street_u8 = 3;
+                cur_bet = 0;
+                let _ = writeln!(
+                    &mut out,
+                    "*** RIVER *** [{}] [{}]",
+                    fmt_cards_ps(&h.boards[0..4], 4),
+                    fmt_cards_ps(&h.boards[4..5], 1)
+                );
+            }
         }
-        if st >= 2 && !turn_emitted && board_len >= 4 {
-            turn_emitted = true;
-            cur_street_u8 = 2;
-            cur_bet = 0;
-            let _ = writeln!(
-                &mut out,
-                "*** TURN *** [{}] [{}]",
-                fmt_cards_ps(&h.boards[0..3], 3),
-                fmt_cards_ps(&h.boards[3..4], 1)
-            );
-        }
-        if st >= 3 && !river_emitted && board_len >= 5 {
-            river_emitted = true;
-            cur_street_u8 = 3;
-            cur_bet = 0;
-            let _ = writeln!(
-                &mut out,
-                "*** RIVER *** [{}] [{}]",
-                fmt_cards_ps(&h.boards[0..4], 4),
-                fmt_cards_ps(&h.boards[4..5], 1)
-            );
-        }
-        if st >= 4 && !sd_emitted && matches!(act, ActionKind::Show | ActionKind::Muck) {
+        if st == 4 && !sd_emitted && matches!(act, ActionKind::Show | ActionKind::Muck) {
             sd_emitted = true;
             let _ = writeln!(&mut out, "*** SHOW DOWN ***");
         }
@@ -2743,7 +3210,13 @@ pub fn build_export_hh(
                     cur_bet = ev.total_street_bet;
                 }
             }
-            ActionKind::PostDead | ActionKind::PostStraddle | ActionKind::PostAutoAllin => {
+            ActionKind::PostStraddle => {
+                let _ = writeln!(&mut out, "{nm}: posts straddle {amt_s}{ai_suffix}");
+                if ev.total_street_bet > cur_bet {
+                    cur_bet = ev.total_street_bet;
+                }
+            }
+            ActionKind::PostDead | ActionKind::PostAutoAllin => {
                 let _ = writeln!(&mut out, "{nm}: posts small & big blinds {amt_s}{ai_suffix}");
                 if ev.total_street_bet > cur_bet {
                     cur_bet = ev.total_street_bet;
@@ -2785,7 +3258,7 @@ pub fn build_export_hh(
                 let _ = writeln!(&mut out, "Uncalled bet ({amt_s}) returned to {nm}");
             }
             ActionKind::Show => {
-                if let Some(p) = stored.players.iter().find(|p| p.seat_idx == ev.actor_seat) {
+                if let Some(p) = raw_players.iter().find(|p| p.seat_idx == ev.actor_seat) {
                     let n = (p.hole_len as usize).min(6);
                     if n > 0 {
                         showed_seats.insert(ev.actor_seat);
@@ -2807,7 +3280,8 @@ pub fn build_export_hh(
 
     emit_hole_cards(&mut out, &mut hole_cards_emitted);
     let _ = writeln!(&mut out, "*** SUMMARY ***");
-    let total_pot_units = (total_collected + h.rake_units.max(0) + h.splash_units.max(0)).max(bb_units);
+    let splash_fee_units = (-h.splash_units).max(0);
+    let total_pot_units = (total_collected + h.rake_units.max(0) + splash_fee_units).max(bb_units);
     let _ = writeln!(
         &mut out,
         "Total pot {} | Rake {}",
@@ -2817,7 +3291,7 @@ pub fn build_export_hh(
     if board_len >= 3 {
         let _ = writeln!(&mut out, "Board [{}]", fmt_cards_ps(&h.boards[0..board_len], board_len));
     }
-    for p in &players_sorted {
+    for p in players_sorted {
         let nm = seat_name
             .get(&p.seat_idx)
             .map(String::as_str)
@@ -2846,13 +3320,6 @@ pub fn build_export_hh(
                     fmt_export_amt(won, is_chips, cash_sym)
                 );
             }
-        } else if showed_seats.contains(&p.seat_idx) && n_hole > 0 {
-            let _ = writeln!(
-                &mut out,
-                "Seat {}: {nm}{role} showed [{}] and lost",
-                p.seat_no.max(1),
-                fmt_cards_ps(&p.hole_cards, n_hole)
-            );
         } else if let Some(&fst) = folded_street.get(&p.seat_idx) {
             let where_s = match fst {
                 0 => "before Flop",
@@ -2861,6 +3328,13 @@ pub fn build_export_hh(
                 _ => "on the River",
             };
             let _ = writeln!(&mut out, "Seat {}: {nm}{role} folded {where_s}", p.seat_no.max(1));
+        } else if showed_seats.contains(&p.seat_idx) && n_hole > 0 {
+            let _ = writeln!(
+                &mut out,
+                "Seat {}: {nm}{role} showed [{}] and lost",
+                p.seat_no.max(1),
+                fmt_cards_ps(&p.hole_cards, n_hole)
+            );
         } else {
             let _ = writeln!(&mut out, "Seat {}: {nm}{role} mucked", p.seat_no.max(1));
         }
@@ -3198,6 +3672,103 @@ Board [Kh Qd 4s 2c 9h]\n";
         assert!(!hh_unk.contains("$0.90+$0.10"), "unknown emitted fake $0.90+$0.10: {hh_unk}");
         let parsed_unk = pd_parsers::parse_hand_auto(&hh_unk).unwrap();
         assert!(!parsed_unk.buyin_known && parsed_unk.buyin_cents == 0);
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn build_export_hh_voluntary_turn_show_issue3_roundtrips_without_bogus_showdown() {
+        let tmp = std::env::temp_dir().join(format!(
+            "pd_export_hh_issue3_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        let mut db = Database::open_or_create(&tmp).unwrap();
+
+        let wpn_issue3 = "\
+Game Hand #2648081297 - Tournament #34339204 - Holdem (No Limit) - Level 11 (2250.00/4500.00) - 2026/01/18 10:11:08 UTC
+Table '7' 8-max Seat #8 is the button
+Seat 1: Valeron1244 (203036.00)
+Seat 2: Guteren (1006082.00)
+Seat 4: MillerMaks (167114.00)
+Seat 5: tofu123 (187340.00)
+Seat 6: ToeTag23 (655397.00)
+Seat 8: tuktuk1 (679002.00)
+Valeron1244 posts ante 550.00
+Guteren posts ante 550.00
+MillerMaks posts ante 550.00
+tofu123 posts ante 550.00
+ToeTag23 posts ante 550.00
+tuktuk1 posts ante 550.00
+Valeron1244 posts the small blind 2250.00
+Guteren posts the big blind 4500.00
+*** HOLE CARDS ***
+Main pot 3300.00
+Dealt to MillerMaks [Td 4s]
+MillerMaks folds
+tofu123 calls 4500.00
+ToeTag23 folds
+tuktuk1 folds
+Valeron1244 folds
+Guteren checks
+*** FLOP *** [4d Th 8s]
+Main pot 14550.00
+Guteren checks
+tofu123 checks
+*** TURN *** [4d Th 8s] [8h]
+Main pot 14550.00
+Guteren checks
+tofu123 bets 4500.00
+Guteren folds
+Guteren shows [2h 5c]
+Uncalled bet (4500.00) returned to tofu123
+tofu123 does not show
+*** SUMMARY ***
+Total pot 14550.00
+Board [4d Th 8s 8h]
+Seat 1: Valeron1244 (small blind) folded on the Pre-Flop
+Seat 2: Guteren (big blind) showed [2h 5c] and folded on the Turn
+Seat 4: MillerMaks folded on the Pre-Flop and did not bet
+Seat 5: tofu123 did not show and won 14550.00
+Seat 6: ToeTag23 folded on the Pre-Flop and did not bet
+Seat 8: tuktuk1 (button) folded on the Pre-Flop";
+
+        let mut raw = pd_parsers::parse_hand_auto(wpn_issue3).unwrap();
+        raw.raw_text.clear();
+        let mut ch = pd_model::canonicalize_and_verify(raw, 1, 1).unwrap();
+        pd_equity::classify::enrich_hand(&mut ch);
+        db.ingest_hands("wpn_issue3.txt", vec![ch], vec![]).unwrap();
+
+        let stored = db.get_hand_by_uid(1).unwrap().unwrap();
+        let hh = build_export_hh(&db, &stored, None);
+        assert!(
+            !hh.contains("*** SHOW DOWN ***"),
+            "voluntary Turn show must not emit bogus showdown header:\n{hh}"
+        );
+        let turn_pos = hh.find("*** TURN ***").expect("turn header");
+        let show_pos = hh
+            .find("Guteren: shows [2h 5c]")
+            .expect("Guteren Turn show line");
+        let uncalled_pos = hh.find("Uncalled bet").expect("uncalled bet line");
+        assert!(
+            turn_pos < show_pos && show_pos < uncalled_pos,
+            "expected Turn < Guteren shows < Uncalled bet:\n{hh}"
+        );
+        assert!(
+            hh.contains("Guteren (big blind) folded on the Turn"),
+            "folded Turn player must say folded on the Turn in summary:\n{hh}"
+        );
+        assert!(
+            !hh.contains("showed [2h 5c] and lost"),
+            "folded Turn player must NOT be labeled showed and lost:\n{hh}"
+        );
+
+        // Round-trip exported PokerStars HH cleanly through parser & canonicalize
+        let rt_raw = pd_parsers::parse_hand_auto(&hh)
+            .unwrap_or_else(|e| panic!("round-trip parse failed ({e:?}):\n{hh}"));
+        let rt_canon = pd_model::canonicalize_and_verify(rt_raw, 2, 1)
+            .unwrap_or_else(|e| panic!("round-trip canonicalize failed ({e:?}):\n{hh}"));
+        assert_eq!(rt_canon.accounting.imbalance_units, 0);
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

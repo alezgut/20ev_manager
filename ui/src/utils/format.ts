@@ -3,6 +3,37 @@
  * ============================================================================ */
 
 import { getActiveUiLang, type UiLang } from '../i18n';
+import type { GameFormat, Room } from '../api/types';
+
+export const ROOM_OPTIONS: Array<{ id: Room; label: string }> = [
+  { id: '888poker', label: '888poker' },
+  { id: 'coinpoker', label: 'CoinPoker' },
+  { id: 'pokerstars', label: 'PokerStars' },
+  { id: 'ggpoker', label: 'GGPoker' },
+  { id: 'wpn', label: 'WPN' },
+  { id: 'winamax', label: 'Winamax' },
+  { id: 'ipoker', label: 'iPoker' },
+  { id: 'wpt', label: 'WPT Global' },
+  { id: 'chico', label: 'Chico' },
+  { id: 'clubgg', label: 'ClubGG' },
+  { id: 'suprema', label: 'Suprema' },
+  { id: 'clawpoker', label: 'ClawPoker' },
+  { id: 'partypoker', label: 'PartyPoker' },
+];
+
+export const FORMAT_OPTIONS: Array<{ id: GameFormat; label: string }> = [
+  { id: 'cash', label: 'Кэш' },
+  { id: 'mtt', label: 'MTT' },
+  { id: 'pko', label: 'PKO' },
+  { id: 'mystery_bounty', label: 'Mystery' },
+  { id: 'blast_spin', label: 'BLAST/Spin' },
+  { id: 'sng', label: 'SNG' },
+  { id: 'snap_zoom', label: 'Snap/Zoom' },
+  { id: 'allin_or_fold', label: 'AoF' },
+  { id: 'satellite', label: 'Сателлит' },
+  { id: 'flipout', label: 'Flipout' },
+  { id: 'battle_royale', label: 'Battle Royale' },
+];
 
 /** Strips stray NUL bytes from legacy H2N3 XML strings and trims whitespace. */
 export function cleanText(s: string | null | undefined): string {
@@ -85,6 +116,7 @@ export function currencySymbol(currency?: string | null): string {
     case 'rub':
       return '₽';
     case 'chips':
+    case 'other':
       return '';
     default:
       return '$';
@@ -96,7 +128,7 @@ export function fmtMoney(v: number | null | undefined, currency = 'usd', lang: U
   const sym = currencySymbol(currency);
   const abs = Math.abs(v);
   const sign = v < 0 ? '−' : '';
-  if (!sym) {
+  if (!sym && currency.toLowerCase() !== 'other') {
     return `${sign}${Math.round(abs).toLocaleString(lang === 'en' ? 'en-US' : 'ru-RU')}`;
   }
   const formatted = abs >= 1000 ? abs.toFixed(0) : abs >= 100 ? abs.toFixed(1) : abs.toFixed(2);
@@ -116,7 +148,7 @@ export function fmtBuyin(
   }
   const amt = (buyinCents ?? 0) / 100;
   const cur = (buyinCurrency || 'usd').toLowerCase();
-  const sym = currencySymbol(cur === 'chips' ? 'usd' : cur) || '$';
+  const sym = cur === 'other' ? '' : currencySymbol(cur === 'chips' ? 'usd' : cur) || '$';
   const fmtAmt = (v: number) =>
     v >= 1000 ? v.toFixed(0) : Number.isInteger(v) ? String(v) : v.toFixed(2);
   const nativeStr = `${sym}${fmtAmt(amt)}`;
@@ -197,6 +229,7 @@ export function roomLabel(room: string): string {
     clubgg: 'ClubGG',
     suprema: 'Suprema',
     clawpoker: 'ClawPoker',
+    partypoker: 'PartyPoker',
     unknown: getActiveUiLang() === 'en' ? 'Other' : 'Другой',
   };
   return map[key] ?? room;
@@ -302,8 +335,8 @@ export interface BuyinQuickPreset {
 export const BUYIN_QUICK_PRESETS: BuyinQuickPreset[] = [
   { key: 'freeroll', ru: 'Фрироллы', en: 'Freerolls', minUsd: '0', maxUsd: '0', unknown: false },
   { key: 'micro', ru: '<$11', en: '<$11', minUsd: '0.01', maxUsd: '10.99', unknown: false },
-  { key: 'low', ru: '$11–$33', en: '$11–$33', minUsd: '11', maxUsd: '33', unknown: false },
-  { key: 'mid', ru: '$33–$109', en: '$33–$109', minUsd: '33', maxUsd: '109', unknown: false },
+  { key: 'low', ru: '$11–<$33', en: '$11–<$33', minUsd: '11', maxUsd: '32.99', unknown: false },
+  { key: 'mid', ru: '$33–<$109', en: '$33–<$109', minUsd: '33', maxUsd: '108.99', unknown: false },
   { key: 'high', ru: '$109+', en: '$109+', minUsd: '109', maxUsd: '', unknown: false },
   { key: 'unknown', ru: 'Неизвестен', en: 'Unknown', minUsd: '', maxUsd: '', unknown: true },
 ];
@@ -351,24 +384,46 @@ export function feltVariantForFormat(format?: string | null): 'standard' | 'pko'
   return 'standard';
 }
 
-/** Canonical preflop action order matching H2N / bulochka seat roster order. */
+/** Canonical preflop cut-from-left position order (10-max EP .. BB). */
 const PREFLOP_POS_ORDER: Record<string, number> = {
+  EP: 0,
+  EP1: 1,
   UTG: 1,
+  EP2: 2,
   'UTG+1': 2,
+  UTG1: 2,
+  MP: 3,
   'UTG+2': 3,
-  EP: 3,
+  UTG2: 3,
   LJ: 4,
-  MP: 4,
   MP1: 4,
+  HJ: 5,
   MP2: 5,
-  HJ: 6,
-  CO: 7,
-  BTN: 8,
-  SB: 9,
-  BB: 10,
-  STR: 11,
+  CO: 6,
+  BTN: 7,
+  SB: 8,
+  BB: 9,
+  STR: 10,
   UNK: 99,
 };
+
+/** Normalize legacy UTG/UTG+1/UTG+2 strings into unified EP1/EP2/MP labels for display. */
+export function formatPositionLabel(pos?: string | null): string {
+  const s = (pos || '').trim();
+  if (!s) return '';
+  switch (s.toUpperCase()) {
+    case 'UTG':
+      return 'EP1';
+    case 'UTG+1':
+    case 'UTG1':
+      return 'EP2';
+    case 'UTG+2':
+    case 'UTG2':
+      return 'MP';
+    default:
+      return s;
+  }
+}
 
 export function preflopPositionRank(pos: string): number {
   return PREFLOP_POS_ORDER[(pos || '').toUpperCase()] ?? 50;

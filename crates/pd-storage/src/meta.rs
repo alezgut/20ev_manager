@@ -222,6 +222,8 @@ pub struct HandBookmarkRecord {
     pub note: String,
     #[serde(default)]
     pub folder_id: Option<i64>,
+    #[serde(default)]
+    pub dedup_key: u64,
     pub created_at: i64,
     pub updated_at: i64,
 }
@@ -358,6 +360,7 @@ CREATE TABLE IF NOT EXISTS hand_bookmarks (
     target_player_id INTEGER,
     note             TEXT NOT NULL DEFAULT '',
     folder_id        INTEGER,
+    dedup_key        INTEGER NOT NULL DEFAULT 0,
     created_at       INTEGER NOT NULL,
     updated_at       INTEGER NOT NULL
 );
@@ -552,6 +555,7 @@ pub struct MetaStore {
     has_hand_bookmarks_table: bool,
     has_hand_bookmark_folders_table: bool,
     has_hand_bookmarks_folder_col: bool,
+    has_hand_bookmarks_dedup_col: bool,
     has_tournament_summaries_table: bool,
     has_name_nocase_idx: bool,
     cached_player_summary_count: Mutex<Option<u64>>,
@@ -652,16 +656,20 @@ impl MetaStore {
             )
             .optional()?
             .is_some();
-        let mut has_hand_bookmarks_folder_col = if has_hand_bookmarks_table {
-            let mut stmt = conn.prepare("PRAGMA table_info(hand_bookmarks)")?;
-            let cols: Vec<String> = stmt
-                .query_map([], |r| r.get::<_, String>(1))?
-                .filter_map(|r| r.ok())
-                .collect();
-            cols.iter().any(|c| c == "folder_id")
-        } else {
-            false
-        };
+        let (mut has_hand_bookmarks_folder_col, mut has_hand_bookmarks_dedup_col) =
+            if has_hand_bookmarks_table {
+                let mut stmt = conn.prepare("PRAGMA table_info(hand_bookmarks)")?;
+                let cols: Vec<String> = stmt
+                    .query_map([], |r| r.get::<_, String>(1))?
+                    .filter_map(|r| r.ok())
+                    .collect();
+                (
+                    cols.iter().any(|c| c == "folder_id"),
+                    cols.iter().any(|c| c == "dedup_key"),
+                )
+            } else {
+                (false, false)
+            };
         if has_hand_bookmarks_table && !has_hand_bookmarks_folder_col && !read_only {
             conn.execute(
                 "ALTER TABLE hand_bookmarks ADD COLUMN folder_id INTEGER",
@@ -669,9 +677,22 @@ impl MetaStore {
             )?;
             has_hand_bookmarks_folder_col = true;
         }
+        if has_hand_bookmarks_table && !has_hand_bookmarks_dedup_col && !read_only {
+            conn.execute(
+                "ALTER TABLE hand_bookmarks ADD COLUMN dedup_key INTEGER NOT NULL DEFAULT 0",
+                [],
+            )?;
+            has_hand_bookmarks_dedup_col = true;
+        }
         if has_hand_bookmarks_table && has_hand_bookmarks_folder_col && !read_only {
             conn.execute(
                 "CREATE INDEX IF NOT EXISTS idx_hand_bookmarks_folder ON hand_bookmarks(folder_id)",
+                [],
+            )?;
+        }
+        if has_hand_bookmarks_table && has_hand_bookmarks_dedup_col && !read_only {
+            conn.execute(
+                "CREATE INDEX IF NOT EXISTS idx_hand_bookmarks_dedup ON hand_bookmarks(dedup_key)",
                 [],
             )?;
         }
@@ -701,6 +722,7 @@ impl MetaStore {
             has_hand_bookmarks_table,
             has_hand_bookmark_folders_table,
             has_hand_bookmarks_folder_col,
+            has_hand_bookmarks_dedup_col,
             has_tournament_summaries_table,
             has_name_nocase_idx,
             cached_player_summary_count: Mutex::new(None),
@@ -1841,6 +1863,17 @@ impl MetaStore {
         note: Option<&str>,
         folder_id: Option<Option<i64>>,
     ) -> Result<HandBookmarkRecord> {
+        self.upsert_hand_bookmark_with_dedup(hand_uid, 0, target_player_id, note, folder_id)
+    }
+
+    pub fn upsert_hand_bookmark_with_dedup(
+        &mut self,
+        hand_uid: u64,
+        dedup_key: u64,
+        target_player_id: Option<u64>,
+        note: Option<&str>,
+        folder_id: Option<Option<i64>>,
+    ) -> Result<HandBookmarkRecord> {
         if let Some(Some(fid)) = folder_id {
             if self.get_hand_bookmark_folder(fid)?.is_none() {
                 return Err(StorageError::NotFound(format!(
@@ -1855,27 +1888,174 @@ impl MetaStore {
         let folder_val = folder_id.flatten();
         {
             let conn = self.conn();
-            conn.execute(
-                "INSERT INTO hand_bookmarks (hand_uid, target_player_id, note, folder_id, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?6, ?4, ?4)
-                 ON CONFLICT(hand_uid) DO UPDATE SET
-                     target_player_id = COALESCE(excluded.target_player_id, hand_bookmarks.target_player_id),
-                     note = CASE WHEN ?5 THEN excluded.note ELSE hand_bookmarks.note END,
-                     folder_id = CASE WHEN ?7 THEN excluded.folder_id ELSE hand_bookmarks.folder_id END,
-                     updated_at = excluded.updated_at",
-                params![
-                    hand_uid as i64,
-                    target_player_id.map(|p| p as i64),
-                    note_val,
-                    now,
-                    has_note,
-                    folder_val,
-                    update_folder,
-                ],
-            )?;
+            if self.has_hand_bookmarks_dedup_col {
+                conn.execute(
+                    "INSERT INTO hand_bookmarks (hand_uid, target_player_id, note, folder_id, dedup_key, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?6, ?8, ?4, ?4)
+                     ON CONFLICT(hand_uid) DO UPDATE SET
+                         target_player_id = COALESCE(excluded.target_player_id, hand_bookmarks.target_player_id),
+                         note = CASE WHEN ?5 THEN excluded.note ELSE hand_bookmarks.note END,
+                         folder_id = CASE WHEN ?7 THEN excluded.folder_id ELSE hand_bookmarks.folder_id END,
+                         dedup_key = CASE WHEN excluded.dedup_key != 0 THEN excluded.dedup_key ELSE hand_bookmarks.dedup_key END,
+                         updated_at = excluded.updated_at",
+                    params![
+                        hand_uid as i64,
+                        target_player_id.map(|p| p as i64),
+                        note_val,
+                        now,
+                        has_note,
+                        folder_val,
+                        update_folder,
+                        dedup_key as i64,
+                    ],
+                )?;
+            } else {
+                conn.execute(
+                    "INSERT INTO hand_bookmarks (hand_uid, target_player_id, note, folder_id, created_at, updated_at)
+                     VALUES (?1, ?2, ?3, ?6, ?4, ?4)
+                     ON CONFLICT(hand_uid) DO UPDATE SET
+                         target_player_id = COALESCE(excluded.target_player_id, hand_bookmarks.target_player_id),
+                         note = CASE WHEN ?5 THEN excluded.note ELSE hand_bookmarks.note END,
+                         folder_id = CASE WHEN ?7 THEN excluded.folder_id ELSE hand_bookmarks.folder_id END,
+                         updated_at = excluded.updated_at",
+                    params![
+                        hand_uid as i64,
+                        target_player_id.map(|p| p as i64),
+                        note_val,
+                        now,
+                        has_note,
+                        folder_val,
+                        update_folder,
+                    ],
+                )?;
+            }
         }
         self.get_hand_bookmark(hand_uid)?
             .ok_or_else(|| StorageError::Sqlite(rusqlite::Error::QueryReturnedNoRows))
+    }
+
+    pub fn has_hand_bookmarks_with_dedup(&self) -> Result<bool> {
+        if !self.has_hand_bookmarks_table || !self.has_hand_bookmarks_dedup_col {
+            return Ok(false);
+        }
+        let has: i64 = self.conn().query_row(
+            "SELECT EXISTS(SELECT 1 FROM hand_bookmarks WHERE dedup_key != 0 LIMIT 1)",
+            [],
+            |r| r.get(0),
+        )?;
+        Ok(has != 0)
+    }
+
+    pub fn list_hand_bookmark_uids_missing_dedup(&self) -> Result<Vec<u64>> {
+        if !self.has_hand_bookmarks_table || !self.has_hand_bookmarks_dedup_col {
+            return Ok(Vec::new());
+        }
+        let conn = self.conn();
+        let mut stmt = conn.prepare("SELECT hand_uid FROM hand_bookmarks WHERE dedup_key = 0")?;
+        let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?.max(0) as u64);
+        }
+        Ok(out)
+    }
+
+    pub fn backfill_hand_bookmarks_dedup(&mut self, pairs: &[(u64, u64)]) -> Result<usize> {
+        if pairs.is_empty() || !self.has_hand_bookmarks_table || !self.has_hand_bookmarks_dedup_col {
+            return Ok(0);
+        }
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction()?;
+        let mut updated = 0usize;
+        {
+            let mut stmt = tx.prepare_cached(
+                "UPDATE hand_bookmarks SET dedup_key = ?2 WHERE hand_uid = ?1 AND dedup_key = 0",
+            )?;
+            for &(hand_uid, dedup_key) in pairs {
+                if dedup_key != 0 {
+                    updated += stmt.execute(params![hand_uid as i64, dedup_key as i64])?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(updated)
+    }
+
+    /// Rebind bookmarked hands after upload rollback + re-import by matching `dedup_key`
+    /// to newly assigned `(dedup_key, new_hand_uid)` pairs in O(1) memory HashMap lookup.
+    pub fn rebind_hand_bookmarks_by_dedup(&mut self, entries: &[(u64, u64)]) -> Result<usize> {
+        if entries.is_empty()
+            || !self.has_hand_bookmarks_table
+            || !self.has_hand_bookmarks_dedup_col
+        {
+            return Ok(0);
+        }
+        let conn = self.conn();
+        let tx = conn.unchecked_transaction()?;
+        let (mut existing_uids, mut by_dedup) = {
+            let mut stmt = tx.prepare("SELECT hand_uid, dedup_key FROM hand_bookmarks")?;
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?;
+            let mut uids = std::collections::HashSet::new();
+            let mut map: std::collections::HashMap<u64, Vec<u64>> =
+                std::collections::HashMap::new();
+            for row in rows {
+                let (uid_i, dk_i) = row?;
+                let uid = uid_i.max(0) as u64;
+                let dk = dk_i as u64;
+                uids.insert(uid);
+                if dk != 0 {
+                    map.entry(dk).or_default().push(uid);
+                }
+            }
+            (uids, map)
+        };
+        if by_dedup.is_empty() {
+            return Ok(0);
+        }
+
+        let mut rebound = 0usize;
+        {
+            let mut rebind_stmt = tx.prepare_cached(
+                "UPDATE hand_bookmarks SET hand_uid = ?1 WHERE hand_uid = ?2",
+            )?;
+            let mut merge_stmt = tx.prepare_cached(
+                "UPDATE hand_bookmarks AS target
+                 SET note = CASE WHEN target.note = '' THEN src.note ELSE target.note END,
+                     target_player_id = COALESCE(target.target_player_id, src.target_player_id),
+                     folder_id = COALESCE(target.folder_id, src.folder_id),
+                     updated_at = MAX(target.updated_at, src.updated_at)
+                 FROM hand_bookmarks AS src
+                 WHERE target.hand_uid = ?1 AND src.hand_uid = ?2",
+            )?;
+            let mut delete_stmt =
+                tx.prepare_cached("DELETE FROM hand_bookmarks WHERE hand_uid = ?1")?;
+
+            for &(dk, new_uid) in entries {
+                if dk == 0 || new_uid == 0 {
+                    continue;
+                }
+                let Some(old_uids) = by_dedup.remove(&dk) else {
+                    continue;
+                };
+                for old_uid in old_uids {
+                    if old_uid == new_uid {
+                        continue;
+                    }
+                    if existing_uids.insert(new_uid) {
+                        rebind_stmt.execute(params![new_uid as i64, old_uid as i64])?;
+                        existing_uids.remove(&old_uid);
+                        rebound += 1;
+                    } else {
+                        merge_stmt.execute(params![new_uid as i64, old_uid as i64])?;
+                        delete_stmt.execute(params![old_uid as i64])?;
+                        existing_uids.remove(&old_uid);
+                        rebound += 1;
+                    }
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(rebound)
     }
 
     pub fn get_hand_bookmark(&self, hand_uid: u64) -> Result<Option<HandBookmarkRecord>> {
@@ -1883,12 +2063,26 @@ impl MetaStore {
             return Ok(None);
         }
         let conn = self.conn();
-        let sql = if self.has_hand_bookmarks_folder_col {
-            "SELECT hand_uid, target_player_id, note, folder_id, created_at, updated_at
-             FROM hand_bookmarks WHERE hand_uid = ?1"
-        } else {
-            "SELECT hand_uid, target_player_id, note, NULL AS folder_id, created_at, updated_at
-             FROM hand_bookmarks WHERE hand_uid = ?1"
+        let sql = match (
+            self.has_hand_bookmarks_folder_col,
+            self.has_hand_bookmarks_dedup_col,
+        ) {
+            (true, true) => {
+                "SELECT hand_uid, target_player_id, note, folder_id, created_at, updated_at, dedup_key
+                 FROM hand_bookmarks WHERE hand_uid = ?1"
+            }
+            (true, false) => {
+                "SELECT hand_uid, target_player_id, note, folder_id, created_at, updated_at, 0 AS dedup_key
+                 FROM hand_bookmarks WHERE hand_uid = ?1"
+            }
+            (false, true) => {
+                "SELECT hand_uid, target_player_id, note, NULL AS folder_id, created_at, updated_at, dedup_key
+                 FROM hand_bookmarks WHERE hand_uid = ?1"
+            }
+            (false, false) => {
+                "SELECT hand_uid, target_player_id, note, NULL AS folder_id, created_at, updated_at, 0 AS dedup_key
+                 FROM hand_bookmarks WHERE hand_uid = ?1"
+            }
         };
         conn.query_row(sql, params![hand_uid as i64], map_hand_bookmark_row)
             .optional()
@@ -1900,14 +2094,30 @@ impl MetaStore {
             return Ok(Vec::new());
         }
         let conn = self.conn();
-        let sql = if self.has_hand_bookmarks_folder_col {
-            "SELECT hand_uid, target_player_id, note, folder_id, created_at, updated_at
-             FROM hand_bookmarks
-             ORDER BY created_at DESC, hand_uid DESC"
-        } else {
-            "SELECT hand_uid, target_player_id, note, NULL AS folder_id, created_at, updated_at
-             FROM hand_bookmarks
-             ORDER BY created_at DESC, hand_uid DESC"
+        let sql = match (
+            self.has_hand_bookmarks_folder_col,
+            self.has_hand_bookmarks_dedup_col,
+        ) {
+            (true, true) => {
+                "SELECT hand_uid, target_player_id, note, folder_id, created_at, updated_at, dedup_key
+                 FROM hand_bookmarks
+                 ORDER BY created_at DESC, hand_uid DESC"
+            }
+            (true, false) => {
+                "SELECT hand_uid, target_player_id, note, folder_id, created_at, updated_at, 0 AS dedup_key
+                 FROM hand_bookmarks
+                 ORDER BY created_at DESC, hand_uid DESC"
+            }
+            (false, true) => {
+                "SELECT hand_uid, target_player_id, note, NULL AS folder_id, created_at, updated_at, dedup_key
+                 FROM hand_bookmarks
+                 ORDER BY created_at DESC, hand_uid DESC"
+            }
+            (false, false) => {
+                "SELECT hand_uid, target_player_id, note, NULL AS folder_id, created_at, updated_at, 0 AS dedup_key
+                 FROM hand_bookmarks
+                 ORDER BY created_at DESC, hand_uid DESC"
+            }
         };
         let mut stmt = conn.prepare(sql)?;
         let rows = stmt.query_map([], map_hand_bookmark_row)?;
@@ -3023,6 +3233,12 @@ fn extract_quarantine_identity(raw_snippet: &str) -> Option<(&'static str, Strin
             }
         }
         if raw_line.starts_with("*****") {
+            if let Some(idx) = raw_line.find("Hand History For Game ") {
+                let id = extract_id_token(&raw_line[idx + "Hand History For Game ".len()..]);
+                if !id.is_empty() {
+                    return Some(("partypoker", id.to_owned()));
+                }
+            }
             if let Some(idx) = raw_line.find("Hand History for Game ") {
                 let id = extract_id_token(&raw_line[idx + "Hand History for Game ".len()..]);
                 if !id.is_empty() {
@@ -3267,6 +3483,7 @@ fn map_hand_bookmark_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<HandBookmark
         target_player_id: r.get::<_, Option<i64>>(1)?.map(|v| v.max(0) as u64),
         note: r.get(2)?,
         folder_id: r.get(3)?,
+        dedup_key: r.get::<_, i64>(6)? as u64,
         created_at: r.get(4)?,
         updated_at: r.get(5)?,
     })
@@ -3676,8 +3893,17 @@ impl MetaStore {
     }
 
     pub fn upsert_bulochka_hand_eval(&self, rec: &BulochkaHandEvalRecord) -> Result<()> {
+        self.upsert_bulochka_hand_eval_with_flags(rec, false)
+    }
+
+    pub fn upsert_bulochka_hand_eval_with_flags(
+        &self,
+        rec: &BulochkaHandEvalRecord,
+        overwrite_flags: bool,
+    ) -> Result<()> {
         let conn = self.conn();
         let now = now_unix_secs();
+        let overwrite_flag_int = i64::from(overwrite_flags);
         conn.execute(
             "INSERT INTO bulochka_hand_evals (
                 hand_uid, hero_player_id, source, worst_zone, primary_topic,
@@ -3685,16 +3911,56 @@ impl MetaStore {
                 payload_json, updated_at
              ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)
              ON CONFLICT(hand_uid, hero_player_id) DO UPDATE SET
-                source = excluded.source,
-                worst_zone = excluded.worst_zone,
+                source = CASE
+                    WHEN bulochka_hand_evals.source = 'evaluate' AND excluded.source != 'evaluate'
+                        THEN bulochka_hand_evals.source
+                    ELSE excluded.source
+                END,
+                worst_zone = CASE
+                    WHEN bulochka_hand_evals.source = 'evaluate' AND excluded.source != 'evaluate'
+                        THEN bulochka_hand_evals.worst_zone
+                    ELSE excluded.worst_zone
+                END,
                 primary_topic = CASE WHEN excluded.primary_topic != '' THEN excluded.primary_topic ELSE bulochka_hand_evals.primary_topic END,
-                primary_street = excluded.primary_street,
-                hero_dec_index = excluded.hero_dec_index,
-                min_hero_prob = excluded.min_hero_prob,
-                reviewed = CASE WHEN excluded.reviewed != 0 THEN 1 ELSE bulochka_hand_evals.reviewed END,
-                starred = CASE WHEN excluded.starred != 0 THEN 1 ELSE bulochka_hand_evals.starred END,
-                payload_json = excluded.payload_json,
-                updated_at = excluded.updated_at",
+                primary_street = CASE
+                    WHEN bulochka_hand_evals.source = 'evaluate' AND excluded.source != 'evaluate'
+                        THEN bulochka_hand_evals.primary_street
+                    ELSE excluded.primary_street
+                END,
+                hero_dec_index = CASE
+                    WHEN bulochka_hand_evals.source = 'evaluate' AND excluded.source != 'evaluate'
+                        THEN bulochka_hand_evals.hero_dec_index
+                    ELSE excluded.hero_dec_index
+                END,
+                min_hero_prob = CASE
+                    WHEN bulochka_hand_evals.source = 'evaluate' AND excluded.source != 'evaluate'
+                        THEN bulochka_hand_evals.min_hero_prob
+                    ELSE excluded.min_hero_prob
+                END,
+                reviewed = CASE
+                    WHEN ?13 != 0 THEN
+                        CASE WHEN bulochka_hand_evals.source = 'evaluate' AND excluded.source != 'evaluate'
+                            THEN bulochka_hand_evals.reviewed
+                            ELSE excluded.reviewed
+                        END
+                    WHEN excluded.reviewed != 0 THEN 1
+                    ELSE bulochka_hand_evals.reviewed
+                END,
+                starred = CASE
+                    WHEN ?13 != 0 THEN
+                        CASE WHEN bulochka_hand_evals.source = 'evaluate' AND excluded.source != 'evaluate'
+                            THEN bulochka_hand_evals.starred
+                            ELSE excluded.starred
+                        END
+                    WHEN excluded.starred != 0 THEN 1
+                    ELSE bulochka_hand_evals.starred
+                END,
+                payload_json = CASE
+                    WHEN bulochka_hand_evals.source = 'evaluate' AND excluded.source != 'evaluate'
+                        THEN bulochka_hand_evals.payload_json
+                    ELSE excluded.payload_json
+                END,
+                updated_at = MAX(bulochka_hand_evals.updated_at, excluded.updated_at)",
             params![
                 rec.hand_uid as i64,
                 rec.hero_player_id as i64,
@@ -3708,6 +3974,7 @@ impl MetaStore {
                 i64::from(rec.starred),
                 rec.payload_json,
                 if rec.updated_at > 0 { rec.updated_at } else { now },
+                overwrite_flag_int,
             ],
         )?;
         Ok(())
@@ -4876,6 +5143,86 @@ mod tests {
                 .unwrap_or(false);
             assert!(has_idx, "idx_hand_bookmarks_folder must exist after migration");
         }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn evaluate_hand_eval_is_never_overwritten_by_vychitka_resync() {
+        let dir = std::env::temp_dir().join(format!(
+            "pd_meta_eval_protect_{}_{}",
+            std::process::id(),
+            now_unix_secs()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let db_path = dir.join("meta.sqlite");
+        let store = MetaStore::open_or_create(&db_path, false).unwrap();
+
+        let vychitka_1 = BulochkaHandEvalRecord {
+            hand_uid: 101,
+            hero_player_id: 7,
+            source: "vychitka".into(),
+            worst_zone: "<10%".into(),
+            primary_topic: "".into(),
+            primary_street: "river".into(),
+            hero_dec_index: 3,
+            min_hero_prob: 0.04,
+            reviewed: false,
+            starred: false,
+            payload_json: "{\"source\":\"vychitka\",\"decisions\":[{\"street\":\"river\"}]}".into(),
+            updated_at: 100,
+        };
+        store.upsert_bulochka_hand_eval(&vychitka_1).unwrap();
+
+        // Upgrading vychitka -> evaluate succeeds and replaces payload_json
+        let full_eval = BulochkaHandEvalRecord {
+            hand_uid: 101,
+            hero_player_id: 7,
+            source: "evaluate".into(),
+            worst_zone: "10-20%".into(),
+            primary_topic: "".into(),
+            primary_street: "flop".into(),
+            hero_dec_index: 1,
+            min_hero_prob: 0.14,
+            reviewed: false,
+            starred: false,
+            payload_json: "{\"source\":\"evaluate\",\"decisions\":[{\"street\":\"preflop\"},{\"street\":\"flop\"},{\"street\":\"river\"}]}".into(),
+            updated_at: 200,
+        };
+        store.upsert_bulochka_hand_eval(&full_eval).unwrap();
+        let got_after_upgrade = store.get_bulochka_hand_eval(101, Some(7)).unwrap().unwrap();
+        assert_eq!(got_after_upgrade.source, "evaluate");
+        assert!(got_after_upgrade.payload_json.contains("\"preflop\""));
+
+        // Re-syncing partial vychitka must NOT overwrite full evaluate payload/source/zone/street,
+        // while still merging non-empty topic + reviewed/starred flags.
+        let vychitka_2 = BulochkaHandEvalRecord {
+            hand_uid: 101,
+            hero_player_id: 7,
+            source: "vychitka".into(),
+            worst_zone: "<10%".into(),
+            primary_topic: "River Bluff".into(),
+            primary_street: "river".into(),
+            hero_dec_index: 3,
+            min_hero_prob: 0.04,
+            reviewed: true,
+            starred: true,
+            payload_json: "{\"source\":\"vychitka\",\"decisions\":[{\"street\":\"river\"}]}".into(),
+            updated_at: 300,
+        };
+        store.upsert_bulochka_hand_eval(&vychitka_2).unwrap();
+
+        let preserved = store.get_bulochka_hand_eval(101, Some(7)).unwrap().unwrap();
+        assert_eq!(preserved.source, "evaluate");
+        assert_eq!(preserved.worst_zone, "10-20%");
+        assert_eq!(preserved.primary_street, "flop");
+        assert_eq!(preserved.hero_dec_index, 1);
+        assert!((preserved.min_hero_prob - 0.14).abs() < 1e-9);
+        assert!(preserved.payload_json.contains("\"source\":\"evaluate\""));
+        assert_eq!(preserved.primary_topic, "River Bluff");
+        assert!(preserved.reviewed);
+        assert!(preserved.starred);
+        assert_eq!(preserved.updated_at, 300);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

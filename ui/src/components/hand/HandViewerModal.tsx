@@ -2,6 +2,7 @@ import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import { ArrowDown, ArrowUp, ExternalLink, Eye, EyeOff, PanelLeftClose, PanelLeftOpen, Sparkles, Star } from 'lucide-react';
 import { api } from '../../api/client';
 import type {
+  BulochkaBadgeRecord,
   BulochkaHandStateResponse,
   BulochkaStatusDto,
   HandBookmarkDto,
@@ -10,12 +11,23 @@ import type {
   HandPreviewItemDto,
 } from '../../api/types';
 import { useI18n } from '../../i18n';
-import { actionColor, actionLabelRu, fmtBuyin, fmtInt, fmtSignedBb } from '../../utils/format';
+import {
+  actionColor,
+  actionLabelRu,
+  feltVariantForFormat,
+  fmtBuyin,
+  fmtInt,
+  fmtSignedBb,
+  formatPositionLabel,
+  isTournamentFormatKey,
+} from '../../utils/format';
+import { feltLegendHint, formatBadgeShort } from '../../utils/handText';
 import {
   BulochkaHandPanel,
   buildHeroDecisionStepMap,
   zoneCssClass,
 } from '../bulochka/BulochkaHandPanel';
+import { BulochkaBadgeGroup, badgeFromHandState } from '../bulochka/BulochkaBadgeGroup';
 import { CardRow } from '../CardTile';
 import { Modal } from '../Modal';
 import { registerEscapeHandler } from '../../utils/escapeStack';
@@ -155,6 +167,7 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
   const [stepIdx, setStepIdx] = useState(0);
   const [rightTab, setRightTab] = useState<'hand' | 'bulochka'>('hand');
   const [bulHandState, setBulHandState] = useState<BulochkaHandStateResponse | null>(null);
+  const [railBulBadges, setRailBulBadges] = useState<Record<string, BulochkaBadgeRecord>>({});
   const [starNoteDraft, setStarNoteDraft] = useState('');
   const [fetchedPreviews, setFetchedPreviews] = useState<Map<number, HandPreviewItemDto>>(() => new Map());
   const activeRowRef = useRef<HTMLButtonElement | null>(null);
@@ -181,6 +194,7 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
   }, [handPreviews]);
 
   const fetchedUidsRef = useRef<Set<number>>(new Set());
+  const fetchedBadgeUidsRef = useRef<Set<number>>(new Set());
 
   // Reset fetched preview cache when modal closes or target player changes
   useEffect(() => {
@@ -191,6 +205,15 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
     }
     setFetchedPreviews(new Map());
   }, [isOpen, targetPlayerId]);
+
+  useEffect(() => {
+    fetchedBadgeUidsRef.current.clear();
+    if (!isOpen) {
+      setRailBulBadges({});
+      return;
+    }
+    setRailBulBadges({});
+  }, [isOpen, targetPlayerId, aliasId, bulochkaStatus?.connected]);
 
   const previewMap = useMemo(() => {
     const m = new Map<number, HandPreviewItemDto>(fetchedPreviews);
@@ -247,6 +270,61 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [isOpen, hasList, uniqueHandListKey, targetPlayerId]);
 
+  // Hydrate Bulochka Vychitka/eval badges for hands in the left browser rail (even offline / cross-DB!)
+  useEffect(() => {
+    if (!isOpen || !hasList) return;
+    const uidsToFetch = uniqueHandList.filter((uid) => !fetchedBadgeUidsRef.current.has(uid));
+    if (uidsToFetch.length === 0) return;
+    const ac = new AbortController();
+    const CHUNK = 500;
+    (async () => {
+      for (let i = 0; i < uidsToFetch.length; i += CHUNK) {
+        if (ac.signal.aborted) return;
+        const chunk = uidsToFetch.slice(i, i + CHUNK);
+        try {
+          const res = await api.bulochkaBadges(chunk, targetPlayerId ?? null, ac.signal, aliasId ?? null);
+          if (ac.signal.aborted) return;
+          for (const uid of chunk) fetchedBadgeUidsRef.current.add(uid);
+          if (res.badges && Object.keys(res.badges).length > 0) {
+            setRailBulBadges((prev) => ({ ...prev, ...res.badges }));
+          }
+        } catch {
+          if (ac.signal.aborted) return;
+          break;
+        }
+      }
+    })();
+    return () => ac.abort();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [isOpen, hasList, uniqueHandListKey, targetPlayerId, aliasId, bulochkaStatus?.connected]);
+
+  const syncHandStateAndBadge = useCallback((st: BulochkaHandStateResponse | null) => {
+    setBulHandState(st);
+    if (!st) return;
+    const key = String(st.hand_uid);
+    const nextBadge = badgeFromHandState(st);
+    setRailBulBadges((prev) => {
+      const cur = prev[key];
+      if (!nextBadge) {
+        if (!cur) return prev;
+        const copy = { ...prev };
+        delete copy[key];
+        return copy;
+      }
+      if (
+        cur &&
+        cur.worst_zone === nextBadge.worst_zone &&
+        cur.reviewed === nextBadge.reviewed &&
+        cur.has_ask === nextBadge.has_ask &&
+        cur.primary_topic === nextBadge.primary_topic &&
+        cur.starred === nextBadge.starred
+      ) {
+        return prev;
+      }
+      return { ...prev, [key]: nextBadge };
+    });
+  }, []);
+
   useEffect(() => {
     if (handUid == null) {
       setHand(null);
@@ -254,7 +332,6 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
       setRightTab('hand');
       return;
     }
-    setRightTab('hand');
     setBulHandState(null);
     const ac = new AbortController();
     setLoading(true);
@@ -273,17 +350,17 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
       .finally(() => {
         if (!ac.signal.aborted) setLoading(false);
       });
-    // Lightweight local SQLite check for cached Bulochka eval/asks & MTT eligibility
+    // Lightweight local SQLite + cross-DB cabinet check for cached Bulochka eval/asks
     api
       .bulochkaHandState(handUid, targetPlayerId, ac.signal, aliasId)
       .then((st) => {
-        if (!ac.signal.aborted) setBulHandState(st);
+        if (!ac.signal.aborted) syncHandStateAndBadge(st);
       })
       .catch(() => {
         // ignore
       });
     return () => ac.abort();
-  }, [handUid, targetPlayerId, aliasId]);
+  }, [handUid, targetPlayerId, aliasId, syncHandStateAndBadge]);
 
   const heroDecisionZones = useMemo(() => {
     const map = new Map<number, string>();
@@ -420,9 +497,11 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
     setStarNoteDraft(savedBookmark?.note ?? '');
   }, [handUid, savedBookmark?.note]);
 
+  const canBookmark = Boolean(onToggleStar);
+
   const toggleStar = useCallback(() => {
-    if (handUid == null) return;
-    void onToggleStar?.(handUid, targetPlayerId ?? null);
+    if (handUid == null || !onToggleStar) return;
+    void onToggleStar(handUid, targetPlayerId ?? null);
   }, [handUid, targetPlayerId, onToggleStar]);
 
   const commitStarNote = useCallback(
@@ -442,8 +521,16 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
     if (handUid == null) return;
     const onKey = (e: KeyboardEvent) => {
       if (e.ctrlKey || e.metaKey || e.altKey) return;
-      const tag = (e.target as HTMLElement | null)?.tagName;
-      if (tag === 'INPUT' || tag === 'TEXTAREA' || tag === 'SELECT') return;
+      const targetEl = e.target as HTMLElement | null;
+      const tag = targetEl?.tagName;
+      if (
+        tag === 'INPUT' ||
+        tag === 'TEXTAREA' ||
+        tag === 'SELECT' ||
+        Boolean(targetEl?.closest?.('[role="combobox"], [role="listbox"], .pd-select-menu'))
+      ) {
+        return;
+      }
       if (e.key === 'ArrowLeft') {
         e.preventDefault();
         setStepIdx((i) => stepReplayNav(hand, i, -1));
@@ -460,13 +547,14 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
         e.preventDefault();
         setMode((m) => (m === 'both' ? 'plain' : m === 'plain' ? 'table' : 'both'));
       } else if (e.key === 'm' || e.key === 'M' || e.key === 'ь' || e.key === 'Ь') {
+        if (!canBookmark) return;
         e.preventDefault();
         toggleStar();
       }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [handUid, hand, goPrevHand, goNextHand, toggleStar]);
+  }, [handUid, hand, goPrevHand, goNextHand, toggleStar, canBookmark]);
 
   const showRail = hasList && railOpen;
 
@@ -490,9 +578,20 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
           ) : null}
           <span>{tr('Просмотр раздачи', 'Hand Viewer')}</span>
           {handUid != null ? <span className="pd-badge gold">#{handUid}</span> : null}
+          {hand && isTournamentFormatKey(hand.format) ? (
+            <span
+              className="tbl-fmt-badge"
+              data-felt={feltVariantForFormat(hand.format)}
+              title={feltLegendHint(hand.format, lang)}
+            >
+              <i className="tbl-fmt-dot" aria-hidden="true" />
+              {formatBadgeShort(hand.format, lang)}
+            </span>
+          ) : null}
           {hand?.buyin_known ? (
             <span className="pd-badge" data-testid="hand-viewer-buyin-badge">
-              {fmtBuyin(hand.buyin_cents, hand.buyin_currency, hand.buyin_known, hand.buyin_usd_cents, lang)}
+              {hand.tournament_buyin_raw?.trim() ||
+                fmtBuyin(hand.buyin_cents, hand.buyin_currency, hand.buyin_known, hand.buyin_usd_cents, lang)}
             </span>
           ) : null}
           {loading && hand != null ? <span className="pop-eval-dot" aria-label={tr('Загрузка…', 'Loading…')} /> : null}
@@ -529,16 +628,18 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
             </div>
           ) : null}
 
-          <button
-            type="button"
-            className={`pd-btn sm ${isStarred ? 'active' : ''}`}
-            data-testid="hv-star-btn"
-            aria-pressed={isStarred}
-            onClick={toggleStar}
-            title={tr('Отметить звёздочкой (M)', 'Star hand (M)')}
-          >
-            <Star size={14} fill={isStarred ? 'currentColor' : 'none'} />
-          </button>
+          {canBookmark ? (
+            <button
+              type="button"
+              className={`pd-btn sm ${isStarred ? 'active' : ''}`}
+              data-testid="hv-star-btn"
+              aria-pressed={isStarred}
+              onClick={toggleStar}
+              title={tr('Отметить звёздочкой (M)', 'Star hand (M)')}
+            >
+              <Star size={14} fill={isStarred ? 'currentColor' : 'none'} />
+            </button>
+          ) : null}
 
           {mode === 'plain' ? (
             <>
@@ -547,7 +648,11 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
                   bb
                 </button>
                 <button type="button" aria-pressed={unitMode === 'cash'} onClick={() => setUnitMode('cash')}>
-                  {hand?.currency_symbol || '$'}
+                  {isTournamentFormatKey(hand?.format)
+                    ? tr('Фиш', 'Ch')
+                    : hand?.currency === 'other'
+                      ? tr('Деньги', 'Cash')
+                      : hand?.currency_symbol || '$'}
                 </button>
               </div>
               <button
@@ -815,24 +920,31 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
                             <i />
                           </span>
                         )}
-                        <span
-                          className="hv-rail-net num"
-                          style={{
-                            color:
-                              p == null || p.net_bb == null
-                                ? 'var(--faint)'
-                                : p.net_bb >= 0
-                                  ? 'var(--hero)'
-                                  : 'var(--a-allin)',
-                          }}
-                        >
-                          {p != null ? fmtSignedBb(p.net_bb, 1) : `#${uid}`}
+                        <span className="hv-rail-right">
+                          <BulochkaBadgeGroup
+                            badge={railBulBadges[String(uid)]}
+                            lang={lang}
+                            testId="hv-rail-bul-badge"
+                          />
+                          <span
+                            className="hv-rail-net num"
+                            style={{
+                              color:
+                                p == null || p.net_bb == null
+                                  ? 'var(--faint)'
+                                  : p.net_bb >= 0
+                                    ? 'var(--hero)'
+                                    : 'var(--a-allin)',
+                            }}
+                          >
+                            {p != null ? fmtSignedBb(p.net_bb, 1) : `#${uid}`}
+                          </span>
                         </span>
                       </div>
                       <div className="hv-rail-bottom">
                         <span className="hv-rail-meta">
                           {star ? '★ ' : ''}
-                          {p?.position ? <b>{p.position}</b> : `#${uid}`}
+                          {p?.position ? <b>{formatPositionLabel(p.position)}</b> : `#${uid}`}
                           {p?.action ? (
                             <>
                               {' '}
@@ -929,7 +1041,9 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
                   maskNames={maskNames}
                   onMaskNamesChange={setMaskNames}
                   showTableMeta={mode === 'table' || (mode === 'both' && rightTab === 'bulochka')}
-                  canBookmark
+                  showHandActions={mode === 'table' || (mode === 'both' && rightTab === 'bulochka')}
+                  onNotify={onNotify}
+                  canBookmark={canBookmark}
                   handNav={
                     hasList && currentListIndex >= 0
                       ? {
@@ -1012,7 +1126,7 @@ export const HandViewerModal: React.FC<HandViewerModalProps> = ({
                             }
                           : undefined
                       }
-                      onHandStateLoaded={setBulHandState}
+                      onHandStateLoaded={syncHandStateAndBadge}
                       onNotify={onNotify}
                     />
                   ) : (

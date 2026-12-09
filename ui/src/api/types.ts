@@ -15,6 +15,7 @@ export type Room =
   | 'clubgg'
   | 'suprema'
   | 'clawpoker'
+  | 'partypoker'
   | 'unknown';
 
 export type GameType = 'nlh' | 'plo4' | 'plo5' | 'plo6' | 'short_deck';
@@ -35,9 +36,10 @@ export type GameFormat =
 export type Currency = 'chips' | 'usd' | 'eur' | 'gbp' | 'usdt' | 'cny' | 'cad' | 'brl' | 'rub' | 'other';
 
 export type Position =
-  | 'UTG'
-  | 'UTG+1'
-  | 'UTG+2'
+  | 'EP'
+  | 'EP1'
+  | 'EP2'
+  | 'MP'
   | 'LJ'
   | 'HJ'
   | 'CO'
@@ -89,6 +91,8 @@ export interface FilterSpec {
   game_formats?: GameFormat[];
   min_bb?: number | null;
   max_bb?: number | null;
+  min_level?: number | null;
+  max_level?: number | null;
   min_buyin_cents?: number | null;
   max_buyin_cents?: number | null;
   only_unknown_buyin?: boolean;
@@ -188,7 +192,7 @@ export interface GlobalSettingsDto {
   recent_dbs: string[];
   sizing_buckets?: SizingBucketsConfig;
   ui_language?: 'ru' | 'en';
-  ui_theme?: 'dark' | 'light' | 'neon';
+  ui_theme?: 'dark' | 'light' | 'neon' | 'aqua';
   last_subject_by_db?: Record<string, unknown>;
   ui_prefs?: Record<string, unknown>;
   import_rename_hero_enabled?: boolean;
@@ -1108,12 +1112,14 @@ export interface StatsInspectRequest {
   minus_hand_set?: HandSet | null;
   sizing_basis?: SizingBasis;
   bucket_index?: number | null;
+  bucket_indices?: number[] | null;
   combo_169?: number | null;
   combo_label?: string | null;
   combo_169s?: number[] | null;
   combo_labels?: string[] | null;
   postflop_category?: PostflopCategory | null;
   hand_class_slot?: number | null;
+  hand_class_slots?: number[] | null;
   limit?: number;
   offset?: number;
   only_with_hole_cards?: boolean;
@@ -1516,6 +1522,7 @@ export interface PlainAllinEvDto {
 
 export interface HandDetailResponse {
   hand_uid: number;
+  room_hand_id?: string | null;
   room: Room;
   game_type: GameType;
   format: GameFormat;
@@ -1535,6 +1542,10 @@ export interface HandDetailResponse {
   buyin_currency_symbol?: string;
   buyin_usd_cents?: number;
   buyin_known?: boolean;
+  tournament_id?: string | null;
+  tournament_title?: string | null;
+  tournament_buyin_raw?: string | null;
+  tournament_level?: number;
   rake: number;
   splash: number;
   total_pot: number;
@@ -1815,6 +1826,8 @@ export interface PotsReportRequest {
   stack_basis?: PotReportStackBasis;
   min_stack_bb?: number | null;
   max_stack_bb?: number | null;
+  min_stage_x?: number | null;
+  max_stage_x?: number | null;
   stack_edges_bb?: number[];
   min_pot_bb?: number | null;
   max_pot_bb?: number | null;
@@ -1947,6 +1960,8 @@ export interface MttTournamentRow {
   room_id: number;
   room: string;
   game_format: number;
+  player_id?: number;
+  player_name?: string;
   title?: string | null;
   buyin_cents: number;
   buyin_usd_cents: number;
@@ -2323,6 +2338,10 @@ export interface BulochkaEvalPayload {
   source: 'evaluate' | 'vychitka' | string;
   size_lo: number[];
   size_hi: number[];
+  remote_room?: string | null;
+  tournament_id?: string | null;
+  tournament_name?: string | null;
+  tournament_buyin?: string | null;
   decisions: BulochkaDecisionDto[];
 }
 
@@ -2503,6 +2522,8 @@ export interface VychitkaMistakeCardDto {
   pot_bb: number;
   reviewed: boolean;
   starred: boolean;
+  format?: string | null;
+  tournament_label?: string | null;
   eval: BulochkaEvalPayload;
 }
 
@@ -3079,3 +3100,74 @@ export interface EtalonProfile extends EtalonSummary {
   member_list: Array<{ alias_id: number; name: string; total_hands: number }>;
   cells: Record<string, EtalonCell>;
 }
+
+export type ExportSourceMode = 'db' | 'cabinet' | 'hand_uids';
+export type ExportTextFormat = 'original' | 'pokerstars';
+export type ExportOutputMode = 'single_txt' | 'zip_by_day' | 'zip_chunks';
+
+export interface ExportHandsFilterRequest {
+  source_mode?: ExportSourceMode;
+  subject?: SubjectSpec | null;
+  filter?: FilterSpec | null;
+  hand_uids?: number[] | null;
+  vychitka_zone?: string | null;
+  vychitka_street?: string | null;
+  vychitka_topic?: string | null;
+  vychitka_hero_nick?: string | null;
+  vychitka_only_unreviewed?: boolean;
+  vychitka_only_starred?: boolean;
+  vychitka_player?: string | null;
+  format?: ExportTextFormat;
+  output_mode?: ExportOutputMode;
+  chunk_size?: number;
+  anonymize?: boolean;
+}
+
+export interface ExportHandsStartRequest extends ExportHandsFilterRequest {
+  output_path: string;
+}
+
+export interface ExportHandsPreviewResponse {
+  matched: number;
+  subject_label: string;
+  source_mode: ExportSourceMode;
+  has_vychitka_evals: boolean;
+  recommended_zip: boolean;
+  browser_download_limit: number;
+  warning?: string | null;
+}
+
+export interface ExportJobStatusDto {
+  job_id: string;
+  status: 'running' | 'done' | 'cancelled' | 'error';
+  phase: string;
+  total_matched: number;
+  exported: number;
+  skipped: number;
+  bytes_written: number;
+  files_written: number;
+  output_path: string;
+  elapsed_sec: number;
+  hands_per_sec: number;
+  error?: string | null;
+}
+
+export type ExportModalPreset =
+  | { mode: 'db' }
+  | {
+      mode: 'vychitka';
+      scope: 'cabinet' | 'db';
+      zone: 'all' | '<10%' | '10-20%';
+      street: string;
+      topic: string;
+      heroNick: string;
+      onlyUnreviewed: boolean;
+      onlyStarred: boolean;
+      playerParam?: string;
+    }
+  | {
+      mode: 'spot';
+      label: string;
+      handUids?: number[];
+      fetchHandUids?: () => Promise<number[]>;
+    };

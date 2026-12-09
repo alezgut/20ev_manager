@@ -44,6 +44,10 @@ import type {
   DeleteStarredFolderResponse,
   DetectedRoomFolderDto,
   ExportConfigResponse,
+  ExportHandsFilterRequest,
+  ExportHandsPreviewResponse,
+  ExportHandsStartRequest,
+  ExportJobStatusDto,
   FilterSpec,
   GlobalSettingsDto,
   H2nImportResponse,
@@ -244,7 +248,7 @@ export const api = {
     antifraud_profiles_dir?: string | null;
     sizing_buckets?: SizingBucketsConfig | null;
     ui_language?: 'ru' | 'en';
-    ui_theme?: 'dark' | 'light' | 'neon';
+    ui_theme?: 'dark' | 'light' | 'neon' | 'aqua';
     last_subject_by_db?: Record<string, unknown>;
     set_last_subject?: { db_path: string; subject: unknown };
     patch_ui_prefs?: Record<string, unknown>;
@@ -284,6 +288,12 @@ export const api = {
     requestJson<{ cancelled: boolean; path: string | null }>('/api/dialogs/save-file', {
       method: 'POST',
       body: JSON.stringify(opts ?? {}),
+    }),
+
+  revealPath: (path: string) =>
+    requestJson<{ ok: boolean }>('/api/dialogs/reveal-path', {
+      method: 'POST',
+      body: JSON.stringify({ path }),
     }),
 
   /* Portable Config Export / Import (`.pdpack.json`) */
@@ -442,6 +452,7 @@ export const api = {
   /* 3. Players, Aliases & Cohorts */
   listPlayers: (
     opts?: {
+      player_id?: number;
       q?: string;
       room?: string;
       limit?: number;
@@ -826,6 +837,67 @@ export const api = {
       body: JSON.stringify(handUids ? { hand_uids: handUids } : {}),
     }),
 
+  previewHandsExport: (payload: ExportHandsFilterRequest, signal?: AbortSignal) =>
+    requestJson<ExportHandsPreviewResponse>('/api/hands/export/preview', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+      signal,
+    }),
+
+  startHandsExport: (payload: ExportHandsStartRequest) =>
+    requestJson<ExportJobStatusDto>('/api/hands/export/start', {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    }),
+
+  getHandsExportJob: (jobId: string, signal?: AbortSignal) =>
+    requestJson<ExportJobStatusDto>(`/api/hands/export/jobs/${encodeURIComponent(jobId)}`, {
+      signal,
+    }),
+
+  cancelHandsExportJob: (jobId: string) =>
+    requestJson<{ job_id: string; cancelling: boolean; status: ExportJobStatusDto }>(
+      `/api/hands/export/jobs/${encodeURIComponent(jobId)}/cancel`,
+      { method: 'POST', body: JSON.stringify({}) }
+    ),
+
+  downloadHandsExport: async (
+    payload: ExportHandsFilterRequest,
+    signal?: AbortSignal
+  ): Promise<{ blob: Blob; filename: string }> => {
+    const res = await fetch('/api/hands/export/download', {
+      method: 'POST',
+      signal,
+      headers: {
+        ...getApiAuthHeaders(),
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) {
+      let code = 'HTTP_ERROR';
+      let message =
+        getActiveUiLang() === 'en'
+          ? `Server error (${res.status})`
+          : `Ошибка сервера (${res.status})`;
+      try {
+        const errBody = (await res.json()) as { error?: { code?: string; message?: string } };
+        if (errBody?.error?.code) code = errBody.error.code;
+        if (errBody?.error?.message) message = errBody.error.message;
+      } catch {
+        const text = await res.text().catch(() => '');
+        if (text) message = text.slice(0, 240);
+      }
+      throw new ApiError(res.status, code, message);
+    }
+    const cd = res.headers.get('Content-Disposition') || '';
+    const m = /filename="?([^";\r\n]+)"?/i.exec(cd);
+    const filename =
+      m?.[1] || (payload.output_mode && payload.output_mode !== 'single_txt' ? 'bulochka_hands.zip' : 'bulochka_hands.txt');
+    const blob = await res.blob();
+    return { blob, filename };
+  },
+
   openHandWindow: (payload: {
     hand_uid: number;
     target_player_id?: number | null;
@@ -870,6 +942,7 @@ export const api = {
     /** Evaluate on `db_path` even when the main window has another database active. */
     db_pinned?: boolean;
     zoom?: number | null;
+    zoom_mode?: 'fit' | 'fit-width' | null;
     title?: string | null;
   }) =>
     requestJson<{
@@ -974,6 +1047,15 @@ export const api = {
       signal,
     }),
 
+  getWindowZoom: () =>
+    requestJson<{ ok: boolean; native: boolean; zoom: number }>('/api/windows/zoom'),
+
+  setWindowZoom: (zoom: number) =>
+    requestJson<{ ok: boolean; native: boolean; zoom: number }>('/api/windows/zoom', {
+      method: 'POST',
+      body: JSON.stringify({ zoom }),
+    }),
+
   pinDetachedWindow: (windowId: number, alwaysOnTop: boolean) =>
     requestJson<{ ok: boolean }>(`/api/windows/${windowId}/pin`, {
       method: 'POST',
@@ -1049,6 +1131,7 @@ export const api = {
   queryPotsReportTournamentHands: (
     payload: {
       subject?: SubjectSpec;
+      player_id?: number | null;
       room_id: number;
       tournament_hash: string;
       limit?: number;

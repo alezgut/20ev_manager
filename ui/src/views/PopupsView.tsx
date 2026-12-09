@@ -93,6 +93,7 @@ interface PopupsViewProps {
   bulochkaStatus?: BulochkaStatusDto | null;
   subjectLabel?: string;
   onSendHandsToVychitka?: (handUids: number[], spotLabel: string) => void;
+  onOpenExport?: (preset: import('../api/types').ExportModalPreset) => void;
   onOpenStudySet?: (setId: string, mode: StudySetMode) => void;
   onCatalogChanged?: () => void;
   onSizingChanged?: () => void;
@@ -107,10 +108,42 @@ interface PopupsViewProps {
 export type ZoomMode = 'fit' | 'fit-width' | number;
 
 const SHOW_SAMPLES_KEY = 'h2n5:popup-show-samples';
+const POPUP_DECIMALS_KEY = 'h2n5:popup-decimals';
+export const POPUP_DECIMALS_EVENT = 'h2n5:popup-decimals-changed';
 const ZOOM_MODE_KEY = 'h2n5:popup-zoom-mode';
+const DETACHED_ZOOM_MODE_KEY = 'h2n5:detached-popup-zoom-mode';
 const INSPECTOR_WIDE_KEY = 'h2n5:inspector-wide';
 const LAST_POPUP_ID_KEY = 'h2n5:last-popup-id';
 const LAST_POPUP_PAGES_KEY = 'h2n5:last-popup-pages';
+
+export type PopupDecimals = 0 | 1;
+
+function normalizePopupDecimals(raw: unknown): PopupDecimals {
+  return raw === 0 || raw === '0' ? 0 : 1;
+}
+
+export function readStoredPopupDecimals(): PopupDecimals {
+  const pref = getUiPref<unknown>('popup_decimals', null);
+  if (pref !== null) return normalizePopupDecimals(pref);
+  try {
+    const raw = window.localStorage.getItem(POPUP_DECIMALS_KEY);
+    if (raw != null) return normalizePopupDecimals(raw);
+  } catch {
+    // ignore
+  }
+  return 1;
+}
+
+export function writeStoredPopupDecimals(decimals: PopupDecimals): void {
+  const next: PopupDecimals = decimals === 0 ? 0 : 1;
+  setUiPref('popup_decimals', next);
+  try {
+    window.localStorage.setItem(POPUP_DECIMALS_KEY, String(next));
+  } catch {
+    // ignore
+  }
+  window.dispatchEvent(new CustomEvent(POPUP_DECIMALS_EVENT, { detail: next }));
+}
 
 function normalizeZoomMode(raw: unknown): ZoomMode {
   if (raw === 'fit' || raw === 'auto' || raw == null || raw === '') return 'fit';
@@ -138,6 +171,27 @@ function writeStoredZoomMode(mode: ZoomMode): void {
   setUiPref('popup_zoom_mode', mode);
   try {
     window.localStorage.setItem(ZOOM_MODE_KEY, String(mode));
+  } catch {
+    // ignore
+  }
+}
+
+function readStoredDetachedZoomMode(): ZoomMode | null {
+  const pref = getUiPref<unknown>('detached_popup_zoom_mode', null);
+  if (pref !== null) return normalizeZoomMode(pref);
+  try {
+    const raw = window.localStorage.getItem(DETACHED_ZOOM_MODE_KEY);
+    if (raw) return normalizeZoomMode(raw);
+  } catch {
+    // ignore
+  }
+  return null;
+}
+
+function writeStoredDetachedZoomMode(mode: ZoomMode): void {
+  setUiPref('detached_popup_zoom_mode', mode);
+  try {
+    window.localStorage.setItem(DETACHED_ZOOM_MODE_KEY, String(mode));
   } catch {
     // ignore
   }
@@ -194,12 +248,27 @@ function writeLastPageForPopup(popupId: number, pageId: string): void {
   }
 }
 
-function formatStatDisplay(raw: string | null | undefined): string {
+function formatStatDisplay(raw: string | null | undefined, decimals: PopupDecimals = 1): string {
   if (!raw) return '--';
   // Real Hand2Note convention: NEVER waste popup cell width on trailing `%`!
   const trimmed = raw.trim().replace(/%$/, '');
   if (/^-?\d{4,}$/.test(trimmed)) {
     return fmtInt(Number(trimmed));
+  }
+  if (decimals === 0) {
+    const decMatch = trimmed.match(/^([+\-−])?(\d+\.\d+)$/);
+    if (decMatch) {
+      const signPrefix = decMatch[1] ?? '';
+      const num = Number(`${signPrefix === '−' ? '-' : signPrefix}${decMatch[2]}`);
+      if (Number.isFinite(num)) {
+        const rawRounded = num < 0 ? -Math.round(Math.abs(num)) : Math.round(num);
+        const rounded = Object.is(rawRounded, -0) ? 0 : rawRounded;
+        if (rounded === 0) return '0';
+        const absStr = Math.abs(rounded) >= 1000 ? fmtInt(Math.abs(rounded)) : String(Math.abs(rounded));
+        if (rounded < 0) return `−${absStr}`;
+        return signPrefix === '+' ? `+${absStr}` : absStr;
+      }
+    }
   }
   return trimmed;
 }
@@ -1325,6 +1394,7 @@ interface PopupSheetGridProps {
   etalon?: Record<string, EtalonCell> | null;
   evaluating?: boolean;
   showSamples: boolean;
+  popupDecimals: PopupDecimals;
   inspectedCellId: string | null;
   popupIdsSet: Set<number>;
   onActivateCell: (cell: PopupCellLayout, resolvedStatId: string | null, canInspect: boolean, hasAssignedPopup: boolean) => void;
@@ -1351,6 +1421,7 @@ const PopupSheetGrid = React.memo<PopupSheetGridProps>(
     etalon = null,
     evaluating = false,
     showSamples,
+    popupDecimals,
     inspectedCellId,
     popupIdsSet,
     onActivateCell,
@@ -1529,7 +1600,7 @@ const PopupSheetGrid = React.memo<PopupSheetGridProps>(
             >
               {statLike ? (
                 (() => {
-                  const formattedVal = ev ? formatStatDisplay(ev.display) : evaluating ? '…' : '--';
+                  const formattedVal = ev ? formatStatDisplay(ev.display, popupDecimals) : evaluating ? '…' : '--';
                   const isLongVal = formattedVal.length >= 7 && colSpan === 1;
                   return (
                     <span
@@ -1604,6 +1675,7 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
   bulochkaStatus,
   subjectLabel,
   onSendHandsToVychitka,
+  onOpenExport,
   onOpenStudySet,
   onCatalogChanged,
   onSizingChanged,
@@ -1655,13 +1727,20 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
   const evalSeqRef = useRef(0);
   const evaluatedPagesRef = useRef<Set<string>>(new Set());
 
-  const [zoomMode, setZoomModeState] = useState<ZoomMode>(() =>
-    detachedMode && initialZoom != null ? normalizeZoomMode(initialZoom) : readStoredZoomMode()
-  );
+  const [zoomMode, setZoomModeState] = useState<ZoomMode>(() => {
+    if (detachedMode) {
+      const savedDetached = readStoredDetachedZoomMode();
+      if (savedDetached !== null) return savedDetached;
+      if (initialZoom != null) return normalizeZoomMode(initialZoom);
+    }
+    return readStoredZoomMode();
+  });
   const setZoomMode = useCallback(
     (next: ZoomMode) => {
       setZoomModeState(next);
-      if (!detachedMode) {
+      if (detachedMode) {
+        writeStoredDetachedZoomMode(next);
+      } else {
         writeStoredZoomMode(next);
       }
     },
@@ -1697,17 +1776,35 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
       return false;
     }
   });
+  const [popupDecimals, setPopupDecimalsState] = useState<PopupDecimals>(() => readStoredPopupDecimals());
 
   useEffect(() => {
-    return subscribeUiPrefs(() => {
-      if (!detachedMode) {
+    const syncDecimals = () => setPopupDecimalsState(readStoredPopupDecimals());
+    const onStorage = (e: StorageEvent) => {
+      if (e.key === POPUP_DECIMALS_KEY || e.key === 'h2n5:pref:popup_decimals') {
+        syncDecimals();
+      }
+    };
+    const unsubPrefs = subscribeUiPrefs(() => {
+      if (detachedMode) {
+        const dz = readStoredDetachedZoomMode();
+        if (dz !== null) setZoomModeState(dz);
+      } else {
         setZoomModeState(readStoredZoomMode());
       }
       const wide = getUiPref<boolean | null>('popup_inspector_wide', null);
       if (typeof wide === 'boolean') setInspectorWide(wide);
       const samples = getUiPref<boolean | null>('popup_show_samples', null);
       if (typeof samples === 'boolean') setShowSamples(samples);
+      syncDecimals();
     });
+    window.addEventListener(POPUP_DECIMALS_EVENT, syncDecimals);
+    window.addEventListener('storage', onStorage);
+    return () => {
+      unsubPrefs();
+      window.removeEventListener(POPUP_DECIMALS_EVENT, syncDecimals);
+      window.removeEventListener('storage', onStorage);
+    };
   }, [detachedMode]);
 
   const [moreMenuOpen, setMoreMenuOpen] = useState(false);
@@ -2588,7 +2685,10 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
     [pageCanvas, frameOuterW, frameOuterH, zoomMode]
   );
 
+  const isEditing = Boolean(editorState);
+
   useLayoutEffect(() => {
+    if (isEditing) return;
     const scroller = canvasScrollRef.current;
     if (!scroller || !pageCanvas) return;
     let rafId = 0;
@@ -2635,11 +2735,12 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
       window.clearTimeout(settleTimer);
       sheetFrameRef.current?.classList.remove('is-resizing');
     };
-  }, [pageCanvas, applySheetScale]);
+  }, [pageCanvas, applySheetScale, isEditing]);
 
   // Intercept Ctrl+Wheel over the popup canvas and Ctrl +/-/0 on Popups view so zooming
   // scales ONLY the popup sheet and NEVER shrinks the whole WebView2 app / Hands Inspector!
   useEffect(() => {
+    if (isEditing) return;
     const scroller = canvasScrollRef.current;
     if (!scroller) return;
     const onWheel = (e: WheelEvent) => {
@@ -2649,7 +2750,7 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
     };
     scroller.addEventListener('wheel', onWheel, { passive: false });
     return () => scroller.removeEventListener('wheel', onWheel);
-  }, [stepPopupZoom, activePageId]);
+  }, [stepPopupZoom, activePageId, isEditing]);
 
   useEffect(() => {
     if (!visible || importOpen || statBuilderOpen || Boolean(editorState)) return;
@@ -2659,6 +2760,7 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
       if (target && (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA' || target.isContentEditable)) {
         return;
       }
+      if (document.querySelector('.pd-modal-backdrop')) return;
       if (e.key === '-' || e.key === '_') {
         e.preventDefault();
         stepPopupZoom(-0.05);
@@ -3493,6 +3595,29 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
                       <span>{tr('Показывать выборку (n)', 'Show sample size (n)')}</span>
                       {showSamples ? <Check size={13} style={{ color: 'var(--accent)' }} /> : null}
                     </button>
+                    <div className="pop-menu-item" style={{ cursor: 'default' }}>
+                      <span>{tr('Десятые в ячейках', 'Cell decimals')}</span>
+                      <div
+                        className="pd-seg sm"
+                        role="group"
+                        aria-label={tr('Десятые в ячейках', 'Cell decimals')}
+                      >
+                        {([0, 1] as const).map((dec) => (
+                          <button
+                            key={dec}
+                            type="button"
+                            data-testid={`popup-menu-decimals-${dec}`}
+                            aria-pressed={popupDecimals === dec}
+                            onClick={() => {
+                              setPopupDecimalsState(dec);
+                              writeStoredPopupDecimals(dec);
+                            }}
+                          >
+                            {dec}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
                     <button
                       type="button"
                       className="pop-menu-item"
@@ -3842,6 +3967,7 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
                                 etalon={etalonCells}
                                 evaluating={evaluating}
                                 showSamples={showSamples}
+                                popupDecimals={popupDecimals}
                                 inspectedCellId={inspected?.cellId ?? null}
                                 popupIdsSet={popupIdsSet}
                                 subject={subject}
@@ -3865,6 +3991,7 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
                           etalon={etalonCells}
                           evaluating={evaluating}
                           showSamples={showSamples}
+                          popupDecimals={popupDecimals}
                           inspectedCellId={inspected?.cellId ?? null}
                           popupIdsSet={popupIdsSet}
                           subject={subject}
@@ -3937,6 +4064,7 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
                 wide={inspectorWide}
                 onToggleWide={toggleInspectorWide}
                 onSendHandsToVychitka={onSendHandsToVychitka}
+                onOpenExport={onOpenExport}
                 onOpenStudySet={onOpenStudySet}
                 onNotify={onNotify}
                 onClose={() => setInspected(null)}
@@ -3968,7 +4096,7 @@ export const PopupsView: React.FC<PopupsViewProps> = ({
           <div className="pop-tooltip-title">{tooltip.title}</div>
           <div className="pop-tooltip-row">
             <span>{tr('Значение', 'Value')}</span>
-            <b>{formatStatDisplay(tooltip.ev.display)}</b>
+            <b>{formatStatDisplay(tooltip.ev.display, 1)}</b>
           </div>
           <div className="pop-tooltip-row">
             <span>{tr('Выборка (n)', 'Sample (n)')}</span>

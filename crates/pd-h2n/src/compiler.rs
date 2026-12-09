@@ -138,16 +138,16 @@ pub fn h2n_pos_mask_to_pd_mask(h2n_mask: u32) -> u16 {
         out |= pos_bit(Position::Lj);
     }
     if (h2n_mask & 64) != 0 {
-        // H2N MP (seat 7 from BB) -> Utg2 in 9-max canonical seat order (disjoint from EP!)
+        // H2N MP (seat 7 from BB) -> Utg2 (MP) in canonical cut-from-left order (disjoint from EP1/EP2!)
         out |= pos_bit(Position::Utg2);
     }
     if (h2n_mask & (128 | 256)) != 0 {
-        // H2N UTG2 / UTG1 (seat 8 from BB) -> Utg1 in 9-max canonical seat order
+        // H2N UTG2 / UTG1 (seat 8 from BB) -> Utg1 (EP2)
         out |= pos_bit(Position::Utg1);
     }
     if (h2n_mask & 512) != 0 {
-        // H2N UTG (seat 9 from BB) -> Utg
-        out |= pos_bit(Position::Utg);
+        // H2N UTG (seat 9+ from BB) -> Utg (EP1) and 10-max EP
+        out |= pos_bit(Position::Ep) | pos_bit(Position::Utg);
     }
     if (h2n_mask & 1024) != 0 {
         // H2N Straddle (bit 10) -> orthogonal straddle position bit
@@ -1454,6 +1454,8 @@ fn build_prior_combos(
     notes: &mut FilterCompileNotes,
 ) -> Vec<(Vec<LineStep>, Vec<Pred>)> {
     let mut prior_combos: Vec<(Vec<LineStep>, Vec<Pred>)> = vec![(Vec::new(), Vec::new())];
+    // Total combinations before the 64-branch cap (product of non-empty branches per street).
+    let mut total = 1usize;
     for ps in prior_streets {
         let Some(st) = h2n_street_to_pd(ps.street) else {
             continue;
@@ -1487,8 +1489,16 @@ fn build_prior_combos(
             }
         }
         if !next_combos.is_empty() {
+            let usable = ps.branches.iter().filter(|br| !br.actions.is_empty()).count();
+            total = total.saturating_mul(usable);
             prior_combos = next_combos;
         }
+    }
+    let dropped = total.saturating_sub(prior_combos.len());
+    if dropped > 0 {
+        notes
+            .warnings
+            .push(format!("prior_combos_capped:max=64,dropped={dropped}"));
     }
     prior_combos
 }
@@ -2715,4 +2725,41 @@ pub fn popup_eval_context_from_results(
     }
 
     ctx
+}
+
+#[cfg(test)]
+mod tests_v5078 {
+    use super::*;
+    use crate::schema::{ActionInFilter, ActionRow, H2nActionType, H2nStreet, StreetFilter};
+
+    #[test]
+    fn v5078_k22_prior_combos_capped_emits_warning_with_dropped_count() {
+        let mk_branch = |player_id: i32| ActionRow {
+            actions: vec![ActionInFilter {
+                action_type: H2nActionType::Call,
+                is_players_action: false,
+                player_id: Some(player_id),
+                ..Default::default()
+            }],
+        };
+        let pre = StreetFilter {
+            street: H2nStreet::Pre,
+            details: None,
+            branches: (1..=9).map(mk_branch).collect(),
+        };
+        let flop = StreetFilter {
+            street: H2nStreet::Flop,
+            details: None,
+            branches: (1..=9).map(mk_branch).collect(),
+        };
+        let mut slots = HashMap::new();
+        let mut notes = FilterCompileNotes::default();
+        let combos = build_prior_combos(&[&pre, &flop], &mut slots, &mut notes);
+        assert_eq!(combos.len(), 64);
+        assert!(
+            notes.warnings.iter().any(|w| w == "prior_combos_capped:max=64,dropped=17"),
+            "expected dropped=17 warning, got {:?}",
+            notes.warnings
+        );
+    }
 }

@@ -231,6 +231,7 @@ impl RoomParser for WinamaxParser {
         let mut current_street = Street::Preflop;
         let mut in_summary = false;
         let mut rake_units: Units = 0;
+        let mut splash_dropped_units: Units = 0;
         let mut total_pot_reported: Option<Units> = None;
 
         // Live tracking to compute per-street Uncalled bet (excluding PostDead & PostAnte)
@@ -294,8 +295,6 @@ impl RoomParser for WinamaxParser {
         let mut collected_list: Vec<(usize, u8, Units)> = Vec::new(); // (seat_idx, board_idx, amt)
         let mut summary_collects: Vec<(usize, Units)> = Vec::new();
         let mut seat_had_activity = vec![false; n];
-        // ESCAPE `Escape to Pot: total X` (room money added to the pot, not posted by any seat)
-        let mut escape_units: Units = 0;
         // Index in `events` of each seat's live `posts small blind` (to demote it to dead money
         // when the same seat also posts a big blind).
         let mut live_sb_event: Vec<Option<usize>> = vec![None; n];
@@ -306,6 +305,19 @@ impl RoomParser for WinamaxParser {
         for &raw_line in &lines[body_start..] {
             let line = raw_line.trim();
             if line.is_empty() {
+                continue;
+            }
+            if let Some(after_esc) = line
+                .strip_prefix("Escape to Pot:")
+                .or_else(|| line.strip_prefix("Escape to pot:"))
+            {
+                let rem = after_esc.trim();
+                let rem = rem.strip_prefix("total").unwrap_or(rem).trim();
+                if let Some(u) = parse_units(rem.split_whitespace().next().unwrap_or("")) {
+                    if u > 0 {
+                        splash_dropped_units += u;
+                    }
+                }
                 continue;
             }
             if line.starts_with("*** ") {
@@ -448,15 +460,6 @@ impl RoomParser for WinamaxParser {
                             }
                         }
                     }
-                }
-                continue;
-            }
-
-            // ESCAPE tables: `Escape to Pot: total 0.50€`
-            if let Some(rest) = line.strip_prefix("Escape to Pot:") {
-                let tok = rest.trim().trim_start_matches("total").trim();
-                if let Some(u) = parse_units(tok.split_whitespace().next().unwrap_or("")) {
-                    escape_units += u.max(0);
                 }
                 continue;
             }
@@ -715,7 +718,12 @@ impl RoomParser for WinamaxParser {
                 }
                 seats[idx].showed_hand = true;
                 seat_had_activity[idx] = true;
-                events.push(RawEvent::simple(sno, Street::Showdown, ActionKind::Show, 0));
+                let show_street = if !collected_list.is_empty() {
+                    Street::Showdown
+                } else {
+                    current_street
+                };
+                events.push(RawEvent::simple(sno, show_street, ActionKind::Show, 0));
             } else if clean.starts_with("mucks") {
                 flush_uncalled(
                     current_street,
@@ -730,7 +738,12 @@ impl RoomParser for WinamaxParser {
                 );
                 seats[idx].mucked_hand = true;
                 seat_had_activity[idx] = true;
-                events.push(RawEvent::simple(sno, Street::Showdown, ActionKind::Muck, 0));
+                let show_street = if !collected_list.is_empty() {
+                    Street::Showdown
+                } else {
+                    current_street
+                };
+                events.push(RawEvent::simple(sno, show_street, ActionKind::Muck, 0));
             } else if let Some(after) = clean.strip_prefix("collected ") {
                 if let Some(amt) = parse_units(after.split_whitespace().next().unwrap_or("")) {
                     seat_had_activity[idx] = true;
@@ -762,12 +775,12 @@ impl RoomParser for WinamaxParser {
         }
 
         // 1) Deduct any fake HU raise-over-allin excess that Winamax included in collected
-        // Room-added ESCAPE money is paid out inside `collected` exactly like player money.
-        let total_put: Units = put.iter().sum::<Units>() + escape_units;
+        // Room-added ESCAPE money (`splash_dropped_units`) is paid out inside `collected` like player money.
+        let total_put: Units = put.iter().sum::<Units>();
         let mut total_col: Units = collected_list.iter().map(|(_, _, a)| *a).sum();
         for idx in 0..n {
-            if normalized_excess[idx] > 0 && total_col > total_put - rake_units {
-                let mut rest = normalized_excess[idx].min(total_col - (total_put - rake_units));
+            if normalized_excess[idx] > 0 && total_col > total_put + splash_dropped_units - rake_units {
+                let mut rest = normalized_excess[idx].min(total_col - (total_put + splash_dropped_units - rake_units));
                 for c in collected_list.iter_mut().rev() {
                     if rest <= 0 {
                         break;
@@ -785,7 +798,7 @@ impl RoomParser for WinamaxParser {
         // 2) If Winamax included any per-street uncalled bet inside `collected`
         //    (total_col ≈ total_put - rake), subtract it from that seat's collected payout!
         if total_returned > 0 {
-            let expected_net_col = total_put - total_returned - rake_units;
+            let expected_net_col = total_put + splash_dropped_units - total_returned - rake_units;
             let mut over_col = total_col - expected_net_col;
             if over_col > 0 {
                 for idx in 0..n {
@@ -906,7 +919,7 @@ impl RoomParser for WinamaxParser {
             tournament_level,
             rake_units,
             splash_fee_units: 0,
-            splash_dropped_units: escape_units,
+            splash_dropped_units,
             jackpot_units: 0,
             cashout_fee_units: 0,
             total_pot_reported,

@@ -1028,6 +1028,7 @@ fn position_name(p: Position) -> &'static str {
         Position::Co => "CO",
         Position::Hj => "HJ",
         Position::Lj => "LJ",
+        Position::Ep => "EP",
         Position::Utg => "UTG",
         Position::Utg1 => "UTG1",
         Position::Utg2 => "UTG2",

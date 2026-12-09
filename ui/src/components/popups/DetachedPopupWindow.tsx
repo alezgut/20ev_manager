@@ -16,6 +16,8 @@ import type {
   BulochkaStatusDto,
   CohortDto,
   FilterSpec,
+  HandBookmarkDto,
+  HandBookmarkFolderDto,
   HandListPager,
   HandPreviewItemDto,
   OpenHandFn,
@@ -23,7 +25,9 @@ import type {
   SubjectSpec,
 } from '../../api/types';
 import { useI18n } from '../../i18n';
-import { cleanPath, fileBasename } from '../../utils/format';
+import { cleanPath, fileBasename, fmtInt } from '../../utils/format';
+import { initAppZoom } from '../../utils/appZoom';
+import { hydrateUiPrefsFromServer } from '../../utils/uiPrefs';
 import { ToastStack, type ToastMessage } from '../Modal';
 import { SubjectPickerModal, type ActiveSubjectInfo } from '../SubjectPickerModal';
 import { HandViewerModal } from '../hand/HandViewerModal';
@@ -33,6 +37,39 @@ const H2N_CONFIG_KEY = 'h2n5:config-path';
 
 function normalizeDbPath(p: string | null | undefined): string {
   return cleanPath(p).trim().replace(/[\\/]+$/, '').replace(/\//g, '\\').toLowerCase();
+}
+
+function hasUserFilterCriteria(f: FilterSpec | null): boolean {
+  if (!f) return false;
+  return Boolean(
+    (f.rooms && f.rooms.length > 0) ||
+    f.min_bb != null ||
+    f.max_bb != null ||
+    f.min_level != null ||
+    f.max_level != null ||
+    f.min_buyin_cents != null ||
+    f.max_buyin_cents != null ||
+    f.only_unknown_buyin ||
+    f.min_timestamp_utc != null ||
+    f.max_timestamp_utc != null ||
+    f.min_table_max != null ||
+    f.max_table_max != null ||
+    f.min_players != null ||
+    f.max_players != null ||
+    (f.positions && f.positions.length > 0) ||
+    (f.stack_filters && f.stack_filters.length > 0) ||
+    (f.allin_mode && f.allin_mode !== 'strict') ||
+    f.exclude_walks ||
+    f.only_with_hole_cards
+  );
+}
+
+function clearUserFilterCriteria(f: FilterSpec | null): FilterSpec | null {
+  if (!f) return null;
+  const next: FilterSpec = {};
+  if (f.game_types && f.game_types.length > 0) next.game_types = f.game_types;
+  if (f.game_formats && f.game_formats.length > 0) next.game_formats = f.game_formats;
+  return Object.keys(next).length > 0 ? next : null;
 }
 
 export async function detachPopupToWindow(opts: {
@@ -59,6 +96,7 @@ export async function detachPopupToWindow(opts: {
       filter_json: opts.filter ? JSON.stringify(opts.filter) : null,
       db_path: opts.dbPath ?? null,
       zoom: typeof opts.zoom === 'number' ? opts.zoom : null,
+      zoom_mode: opts.zoom === 'fit' || opts.zoom === 'fit-width' ? opts.zoom : null,
       title: `Bulochka-h5 · ${titleLabel}`,
     });
     if (!res.native) {
@@ -132,11 +170,15 @@ function parseInitialParams(): ParsedPopupParams {
   }
 
   let initialZoom: ZoomMode | null = null;
-  const zoomRaw = sp.get('zoom');
-  if (zoomRaw && zoomRaw.trim()) {
-    const z = Number(zoomRaw.trim());
-    if (Number.isFinite(z) && z >= 0.5 && z <= 1.4) {
-      initialZoom = Math.round(z * 100) / 100;
+  const zoomRaw = sp.get('zoom')?.trim();
+  if (zoomRaw) {
+    if (zoomRaw === 'fit' || zoomRaw === 'fit-width') {
+      initialZoom = zoomRaw;
+    } else {
+      const z = Number(zoomRaw);
+      if (Number.isFinite(z) && z >= 0.5 && z <= 1.4) {
+        initialZoom = Math.round(z * 100) / 100;
+      }
     }
   }
 
@@ -190,13 +232,16 @@ interface ViewerHandState {
   list: number[];
   previews?: HandPreviewItemDto[];
   targetPlayerId: number | null;
-  aliasId: number | null;
+  aliasId?: number | null;
   pager?: HandListPager | null;
 }
 
 export const DetachedPopupWindow: React.FC = () => {
   const { tr } = useI18n();
+  const trRef = useRef(tr);
+  trRef.current = tr;
   const initial = useMemo(() => parseInitialParams(), []);
+  useEffect(() => initAppZoom(), []);
   const [activePopupId, setActivePopupId] = useState<number | null>(initial.popupId);
   const [activePageId, setActivePageId] = useState<string | null>(initial.pageId);
   const [subjectInfo, setSubjectInfo] = useState<ActiveSubjectInfo>(() =>
@@ -209,6 +254,7 @@ export const DetachedPopupWindow: React.FC = () => {
   const [healthDbPath, setHealthDbPath] = useState<string | null>(initial.dbPath);
   const [healthHands, setHealthHands] = useState<number>(0);
   const [healthSig, setHealthSig] = useState<string>('0');
+  const [bootstrapDone, setBootstrapDone] = useState<boolean>(false);
   const [serverOffline, setServerOffline] = useState<boolean>(false);
 
   const [aliases, setAliases] = useState<AliasDto[]>([]);
@@ -316,12 +362,17 @@ export const DetachedPopupWindow: React.FC = () => {
       } else {
         sp.delete('subject_label');
       }
+      if (filter) {
+        sp.set('filter_json', JSON.stringify(filter));
+      } else {
+        sp.delete('filter_json');
+      }
       const nextUrl = `${window.location.pathname}?${sp.toString()}${window.location.hash}`;
       window.history.replaceState(null, '', nextUrl);
     } catch {
       // ignore URL update issues
     }
-  }, [activePopupId, activePageId, subjectInfo]);
+  }, [activePopupId, activePageId, subjectInfo, filter]);
 
   // Initial load + periodic server health check (detects DB switch in main window)
   useEffect(() => {
@@ -340,8 +391,9 @@ export const DetachedPopupWindow: React.FC = () => {
       }
     };
 
-    void pollHealth();
-    void refreshSubjects();
+    void Promise.allSettled([pollHealth(), refreshSubjects()]).finally(() => {
+      if (alive) setBootstrapDone(true);
+    });
     void refreshBulochka(false);
     void api
       .getStatsCatalog()
@@ -355,6 +407,7 @@ export const DetachedPopupWindow: React.FC = () => {
       .getSettings()
       .then((s) => {
         if (!alive) return;
+        hydrateUiPrefsFromServer(s.ui_prefs);
         if (s.h2n_config_dir) {
           setH2nConfigPathState(s.h2n_config_dir);
         }
@@ -402,7 +455,7 @@ export const DetachedPopupWindow: React.FC = () => {
         list: handList.length ? handList : [handUid],
         previews,
         targetPlayerId: overrideTargetPlayerId ?? null,
-        aliasId: overrideAliasId ?? null,
+        aliasId: overrideAliasId,
         pager: pager ?? null,
       });
     },
@@ -497,8 +550,245 @@ export const DetachedPopupWindow: React.FC = () => {
     [notify, tr]
   );
 
-  const dbKey = `${healthDbPath ?? 'none'}:${healthSig}`;
-  const dbIdentity = cleanPath(healthDbPath).trim() || 'none';
+  const dbKey = healthDbPath ? `${healthDbPath}:${healthSig}` : '';
+  const dbIdentity = cleanPath(healthDbPath).trim();
+  const [starredMap, setStarredMap] = useState<Map<number, HandBookmarkDto>>(() => new Map());
+  const [starredFolders, setStarredFolders] = useState<HandBookmarkFolderDto[]>([]);
+  const starredMapRef = useRef(starredMap);
+  starredMapRef.current = starredMap;
+  const starredFoldersRef = useRef(starredFolders);
+  starredFoldersRef.current = starredFolders;
+  const starredSeqRef = useRef(0);
+
+  const refreshStarredIds = useCallback(async () => {
+    const seq = ++starredSeqRef.current;
+    if (!healthDbPath) {
+      setStarredMap(new Map());
+      setStarredFolders([]);
+      return;
+    }
+    try {
+      const res = await api.listStarredHandIds();
+      if (starredSeqRef.current !== seq) return;
+      const m = new Map<number, HandBookmarkDto>();
+      for (const item of res.items) m.set(item.hand_uid, item);
+      setStarredMap(m);
+      setStarredFolders(res.folders ?? []);
+    } catch {
+      // ignore transient error
+    }
+  }, [healthDbPath]);
+
+  useEffect(() => {
+    starredSeqRef.current += 1;
+    setStarredMap(new Map());
+    setStarredFolders([]);
+    void refreshStarredIds();
+  }, [refreshStarredIds, dbIdentity]);
+
+  const handleToggleStar = useCallback(
+    async (handUid: number, targetPid?: number | null) => {
+      if (!healthDbPath) return;
+      const existing = starredMapRef.current.get(handUid);
+      if (existing) {
+        setStarredMap((prev) => {
+          const next = new Map(prev);
+          next.delete(handUid);
+          return next;
+        });
+        try {
+          const res = await api.deleteStarredHand(handUid);
+          void refreshStarredIds();
+          notify(
+            'info',
+            trRef.current(
+              `Раздача #${handUid} снята с избранного (осталось ${fmtInt(res.total_starred)})`,
+              `Removed hand #${handUid} from starred (${fmtInt(res.total_starred)} left)`
+            )
+          );
+        } catch (err: unknown) {
+          setStarredMap((prev) => {
+            const next = new Map(prev);
+            next.set(handUid, existing);
+            return next;
+          });
+          notify(
+            'bad',
+            err instanceof Error
+              ? err.message
+              : trRef.current('Не удалось снять отметку с раздачи', 'Failed to remove star')
+          );
+        }
+        return;
+      }
+      const now = Math.floor(Date.now() / 1000);
+      const optimistic: HandBookmarkDto = {
+        hand_uid: handUid,
+        target_player_id: targetPid ?? null,
+        note: '',
+        folder_id: null,
+        folder_name: null,
+        created_at: now,
+        updated_at: now,
+      };
+      setStarredMap((prev) => {
+        const next = new Map(prev);
+        next.set(handUid, optimistic);
+        return next;
+      });
+      try {
+        const res = await api.upsertStarredHand(handUid, {
+          target_player_id: targetPid ?? null,
+        });
+        setStarredMap((prev) => {
+          const next = new Map(prev);
+          next.set(handUid, res.bookmark);
+          return next;
+        });
+        void refreshStarredIds();
+        notify(
+          'good',
+          trRef.current(
+            `Раздача #${handUid} сохранена в ★ Избранные (${fmtInt(res.total_starred)})`,
+            `Saved hand #${handUid} to ★ Starred (${fmtInt(res.total_starred)})`
+          )
+        );
+      } catch (err: unknown) {
+        setStarredMap((prev) => {
+          const next = new Map(prev);
+          next.delete(handUid);
+          return next;
+        });
+        notify(
+          'bad',
+          err instanceof Error
+            ? err.message
+            : trRef.current('Не удалось сохранить раздачу в избранное', 'Failed to save starred hand')
+        );
+      }
+    },
+    [healthDbPath, notify, refreshStarredIds]
+  );
+
+  const handleUpdateStarNote = useCallback(
+    async (handUid: number, note: string) => {
+      if (!healthDbPath) return;
+      const existing = starredMapRef.current.get(handUid);
+      try {
+        const res = await api.upsertStarredHand(handUid, {
+          target_player_id: existing?.target_player_id ?? null,
+          note,
+        });
+        setStarredMap((prev) => {
+          const next = new Map(prev);
+          next.set(handUid, res.bookmark);
+          return next;
+        });
+        notify(
+          'good',
+          trRef.current(
+            `Заметка к раздаче #${handUid} сохранена`,
+            `Saved note for hand #${handUid}`
+          )
+        );
+      } catch (err: unknown) {
+        notify(
+          'bad',
+          err instanceof Error
+            ? err.message
+            : trRef.current('Не удалось сохранить заметку', 'Failed to save star note')
+        );
+      }
+    },
+    [healthDbPath, notify]
+  );
+
+  const handleAssignStarFolder = useCallback(
+    async (handUid: number, folderId: number | null) => {
+      if (!healthDbPath) return;
+      const existing = starredMapRef.current.get(handUid);
+      try {
+        const res = await api.upsertStarredHand(handUid, {
+          target_player_id: existing?.target_player_id ?? null,
+          folder_id: folderId,
+        });
+        setStarredMap((prev) => {
+          const next = new Map(prev);
+          next.set(handUid, res.bookmark);
+          return next;
+        });
+        void refreshStarredIds();
+        const folderLabel =
+          folderId == null
+            ? trRef.current('Без папки', 'Unfiled')
+            : res.bookmark.folder_name ??
+              starredFoldersRef.current.find((f) => f.folder_id === folderId)?.name ??
+              trRef.current('Папка', 'Folder');
+        notify(
+          'good',
+          trRef.current(
+            `Раздача #${handUid} → «${folderLabel}»`,
+            `Hand #${handUid} → "${folderLabel}"`
+          )
+        );
+      } catch (err: unknown) {
+        notify(
+          'bad',
+          err instanceof Error
+            ? err.message
+            : trRef.current('Не удалось сменить папку', 'Failed to assign folder')
+        );
+      }
+    },
+    [healthDbPath, notify, refreshStarredIds]
+  );
+
+  const handleCreateStarFolder = useCallback(
+    async (name: string, assignHandUid?: number | null): Promise<HandBookmarkFolderDto | null> => {
+      if (!healthDbPath) return null;
+      const trimmed = name.trim();
+      if (!trimmed) return null;
+      try {
+        const createdRes = await api.createStarredFolder(trimmed);
+        setStarredFolders(createdRes.folders);
+        if (assignHandUid != null) {
+          const existing = starredMapRef.current.get(assignHandUid);
+          const up = await api.upsertStarredHand(assignHandUid, {
+            target_player_id: existing?.target_player_id ?? null,
+            folder_id: createdRes.folder.folder_id,
+          });
+          setStarredMap((prev) => {
+            const next = new Map(prev);
+            next.set(assignHandUid, up.bookmark);
+            return next;
+          });
+        }
+        void refreshStarredIds();
+        notify(
+          'good',
+          assignHandUid != null
+            ? trRef.current(
+                `Создана папка «${createdRes.folder.name}» и добавлена #${assignHandUid}`,
+                `Created "${createdRes.folder.name}" & added #${assignHandUid}`
+              )
+            : trRef.current(
+                `Создана папка «${createdRes.folder.name}»`,
+                `Created folder "${createdRes.folder.name}"`
+              )
+        );
+        return createdRes.folder;
+      } catch (err: unknown) {
+        notify(
+          'bad',
+          err instanceof Error
+            ? err.message
+            : trRef.current('Не удалось создать папку', 'Failed to create folder')
+        );
+        return null;
+      }
+    },
+    [healthDbPath, notify, refreshStarredIds]
+  );
   const subjectLabelDisplay =
     subjectInfo.spec.kind === 'all' ? tr('Вся база', 'All Hands') : subjectInfo.label;
 
@@ -535,7 +825,7 @@ export const DetachedPopupWindow: React.FC = () => {
             </span>
           </button>
 
-          {filter ? (
+          {hasUserFilterCriteria(filter) ? (
             <span
               className="pd-badge gold"
               style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}
@@ -547,7 +837,7 @@ export const DetachedPopupWindow: React.FC = () => {
                 type="button"
                 className="pd-btn xs ghost icon-only"
                 style={{ width: 14, height: 14, padding: 0 }}
-                onClick={() => setFilter(null)}
+                onClick={() => setFilter((prev) => clearUserFilterCriteria(prev))}
                 aria-label={tr('Сбросить фильтр', 'Clear filter')}
                 title={tr('Сбросить фильтр', 'Clear filter')}
               >
@@ -609,8 +899,8 @@ export const DetachedPopupWindow: React.FC = () => {
           initialZoom={initial.initialZoom}
           activeDbPath={healthDbPath}
           evalDbPath={initial.dbPinned ? initial.dbPath : null}
-          dbLoaded
-          subjectReady
+          dbLoaded={bootstrapDone && Boolean(healthDbPath)}
+          subjectReady={bootstrapDone}
           dbKey={dbKey}
           subjectsRev={subjectsRev}
           totalHands={healthHands}
@@ -655,10 +945,22 @@ export const DetachedPopupWindow: React.FC = () => {
         handUid={viewerHand?.uid ?? null}
         targetPlayerId={viewerHand?.targetPlayerId ?? targetPlayerId}
         aliasId={
-          viewerHand?.aliasId ??
-          (subjectInfo.spec.kind === 'alias' ? subjectInfo.spec.alias_id : null)
+          viewerHand?.aliasId !== undefined
+            ? viewerHand.aliasId
+            : viewerHand?.targetPlayerId != null
+              ? null
+              : subjectInfo.spec.kind === 'alias'
+                ? subjectInfo.spec.alias_id
+                : null
         }
         activeDbPath={healthDbPath}
+        starredMap={starredMap}
+        starredFolders={starredFolders}
+        starredCount={starredMap.size}
+        onToggleStar={handleToggleStar}
+        onUpdateStarNote={handleUpdateStarNote}
+        onAssignStarFolder={handleAssignStarFolder}
+        onCreateStarFolder={handleCreateStarFolder}
         handList={viewerHand?.list ?? []}
         handPreviews={viewerHand?.previews}
         baseOffset={viewerHand?.pager?.baseOffset ?? 0}
@@ -672,7 +974,7 @@ export const DetachedPopupWindow: React.FC = () => {
         onBulochkaChanged={() => void refreshBulochka(true)}
         onNavigateHand={(uid) =>
           setViewerHand((prev) =>
-            prev ? { ...prev, uid } : { uid, list: [uid], targetPlayerId: null, aliasId: null }
+            prev ? { ...prev, uid } : { uid, list: [uid], targetPlayerId: null }
           )
         }
         onClose={() => {

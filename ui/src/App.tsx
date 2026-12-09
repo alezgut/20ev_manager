@@ -1,6 +1,7 @@
-import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import React, { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import {
   Database,
+  Download,
   Filter,
   FlaskConical,
   History,
@@ -21,6 +22,7 @@ import type {
   CohortDto,
   CompactJobStatus,
   DatabaseInfo,
+  ExportModalPreset,
   FilterSpec,
   GameFormat,
   GameType,
@@ -36,7 +38,9 @@ import type {
   UpdateStatusDto,
 } from './api/types';
 import { registerEscapeHandler } from './utils/escapeStack';
+import { initAppZoom } from './utils/appZoom';
 import { DateRangeControl } from './components/DateRangeControl';
+import { ExportHandsModal } from './components/hand/ExportHandsModal';
 import { HandViewerModal } from './components/hand/HandViewerModal';
 import { StarredHandsModal } from './components/hand/StarredHandsModal';
 import { ToastStack, type ToastMessage } from './components/Modal';
@@ -57,6 +61,8 @@ import { SessionsView } from './views/SessionsView';
 import { GtoView } from './views/GtoView';
 import {
   BUYIN_QUICK_PRESETS,
+  FORMAT_OPTIONS,
+  ROOM_OPTIONS,
   fileBasename,
   fmtInt,
   formatLabel,
@@ -67,6 +73,7 @@ import {
 } from './utils/format';
 import {
   type DateRangeSpec,
+  dateRangeEquals,
   EMPTY_DATE_RANGE,
   formatDateRangeBadge,
   getUiPref,
@@ -155,41 +162,12 @@ function writeSavedSubjectForDb(dbPath: string, info: ActiveSubjectInfo): void {
   }
 }
 
-const ROOM_OPTIONS: Array<{ id: Room; label: string }> = [
-  { id: '888poker', label: '888poker' },
-  { id: 'coinpoker', label: 'CoinPoker' },
-  { id: 'pokerstars', label: 'PokerStars' },
-  { id: 'ggpoker', label: 'GGPoker' },
-  { id: 'wpn', label: 'WPN' },
-  { id: 'winamax', label: 'Winamax' },
-  { id: 'ipoker', label: 'iPoker' },
-  { id: 'wpt', label: 'WPT Global' },
-  { id: 'chico', label: 'Chico' },
-  { id: 'clubgg', label: 'ClubGG' },
-  { id: 'suprema', label: 'Suprema' },
-  { id: 'clawpoker', label: 'ClawPoker' },
-];
-
 const GAME_OPTIONS: Array<{ id: GameType; label: string }> = [
   { id: 'nlh', label: "NL Hold'em" },
   { id: 'plo4', label: 'PLO4' },
   { id: 'plo5', label: 'PLO5' },
   { id: 'plo6', label: 'PLO6' },
   { id: 'short_deck', label: 'Short Deck' },
-];
-
-const FORMAT_OPTIONS: Array<{ id: GameFormat; label: string }> = [
-  { id: 'cash', label: 'Кэш' },
-  { id: 'mtt', label: 'MTT' },
-  { id: 'pko', label: 'PKO' },
-  { id: 'mystery_bounty', label: 'Mystery' },
-  { id: 'blast_spin', label: 'BLAST/Spin' },
-  { id: 'sng', label: 'SNG' },
-  { id: 'snap_zoom', label: 'Snap/Zoom' },
-  { id: 'allin_or_fold', label: 'AoF' },
-  { id: 'satellite', label: 'Сателлит' },
-  { id: 'flipout', label: 'Flipout' },
-  { id: 'battle_royale', label: 'Battle Royale' },
 ];
 
 export const App: React.FC = () => {
@@ -200,6 +178,7 @@ export const App: React.FC = () => {
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [graphOpen, setGraphOpen] = useState(false);
   const [starredModalOpen, setStarredModalOpen] = useState(false);
+  const [exportModalPreset, setExportModalPreset] = useState<ExportModalPreset | null>(null);
   const [starredMap, setStarredMap] = useState<Map<number, HandBookmarkDto>>(() => new Map());
   const [starredFolders, setStarredFolders] = useState<HandBookmarkFolderDto[]>([]);
   const [starredRev, setStarredRev] = useState(0);
@@ -304,11 +283,11 @@ export const App: React.FC = () => {
   trRef.current = tr;
 
   // Active subject (Player / Alias / Cohort / All) — defaults to last selected per DB or top-hands player (NEVER Pool!)
-  const [subjectInfo, setSubjectInfoState] = useState<ActiveSubjectInfo>({
+  const [subjectInfo, setSubjectInfoState] = useState<ActiveSubjectInfo>(() => ({
     spec: { kind: 'all' },
-    label: 'Вся база',
-    kindLabel: 'Пул',
-  });
+    label: tr('Вся база', 'All Hands'),
+    kindLabel: tr('Пул', 'Pool'),
+  }));
   const [subjectReady, setSubjectReady] = useState(false);
   const [aliases, setAliases] = useState<AliasDto[]>([]);
   const [cohorts, setCohorts] = useState<CohortDto[]>([]);
@@ -341,6 +320,8 @@ export const App: React.FC = () => {
   const [dateRange, setDateRangeState] = useState<DateRangeSpec>(() =>
     normalizeDateRangeSpec(getUiPref('global_date_range', EMPTY_DATE_RANGE))
   );
+  const dateRangeRef = useRef(dateRange);
+  dateRangeRef.current = dateRange;
   const [dateRangeStampMs, setDateRangeStampMs] = useState<number>(() => Date.now());
   const [allinMode, setAllinModeState] = useState<AllInMode>(() => {
     const saved = getUiPref<string>('global_allin_mode', 'strict');
@@ -368,21 +349,15 @@ export const App: React.FC = () => {
   useEffect(() => {
     return subscribeUiPrefs(() => {
       const srvDate = normalizeDateRangeSpec(getUiPref('global_date_range', EMPTY_DATE_RANGE));
-      setDateRangeState(srvDate);
-      setDateRangeStampMs(Date.now());
+      if (!dateRangeEquals(dateRangeRef.current, srvDate)) {
+        setDateRangeState(srvDate);
+        setDateRangeStampMs(Date.now());
+      }
       const srvAllin = getUiPref<string>('global_allin_mode', 'strict');
-      setAllinModeState(srvAllin === 'h2n_15bb' ? 'h2n_15bb' : 'strict');
+      const nextAllin = srvAllin === 'h2n_15bb' ? 'h2n_15bb' : 'strict';
+      setAllinModeState((prev) => (prev === nextAllin ? prev : nextAllin));
     });
   }, []);
-
-  useEffect(() => {
-    if (dateRange.mode !== 'rolling') return;
-    setDateRangeStampMs(Date.now());
-    const id = window.setInterval(() => {
-      setDateRangeStampMs(Date.now());
-    }, 60_000);
-    return () => window.clearInterval(id);
-  }, [dateRange.mode]);
 
   const filterPopoverRef = useRef<HTMLDivElement | null>(null);
 
@@ -401,6 +376,28 @@ export const App: React.FC = () => {
       unregEsc();
       window.removeEventListener('mousedown', onDown);
     };
+  }, [filtersOpen]);
+
+  useLayoutEffect(() => {
+    if (!filtersOpen) return;
+    const fit = () => {
+      const el = filterPopoverRef.current?.querySelector<HTMLElement>('.pd-filter-popover');
+      if (!el) return;
+      el.style.transform = '';
+      const rawRect = el.getBoundingClientRect();
+      const zoom = el.offsetWidth > 0 ? rawRect.width / el.offsetWidth : 1;
+      if (Math.abs(zoom - 1) > 0.01) el.style.setProperty('--pd-popover-zoom', String(zoom));
+      else el.style.removeProperty('--pd-popover-zoom');
+      const rect = el.getBoundingClientRect();
+      const vw = window.innerWidth;
+      let dx = 0;
+      if (rect.left < 0) dx = 8 - rect.left;
+      else if (rect.right > vw) dx = vw - 8 - rect.right;
+      if (dx !== 0) el.style.transform = `translateX(${dx / zoom}px)`;
+    };
+    fit();
+    window.addEventListener('resize', fit);
+    return () => window.removeEventListener('resize', fit);
   }, [filtersOpen]);
 
   // Global Hand Viewer Modal (with full clickable Hand List previews + live on-demand pagination!)
@@ -594,9 +591,8 @@ export const App: React.FC = () => {
         }
       } else if (cur.spec.kind === 'player') {
         const pid = cur.spec.player_id;
-        const bareName = cur.label.replace(/\s*\([^)]*\)\s*$/, '').trim();
-        if (bareName) {
-          const qRes = await api.listPlayers({ q: bareName, limit: 25, sort: 'hands' }).catch(() => ({ players: [], total: 0 }));
+        if (Number.isFinite(pid)) {
+          const qRes = await api.listPlayers({ player_id: pid, limit: 1 }).catch(() => ({ players: [], total: 0 }));
           if (refreshSubjectsSeqRef.current !== seq) return;
           const pl = qRes.players.find((p) => p.player_id === pid);
           if (pl) {
@@ -921,6 +917,8 @@ export const App: React.FC = () => {
     stopCompactPolling,
   ]);
 
+  useEffect(() => initAppZoom(), []);
+
   // Live progress poll while the backend is opening a large DB in the background
   const openingDbPathActive = Boolean(openingDb?.path);
   useEffect(() => {
@@ -1036,7 +1034,7 @@ export const App: React.FC = () => {
               const refreshed: ActiveSubjectInfo = {
                 spec: { kind: 'alias', alias_id: al.alias_id },
                 label: al.name,
-                kindLabel: 'Алиас',
+                kindLabel: trRef.current('Алиас', 'Alias'),
                 hands: al.total_hands,
               };
               setSubjectInfoState(refreshed);
@@ -1050,16 +1048,15 @@ export const App: React.FC = () => {
               setSubjectInfoState({
                 spec: { kind: 'cohort', cohort_id: co.cohort_id },
                 label: co.name,
-                kindLabel: 'Когорта',
+                kindLabel: trRef.current('Когорта', 'Cohort'),
               });
               return;
             }
           }
           if (savedSpec.kind === 'player') {
             const pid = savedSpec.player_id;
-            const bareName = saved.label.replace(/\s*\([^)]*\)\s*$/, '').trim();
-            const qRes = bareName
-              ? await api.listPlayers({ q: bareName, limit: 25, sort: 'hands' }).catch(() => ({ players: [], total: 0 }))
+            const qRes = Number.isFinite(pid)
+              ? await api.listPlayers({ player_id: pid, limit: 1 }).catch(() => ({ players: [], total: 0 }))
               : { players: [], total: 0 };
             if (cancelled) return;
             const pl = qRes.players.find((p) => p.player_id === pid);
@@ -1067,7 +1064,7 @@ export const App: React.FC = () => {
               const refreshed: ActiveSubjectInfo = {
                 spec: { kind: 'player', player_id: pl.player_id },
                 label: `${pl.name} (${roomLabel(pl.room)})`,
-                kindLabel: 'Игрок',
+                kindLabel: trRef.current('Игрок', 'Player'),
                 hands: pl.hands,
               };
               setSubjectInfoState(refreshed);
@@ -1083,7 +1080,7 @@ export const App: React.FC = () => {
           const topInfo: ActiveSubjectInfo = {
             spec: { kind: 'player', player_id: top.player_id },
             label: `${top.name} (${roomLabel(top.room)})`,
-            kindLabel: 'Игрок',
+            kindLabel: trRef.current('Игрок', 'Player'),
             hands: top.hands,
           };
           setSubjectInfoState(topInfo);
@@ -1091,8 +1088,8 @@ export const App: React.FC = () => {
         } else {
           setSubjectInfoState({
             spec: { kind: 'all' },
-            label: 'Вся база',
-            kindLabel: 'Пул',
+            label: trRef.current('Вся база', 'All Hands'),
+            kindLabel: trRef.current('Пул', 'Pool'),
           });
         }
       } finally {
@@ -1109,6 +1106,18 @@ export const App: React.FC = () => {
     () => databases.find((d) => d.is_active) ?? databases[0] ?? null,
     [databases]
   );
+
+  const prevDbSnapshotSigRef = useRef<string | null>(null);
+  useEffect(() => {
+    const sig = activeDb?.db_snapshot_sig ?? null;
+    if (sig == null) return;
+    if (prevDbSnapshotSigRef.current !== null && prevDbSnapshotSigRef.current !== sig) {
+      if (dateRangeRef.current.mode === 'rolling') {
+        setDateRangeStampMs(Date.now());
+      }
+    }
+    prevDbSnapshotSigRef.current = sig;
+  }, [activeDb?.db_snapshot_sig]);
 
   const dbGameTypes = useMemo(() => activeDb?.game_types ?? [], [activeDb]);
   const dbGameFormats = useMemo(() => activeDb?.game_formats ?? [], [activeDb]);
@@ -1721,9 +1730,12 @@ export const App: React.FC = () => {
     };
   }, [activeDbPath]);
 
-  // Only poll auto-import every 15s while auto-import is actually enabled
+  // Only poll auto-import every 15s while auto-import is actually enabled (paused on Database tab where AutoImportCard polls every 8s)
   useEffect(() => {
-    if (!activeDbPath || !autoImportEnabled) return;
+    if (!activeDbPath || !autoImportEnabled || nav === 'database') {
+      autoImportRevRef.current = null;
+      return;
+    }
     let cancelled = false;
     const poll = async () => {
       try {
@@ -1765,13 +1777,15 @@ export const App: React.FC = () => {
       cancelled = true;
       window.clearInterval(id);
     };
-  }, [activeDbPath, autoImportEnabled, refreshDatabases, refreshSubjects, notify, tr]);
+  }, [activeDbPath, autoImportEnabled, nav, refreshDatabases, refreshSubjects, notify, tr]);
 
-  const dbIdentity = activeDbPath ? normalizeDbKeyPath(activeDbPath) : 'none';
-  const dbKey = `${activeDbPath ?? 'none'}:${activeDb?.db_snapshot_sig ?? '0'}`;
+  const dbIdentity = activeDbPath ? normalizeDbKeyPath(activeDbPath) : '';
+  const dbKey = activeDbPath ? `${activeDbPath}:${activeDb?.db_snapshot_sig ?? '0'}` : '';
 
   // Persist Starred Hands per active `.pddb` in `meta.sqlite::hand_bookmarks` & folders
+  const starredSeqRef = useRef(0);
   const refreshStarredIds = useCallback(async () => {
+    const seq = ++starredSeqRef.current;
     if (!activeDbPath) {
       setStarredMap(new Map());
       setStarredFolders([]);
@@ -1779,6 +1793,7 @@ export const App: React.FC = () => {
     }
     try {
       const res = await api.listStarredHandIds();
+      if (starredSeqRef.current !== seq) return;
       const m = new Map<number, HandBookmarkDto>();
       for (const item of res.items) m.set(item.hand_uid, item);
       setStarredMap(m);
@@ -1789,6 +1804,7 @@ export const App: React.FC = () => {
   }, [activeDbPath]);
 
   useEffect(() => {
+    starredSeqRef.current += 1;
     setStarredMap(new Map());
     setStarredFolders([]);
     void refreshStarredIds();
@@ -2388,12 +2404,29 @@ export const App: React.FC = () => {
           <button
             type="button"
             className={`pd-btn sm ${graphOpen ? 'active' : ''}`}
+            disabled={!activeDbPath}
             onClick={() => setGraphOpen(true)}
             aria-label={tr('График результатов', 'Results graph')}
             title={tr('Открыть график результатов выбранного игрока (Net / All-in EV / SD / Non-SD)', 'Open player results graph (Net / All-in EV / SD / Non-SD)')}
           >
             <TrendingUp size={13} style={{ color: 'var(--hero)' }} />
             <span className="pd-topbar-btn-label">{tr('График', 'Graph')}</span>
+          </button>
+
+          <button
+            type="button"
+            className="pd-btn sm"
+            data-testid="topbar-export-btn"
+            disabled={!activeDbPath}
+            onClick={() => setExportModalPreset({ mode: 'db' })}
+            aria-label={tr('Экспорт раздач', 'Export hands')}
+            title={tr(
+              'Экспорт отфильтрованных раздач (.txt / .zip) для выбранного игрока или алиаса',
+              'Export filtered hand histories (.txt / .zip) for selected player or alias'
+            )}
+          >
+            <Download size={13} />
+            <span className="pd-topbar-btn-label">{tr('Экспорт', 'Export')}</span>
           </button>
 
           <div className="pd-popover-anchor" ref={filterPopoverRef}>
@@ -2832,6 +2865,7 @@ export const App: React.FC = () => {
               bulochkaStatus={bulochkaStatus}
               subjectLabel={subjectInfo.spec.kind === 'all' ? tr('Вся база', 'All Hands') : subjectInfo.label}
               onSendHandsToVychitka={(uids, spotLbl) => openVychitkaTab(uids, spotLbl)}
+              onOpenExport={setExportModalPreset}
               onOpenStudySet={openVychitkaStudySet}
               onCatalogChanged={() => {
                 void refreshCatalog();
@@ -2862,6 +2896,7 @@ export const App: React.FC = () => {
               subjectReady={subjectReady}
               hasActiveDb={Boolean(activeDbPath)}
               dbKey={dbKey}
+              dbIdentity={dbIdentity}
               totalHands={activeDb?.total_hands ?? 0}
               agentGuidePath={agentGuidePath}
               subjectsRev={subjectsRev}
@@ -2887,6 +2922,7 @@ export const App: React.FC = () => {
                 setPendingVychitkaMode(null);
               }}
               onSendHandsToVychitka={(uids, spotLbl) => openVychitkaTab(uids, spotLbl)}
+              onOpenExport={setExportModalPreset}
               onOpenStudySet={openVychitkaStudySet}
               onBulochkaChanged={() => void refreshBulochkaStatus(true)}
               onOpenSettings={() => setSettingsOpen(true)}
@@ -2994,9 +3030,10 @@ export const App: React.FC = () => {
         open={graphOpen}
         onClose={() => setGraphOpen(false)}
         dbKey={dbKey}
+        dbIdentity={dbIdentity}
         subjectsRev={subjectsRev}
         subject={subjectInfo.spec}
-        subjectLabel={subjectInfo.label}
+        subjectLabel={subjectInfo.spec.kind === 'all' ? tr('Вся база', 'All Hands') : subjectInfo.label}
         filter={activeFilter}
         isSpinScope={isSpinScope}
         onPickSubject={() => setSubjectPickerOpen(true)}
@@ -3047,6 +3084,7 @@ export const App: React.FC = () => {
         open={starredModalOpen}
         onClose={() => setStarredModalOpen(false)}
         dbKey={dbKey}
+        dbIdentity={dbIdentity}
         starredRev={starredRev}
         currentSubject={subjectInfo}
         bulochkaConnected={Boolean(bulochkaStatus?.connected)}
@@ -3069,14 +3107,37 @@ export const App: React.FC = () => {
         onNotify={notify}
       />
 
+      {/* Lean Filtered Hand Export Modal */}
+      <ExportHandsModal
+        open={exportModalPreset != null}
+        onClose={() => setExportModalPreset(null)}
+        preset={exportModalPreset}
+        subject={subjectInfo.spec}
+        subjectLabel={subjectInfo.spec.kind === 'all' ? tr('Вся база', 'All Hands') : subjectInfo.label}
+        initialDateRange={dateRange}
+        initialRoomFilter={roomFilter}
+        initialGameFilter={gameFilter}
+        initialFormatFilter={formatFilter === 'cash_6max' ? 'cash' : formatFilter}
+        initialBuyinMinUsd={buyinMinUsd}
+        initialBuyinMaxUsd={buyinMaxUsd}
+        initialOnlyUnknownBuyin={onlyUnknownBuyin}
+        mttFamilyFormats={mttFamilyFormats.map((gf) => gf.game_format as GameFormat)}
+        onNotify={notify}
+      />
+
       {/* Global Dual Hand Viewer Modal (Список раздач + Текст + Стол) */}
       <HandViewerModal
         handUid={viewerHand?.uid ?? null}
         activeDbPath={activeDbPath}
         targetPlayerId={viewerHand?.targetPlayerId ?? targetPlayerId}
         aliasId={
-          viewerHand?.aliasId ??
-          (subjectInfo.spec.kind === 'alias' ? subjectInfo.spec.alias_id : null)
+          viewerHand?.aliasId !== undefined
+            ? viewerHand.aliasId
+            : viewerHand?.targetPlayerId != null
+              ? null
+              : subjectInfo.spec.kind === 'alias'
+                ? subjectInfo.spec.alias_id
+                : null
         }
         handList={viewerHand?.list ?? []}
         handPreviews={viewerHand?.previews}

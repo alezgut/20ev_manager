@@ -30,8 +30,8 @@ use pd_server::importer::{
 };
 use pd_server::{start_server, start_server_with_config_path, ServerConfig};
 use pd_stats::{
-    compile_custom_stats_two_pass_with_groups, default_registry, query_stat_hands, DrilldownFilter,
-    HandSet, QueryFilter, StatEngine, StatRegistry, Subject,
+    canonical_table_position, compile_custom_stats_two_pass_with_groups, default_registry,
+    query_stat_hands, DrilldownFilter, HandSet, QueryFilter, StatEngine, StatRegistry, Subject,
 };
 use pd_storage::{
     default_global_config_path, Database, GlobalConfigStore, IngestOptions, PlayerSummaryQuery,
@@ -336,6 +336,7 @@ fn parse_room_opt(raw: Option<&str>) -> Result<Option<Room>> {
         "clubgg" => Room::ClubGG,
         "suprema" => Room::Suprema,
         "clawpoker" | "claw" => Room::ClawPoker,
+        "party" | "partypoker" | "bwin" => Room::PartyPoker,
         other => bail!("unknown room '{other}'"),
     };
     Ok(Some(r))
@@ -496,7 +497,7 @@ fn format_plain_hand(db: &Database, stored: &StoredHand) -> String {
             .player_name(p.player_id)
             .map(|(_, n)| n.to_string())
             .unwrap_or_else(|| format!("player_{}", p.player_id));
-        let pos = Position::from_u8(p.position).as_str();
+        let pos = Position::from_u8(canonical_table_position(h, p)).as_str();
         seat_labels.insert(p.seat_idx, format!("{pos} {name}"));
         let cards_str = if p.hole_len > 0 {
             let cs: Vec<String> = (0..(p.hole_len as usize).min(6))
@@ -1413,7 +1414,7 @@ async fn main() -> Result<()> {
                             "player_id": p.player_id,
                             "name": name,
                             "seat_no": p.seat_no,
-                            "position": Position::from_u8(p.position).as_str(),
+                            "position": Position::from_u8(canonical_table_position(h, p)).as_str(),
                             "net_bb": p.net_units as f64 / bb,
                             "ev_net_bb": p.ev_net_units as f64 / bb,
                         })
@@ -1494,6 +1495,10 @@ async fn main() -> Result<()> {
                 pd_parsers::tournament_meta::reclassify_raw_header_with_source,
             )?;
             let t_rep = db_h.backfill_tournament_hashes()?;
+            let stored_sums = db_h.list_tournament_summaries()?;
+            if !stored_sums.is_empty() {
+                let _ = db_h.apply_tournament_summaries_to_segments(&stored_sums)?;
+            }
             if json {
                 println!(
                     "{}",
@@ -1502,6 +1507,7 @@ async fn main() -> Result<()> {
                         "segments_scanned": h_rep.segments_scanned,
                         "segments_written": h_rep.segments_written,
                         "hands_updated": h_rep.hands_updated,
+                        "hands_not_reclassifiable": h_rep.hands_not_reclassifiable,
                         "tourney_segments_written": t_rep.segments_written,
                         "tourney_hands_tagged": t_rep.hands_tagged,
                     }))?
@@ -1515,6 +1521,12 @@ async fn main() -> Result<()> {
                     t_rep.segments_written,
                     t_rep.hands_tagged
                 );
+                if h_rep.hands_not_reclassifiable > 0 {
+                    println!(
+                        "Not reclassifiable: {} iPoker hand(s) (the stored raw text lacks the session header with the tournament code and buy-in); re-import them to refresh formats/buy-ins.",
+                        h_rep.hands_not_reclassifiable
+                    );
+                }
             }
             Ok(())
         }

@@ -213,6 +213,26 @@ pub fn parse_tz_offset_secs(tz: &str) -> Option<i64> {
     }
 }
 
+/// True when `"YYYY/MM/DD H:MM:SS"` (Eastern wall time) falls in the hour 01:xx that occurs twice
+/// on the day US daylight saving time ends.
+fn is_et_fallback_hour(et_time: &str) -> bool {
+    let mut parts = et_time.split_whitespace();
+    let (Some(d_part), Some(t_part)) = (parts.next(), parts.next()) else {
+        return false;
+    };
+    let mut di = d_part.split(|c| c == '/' || c == '-');
+    let (Some(Ok(y)), Some(Ok(m)), Some(Ok(d))) = (
+        di.next().map(str::parse::<i32>),
+        di.next().map(str::parse::<u32>),
+        di.next().map(str::parse::<u32>),
+    ) else {
+        return false;
+    };
+    t_part.split(':').next().and_then(|h| h.parse::<u32>().ok()) == Some(1)
+        && us_eastern_offset_secs(y, m, d, 1) == -4 * 3600
+        && us_eastern_offset_secs(y, m, d, 2) == -5 * 3600
+}
+
 /// Find the first `YYYY/MM/DD H:MM:SS [TZ]` occurrence inside a header line and convert to UTC epoch seconds.
 pub fn extract_header_timestamp(line: &str) -> i64 {
     let bytes = line.as_bytes();
@@ -237,16 +257,33 @@ pub fn extract_header_timestamp(line: &str) -> i64 {
             let tz = toks.next().filter(|tok| !tok.starts_with('['));
             // PokerStars writes a literal `CET` all year and adds the DST-aware Eastern time in
             // brackets (`... CET [... ET]`); prefer the bracketed ET over the fixed-offset label.
-            let bracket_ts = tz
-                .and_then(|_| {
-                    let (bd, bt, btz) = (toks.next()?, toks.next()?, toks.next()?);
-                    let bd = bd.strip_prefix('[')?;
-                    (btz.trim_end_matches(']') == "ET").then(|| format!("{bd} {bt}"))
-                })
-                .map_or(0, |et_time| parse_ymd_hms_tz(&et_time, Some("ET")));
+            let et_time = tz.and_then(|_| {
+                let (bd, bt, btz) = (toks.next()?, toks.next()?, toks.next()?);
+                let bd = bd.strip_prefix('[')?;
+                (btz.trim_end_matches(']') == "ET").then(|| format!("{bd} {bt}"))
+            });
+            let bracket_ts = et_time
+                .as_deref()
+                .map_or(0, |et| parse_ymd_hms_tz(et, Some("ET")));
             let date_time = format!("{d} {t}");
             let ts = if bracket_ts > 0 {
-                bracket_ts
+                // On US fall-back day 01:xx ET repeats (EDT then EST); match against labelled local time.
+                let label_ts = parse_ymd_hms_tz(&date_time, tz);
+                match et_time {
+                    Some(et)
+                        if label_ts > 0
+                            && tz.and_then(parse_tz_offset_secs).is_some()
+                            && is_et_fallback_hour(&et) =>
+                    {
+                        let (edt_ts, est_ts) = (bracket_ts, bracket_ts + 3600);
+                        if (label_ts - est_ts).abs() < (label_ts - edt_ts).abs() {
+                            est_ts
+                        } else {
+                            edt_ts
+                        }
+                    }
+                    _ => bracket_ts,
+                }
             } else {
                 parse_ymd_hms_tz(&date_time, tz)
             };
@@ -331,9 +368,14 @@ pub(crate) fn contains_plo_word(lower: &str) -> bool {
 /// Detect `GameType` from header text.
 pub fn detect_game_type(header: &str) -> GameType {
     let lower = header.to_ascii_lowercase();
-    if lower.contains("plo6") || lower.contains("6 card omaha") || lower.contains("6-card omaha") {
+    if lower.contains("plo6")
+        || lower.contains("plo 6")
+        || lower.contains("6 card omaha")
+        || lower.contains("6-card omaha")
+    {
         GameType::Plo6
     } else if lower.contains("plo5")
+        || lower.contains("plo 5")
         || lower.contains("5 card omaha")
         || lower.contains("5-card omaha")
     {
@@ -572,8 +614,53 @@ pub fn parse_stakes_parens(inside: &str) -> Option<(Units, Units, Units)> {
         main_part.trim()
     };
 
-    // First whitespace-delimited token should be "sb/bb" or "sb/bb/ante"
-    let ratio = blinds_part.split_whitespace().next()?;
+    // First whitespace-delimited token should be "sb/bb" or "sb/bb/ante";
+    // any trailing tokens must be valid currency/cap markers (rejects title tags like `(1/2 stack)`).
+    let mut parts_iter = blinds_part.split_whitespace();
+    let ratio = parts_iter.next()?;
+    for trailing in parts_iter {
+        let t = trailing.trim_matches(|c: char| matches!(c, ',' | '(' | ')' | '[' | ']' | ':'));
+        if t.is_empty() || t == "-" {
+            continue;
+        }
+        let tl = t.to_ascii_lowercase();
+        let is_cur_word = matches!(
+            tl.as_str(),
+            "usd"
+                | "eur"
+                | "gbp"
+                | "cad"
+                | "cny"
+                | "brl"
+                | "rub"
+                | "usdt"
+                | "sek"
+                | "czk"
+                | "aud"
+                | "chf"
+                | "pln"
+                | "dkk"
+                | "nok"
+                | "inr"
+                | "jpy"
+                | "krw"
+                | "play"
+                | "money"
+                | "chips"
+                | "cap"
+                | "real"
+                | "sc"
+                | "gc"
+        );
+        let has_cur_amt = (t.starts_with(['$', '€', '£', '¥', '₮', '₽'])
+            || tl.starts_with("us$")
+            || tl.starts_with("c$")
+            || tl.starts_with("r$"))
+            && parse_units(t).is_some();
+        if !is_cur_word && !has_cur_amt {
+            return None;
+        }
+    }
     let parts: Vec<&str> = ratio.split('/').collect();
     if parts.len() < 2 {
         return None;

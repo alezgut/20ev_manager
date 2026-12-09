@@ -58,6 +58,10 @@ pub struct FilterSpec {
     #[serde(default)]
     pub max_bb: Option<f64>,
     #[serde(default)]
+    pub min_level: Option<i16>,
+    #[serde(default)]
+    pub max_level: Option<i16>,
+    #[serde(default)]
     pub min_buyin_cents: Option<i32>,
     #[serde(default)]
     pub max_buyin_cents: Option<i32>,
@@ -105,6 +109,7 @@ pub fn parse_room(s: &str) -> ApiResult<Room> {
         "clubgg" => Ok(Room::ClubGG),
         "suprema" | "supremapoker" => Ok(Room::Suprema),
         "clawpoker" | "claw" => Ok(Room::ClawPoker),
+        "party" | "partypoker" | "partypoker.com" | "bwin" => Ok(Room::PartyPoker),
         "unknown" => Ok(Room::Unknown),
         other => Err(ApiError::bad_request(format!("unknown room '{other}'"))),
     }
@@ -114,6 +119,7 @@ pub fn h2n_room_id_to_room(h2n_room_id: i32) -> Room {
     match h2n_room_id {
         9 => Room::Winamax,
         10 => Room::PokerStars,
+        11 => Room::PartyPoker,
         13 => Room::IPoker,
         14 => Room::Poker888,
         15 | 62 => Room::Wpn,
@@ -224,11 +230,12 @@ pub fn parse_position(s: &str) -> ApiResult<Position> {
     match s.trim().to_ascii_uppercase().as_str() {
         "SB" => Ok(Position::Sb),
         "BB" => Ok(Position::Bb),
-        "UTG" | "EP" => Ok(Position::Utg),
-        "UTG+1" | "UTG1" | "EP1" => Ok(Position::Utg1),
-        "UTG+2" | "UTG2" | "EP2" => Ok(Position::Utg2),
-        "LJ" | "MP" => Ok(Position::Lj),
-        "HJ" | "MP1" => Ok(Position::Hj),
+        "EP" => Ok(Position::Ep),
+        "EP1" | "UTG" => Ok(Position::Utg),
+        "EP2" | "UTG+1" | "UTG1" => Ok(Position::Utg1),
+        "MP" | "UTG+2" | "UTG2" => Ok(Position::Utg2),
+        "LJ" => Ok(Position::Lj),
+        "HJ" | "MP1" | "MP2" => Ok(Position::Hj),
         "CO" => Ok(Position::Co),
         "BTN" | "BU" => Ok(Position::Btn),
         "UNK" | "UNKNOWN" => Ok(Position::Unknown),
@@ -423,6 +430,8 @@ pub fn build_query_filter(spec: Option<&FilterSpec>) -> ApiResult<QueryFilter> {
     }
     q.min_bb_units = f.min_bb.map(units_from_f64);
     q.max_bb_units = f.max_bb.map(units_from_f64);
+    q.min_tournament_level = f.min_level;
+    q.max_tournament_level = f.max_level;
     q.min_buyin_cents = f.min_buyin_cents;
     q.max_buyin_cents = f.max_buyin_cents;
     q.only_unknown_buyin = f.only_unknown_buyin;

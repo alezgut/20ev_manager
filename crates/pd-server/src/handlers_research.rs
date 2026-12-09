@@ -663,6 +663,39 @@ fn resolve_script_timeout_secs(timeout_secs: Option<u64>) -> u64 {
         .clamp(1, MAX_SCRIPT_TIMEOUT_SECS)
 }
 
+fn collect_new_runs_since(
+    db: &pd_storage::Database,
+    prev_max_id: i64,
+    norm_target_folder: Option<&str>,
+) -> ApiResult<Vec<ResearchRunSummaryDto>> {
+    const PAGE: usize = 50;
+    let mut out = Vec::new();
+    let mut offset = 0usize;
+    loop {
+        let latest = db.list_research_runs(None, PAGE, offset)?;
+        let page_len = latest.len();
+        let mut reached_old = false;
+        for mut r in latest {
+            if r.run_id > prev_max_id {
+                if let Some(fld) = norm_target_folder {
+                    if r.folder.is_empty() {
+                        let _ = db.set_research_run_folder(r.run_id, fld);
+                        r.folder = fld.to_string();
+                    }
+                }
+                out.push(to_summary(r));
+            } else {
+                reached_old = true;
+            }
+        }
+        if reached_old || page_len < PAGE {
+            break;
+        }
+        offset += PAGE;
+    }
+    Ok(out)
+}
+
 async fn execute_python_research_script(
     state: &Arc<AppState>,
     script_path: PathBuf,
@@ -756,20 +789,7 @@ async fn execute_python_research_script(
         let db = db_arc
             .read()
             .map_err(|_| ApiError::internal("db lock poisoned"))?;
-        let latest = db.list_research_runs(None, 50, 0)?;
-        let mut out = Vec::new();
-        for mut r in latest {
-            if r.run_id > prev_max_id {
-                if let Some(ref fld) = norm_target_folder {
-                    if r.folder.is_empty() {
-                        let _ = db.set_research_run_folder(r.run_id, fld);
-                        r.folder = fld.clone();
-                    }
-                }
-                out.push(to_summary(r));
-            }
-        }
-        Ok(out)
+        collect_new_runs_since(&db, prev_max_id, norm_target_folder.as_deref())
     })
     .await
     .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
@@ -1904,6 +1924,10 @@ pub struct PotsReportRequest {
     #[serde(default)]
     pub max_stack_bb: Option<f64>,
     #[serde(default)]
+    pub min_stage_x: Option<f64>,
+    #[serde(default)]
+    pub max_stage_x: Option<f64>,
+    #[serde(default)]
     pub stack_edges_bb: Option<Vec<f64>>,
     #[serde(default)]
     pub min_pot_bb: Option<f64>,
@@ -2001,6 +2025,8 @@ fn pots_report_cache_key(
             spec.stack_basis,
             spec.min_stack_bb,
             spec.max_stack_bb,
+            spec.min_stage_x,
+            spec.max_stage_x,
             spec.min_pot_bb,
             spec.max_pot_bb,
         ),
@@ -2034,8 +2060,11 @@ fn mtt_entries_cache_key(
     db_sig: &str,
     subject: &pd_stats::Subject,
     filter: &pd_stats::QueryFilter,
+    min_stage_x: Option<f64>,
+    max_stage_x: Option<f64>,
 ) -> String {
-    serde_json::to_string(&(db_path_str, db_sig, subject, filter)).unwrap_or_default()
+    serde_json::to_string(&(db_path_str, db_sig, subject, filter, min_stage_x, max_stage_x))
+        .unwrap_or_default()
 }
 
 pub async fn compute_pots_report(
@@ -2074,6 +2103,8 @@ pub async fn compute_pots_report(
             stack_basis: req.stack_basis,
             min_stack_bb: req.min_stack_bb,
             max_stack_bb: req.max_stack_bb,
+            min_stage_x: req.min_stage_x,
+            max_stage_x: req.max_stage_x,
             min_pot_bb: req.min_pot_bb,
             max_pot_bb: req.max_pot_bb,
             net_scope: req.net_scope,
@@ -2116,7 +2147,14 @@ pub async fn compute_pots_report(
             let db_sig = db.db_snapshot_sig();
             state_cl.update_cached_db_meta(&db_path, db.fast_live_hand_count(), Some(db_sig.clone()));
             let (subject, subject_label) = resolve_subject_global(&state_cl, &db, &req.subject)?;
-            let mtt_key = mtt_entries_cache_key(&db_path_str, &db_sig, &subject, &spec.filter);
+            let mtt_key = mtt_entries_cache_key(
+                &db_path_str,
+                &db_sig,
+                &subject,
+                &spec.filter,
+                spec.min_stage_x,
+                spec.max_stage_x,
+            );
             let cached_mtt = state_cl
                 .mtt_entries_cache
                 .lock()
@@ -2237,6 +2275,8 @@ pub async fn compute_pots_report(
                 "stack_basis": req.stack_basis,
                 "min_stack_bb": req.min_stack_bb,
                 "max_stack_bb": req.max_stack_bb,
+                "min_stage_x": req.min_stage_x,
+                "max_stage_x": req.max_stage_x,
                 "stack_edges_bb": report.stack_edges_bb,
                 "min_pot_bb": req.min_pot_bb,
                 "max_pot_bb": req.max_pot_bb,
@@ -2343,6 +2383,8 @@ fn build_pot_report_spec_for_hands(r: &PotsReportRequest) -> ApiResult<PotReport
         stack_basis: r.stack_basis,
         min_stack_bb: r.min_stack_bb,
         max_stack_bb: r.max_stack_bb,
+        min_stage_x: r.min_stage_x,
+        max_stage_x: r.max_stage_x,
         min_pot_bb: r.min_pot_bb,
         max_pot_bb: r.max_pot_bb,
         net_scope: r.net_scope,
@@ -2532,6 +2574,8 @@ pub struct PotsReportTournamentHandsRequest {
     pub room_id: u8,
     pub tournament_hash: String,
     #[serde(default)]
+    pub player_id: Option<u64>,
+    #[serde(default)]
     pub limit: Option<usize>,
 }
 
@@ -2561,9 +2605,30 @@ pub async fn query_pots_report_tournament_hands(
             .read()
             .map_err(|_| ApiError::internal("db lock poisoned"))?;
         let (subject, _label) = resolve_subject_global(&state_cl, &db, &req.subject)?;
+        let effective_subject = if let Some(pid) = req.player_id {
+            if pid == 0 {
+                return Err(ApiError::bad_request("invalid player_id"));
+            }
+            match subject {
+                pd_stats::Subject::Alias { name, members } => {
+                    let filtered: Vec<_> = members
+                        .into_iter()
+                        .filter(|m| m.player_id == pid)
+                        .collect();
+                    if filtered.is_empty() {
+                        pd_stats::Subject::player(pid)
+                    } else {
+                        pd_stats::Subject::alias(name, filtered)
+                    }
+                }
+                _ => pd_stats::Subject::player(pid),
+            }
+        } else {
+            subject
+        };
         Ok(pd_stats::collect_tournament_hands(
             &db,
-            &subject,
+            &effective_subject,
             req.room_id,
             th_u64,
             limit,
@@ -2591,5 +2656,24 @@ mod tests {
         assert_eq!(resolve_script_timeout_secs(Some(0)), 1);
         assert_eq!(resolve_script_timeout_secs(Some(900)), 900);
         assert_eq!(resolve_script_timeout_secs(Some(99_999)), 14_400);
+    }
+
+    #[test]
+    fn v5078_k31_collect_new_runs_pages_beyond_50_runs() {
+        let dir = std::env::temp_dir().join(format!("pd_v5078_k31_{}.pddb", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = pd_storage::Database::open_or_create(&dir).unwrap();
+        let base = db
+            .create_research_run("old", "script", "old.py", "", "{}", "{}")
+            .unwrap();
+        for i in 1..=65 {
+            db.create_research_run(&format!("run_{i}"), "script", "bulk.py", "", "{}", "{}")
+                .unwrap();
+        }
+        let got = super::collect_new_runs_since(&db, base.run_id, Some("BatchFolder")).unwrap();
+        assert_eq!(got.len(), 65, "all 65 newly created runs must be collected across pages");
+        assert!(got.iter().all(|r| r.folder == "BatchFolder"));
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

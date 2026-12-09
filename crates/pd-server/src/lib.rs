@@ -6,6 +6,7 @@ pub mod handlers_antifraud;
 pub mod handlers_auto_import;
 pub mod handlers_bulochka;
 pub mod handlers_db;
+pub mod handlers_export;
 pub mod handlers_hands;
 pub mod handlers_hud;
 pub mod handlers_etalon;
@@ -26,6 +27,12 @@ pub mod updater;
 
 #[cfg(test)]
 mod regress_starter_popup;
+#[cfg(test)]
+mod regress_v5078;
+#[cfg(test)]
+mod regress_v5079;
+#[cfg(test)]
+mod regress_v5080;
 
 pub use error::{ApiError, ApiResult};
 pub use state::{
@@ -434,6 +441,7 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         .route("/dialogs/pick-folder", post(handlers_db::dialog_pick_folder))
         .route("/dialogs/pick-files", post(handlers_db::dialog_pick_files))
         .route("/dialogs/save-file", post(handlers_db::dialog_save_file))
+        .route("/dialogs/reveal-path", post(handlers_export::dialog_reveal_path))
         // Portable Config Export / Import (`.pdpack.json`)
         .route("/config/export", post(handlers_db::export_config_pack))
         .route("/config/import", post(handlers_db::import_config_pack))
@@ -603,6 +611,26 @@ pub fn build_router(state: Arc<AppState>) -> Router {
             post(handlers_hands::export_starred_hands_raw),
         )
         .route(
+            "/hands/export/preview",
+            post(handlers_export::preview_hands_export),
+        )
+        .route(
+            "/hands/export/start",
+            post(handlers_export::start_hands_export),
+        )
+        .route(
+            "/hands/export/jobs/{job_id}",
+            get(handlers_export::get_hands_export_job),
+        )
+        .route(
+            "/hands/export/jobs/{job_id}/cancel",
+            post(handlers_export::cancel_hands_export_job),
+        )
+        .route(
+            "/hands/export/download",
+            post(handlers_export::download_hands_export),
+        )
+        .route(
             "/hands/{uid}/star",
             put(handlers_hands::upsert_starred_hand)
                 .delete(handlers_hands::delete_starred_hand),
@@ -768,6 +796,10 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         // Detached Floating Windows (native OS windows in pd-desktop: hands & popups)
         .route("/windows/hand", post(handlers_hands::open_hand_window))
         .route("/windows/popup", post(handlers_hands::open_popup_window))
+        .route(
+            "/windows/zoom",
+            get(handlers_hands::get_window_zoom).post(handlers_hands::set_window_zoom),
+        )
         .route(
             "/windows/{window_id}/pin",
             post(handlers_hands::pin_detached_window),
@@ -8909,6 +8941,7 @@ Total pot 125 | Rake 0";
         struct MockPopupHost {
             opened: Mutex<Vec<OpenHandWindowRequest>>,
             resized: Mutex<Vec<(u64, u32, u32, Option<String>, bool)>>,
+            main_zoom: Mutex<f64>,
         }
         impl DesktopWindowHost for MockPopupHost {
             fn open_hand_window(&self, req: OpenHandWindowRequest) -> Result<u64, String> {
@@ -8932,6 +8965,13 @@ Total pot 125 | Rake 0";
                     .push((window_id, width, height, mode, auto_fit));
                 Ok(())
             }
+            fn get_main_zoom(&self) -> f64 {
+                *self.main_zoom.lock().unwrap()
+            }
+            fn set_main_zoom(&self, zoom: f64) -> Result<f64, String> {
+                *self.main_zoom.lock().unwrap() = zoom;
+                Ok(zoom)
+            }
         }
 
         let tmp = TempDir::new("stage2_folders_popup");
@@ -8946,6 +8986,7 @@ Total pot 125 | Rake 0";
         let mock_host = Arc::new(MockPopupHost {
             opened: Mutex::new(Vec::new()),
             resized: Mutex::new(Vec::new()),
+            main_zoom: Mutex::new(1.0),
         });
         state.set_window_host(mock_host.clone());
 
@@ -13426,6 +13467,8 @@ Total pot $1.00 | Rake $0.00
             "VPIP_H2N",
             "LIMP_H2N",
             "RFI_EP",
+            "RFI_UTG",
+            "RFI_UTG+1",
             "RFI_UTG+2",
             "STEAL",
             "BET_FLOP",
@@ -13959,13 +14002,14 @@ Seat 3: VillBB (big blind) folded on the River
         assert_eq!(pages[1]["id"], "starter_postflop");
         let p0_cells = pages[0]["cells"].as_array().unwrap().clone();
         let p1_cells = pages[1]["cells"].as_array().unwrap().clone();
-        assert!(p0_cells.iter().any(|c| c["stat_id"] == "RFI_UTG+1"));
+        assert!(p0_cells.iter().any(|c| c["stat_id"] == "RFI_EP1"));
+        assert!(p0_cells.iter().any(|c| c["stat_id"] == "RFI_EP2"));
         assert!(p0_cells.iter().any(|c| c["stat_id"] == "RFI_MP"));
         assert!(p0_cells.iter().any(|c| c["stat_id"] == "RFI_HU"));
         assert!(p1_cells.iter().any(|c| c["stat_id"] == "CBET_FLOP"));
         assert!(p1_cells.iter().any(|c| c["stat_id"] == "PROBE_RIVER"));
         assert!(p1_cells.iter().any(|c| c["stat_id"] == "FLOAT_RIVER"));
-        for removed in ["DONK_TURN", "RFI_UTG+2", "RFI_EP", "STEAL"] {
+        for removed in ["DONK_TURN", "RFI_UTG", "RFI_UTG+1", "RFI_UTG+2", "RFI_EP", "STEAL"] {
             assert!(
                 !p0_cells.iter().any(|c| c["stat_id"] == removed)
                     && !p1_cells.iter().any(|c| c["stat_id"] == removed),
@@ -16025,5 +16069,924 @@ You finished in 1st place.
         assert_eq!(open_shove["actions"], 0);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn v5069_multiselect_slots_buckets_and_aqua_theme_persistence() {
+        let dir = TempDir::new("v5069_ms_aqua");
+        fs::create_dir_all(dir.0.join("src")).unwrap();
+        let db_path = dir.0.join("db.pddb");
+        let cfg_path = dir.0.join("config.sqlite");
+
+        // 3 PokerStars cash hands where Hero opens preflop, Villain calls, and Hero c-bets flop with:
+        // H1: Trash (Kh Qs on 2c 7d 9s), cbet 30 (30% of pot 100)
+        // H2: Top Pair Strong (As Kc on Ad 7h 2s), cbet 65 (65% of pot 100)
+        // H3: Set (7c 7d on 7h 2s Jc), cbet 120 (120% of pot 100)
+        let hh = "\
+PokerStars Hand #88100001:  Hold'em No Limit ($0.50/$1.00 USD) - 2026/12/01 10:00:00 UTC
+Table 'Multi1' 6-max Seat #1 is the button
+Seat 1: Hero ($100.00 in chips)
+Seat 2: Villain ($100.00 in chips)
+Hero: posts small blind $0.50
+Villain: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to Hero [Kh Qs]
+Hero: raises $1.50 to $2.00
+Villain: calls $1.00
+*** FLOP *** [2c 7d 9s]
+Villain: checks
+Hero: bets $1.20
+Villain: folds
+Uncalled bet ($1.20) returned to Hero
+Hero collected $4.00 from pot
+*** SUMMARY ***
+Total pot $4.00 | Rake $0
+
+PokerStars Hand #88100002:  Hold'em No Limit ($0.50/$1.00 USD) - 2026/12/02 10:00:00 UTC
+Table 'Multi2' 6-max Seat #1 is the button
+Seat 1: Hero ($100.00 in chips)
+Seat 2: Villain ($100.00 in chips)
+Hero: posts small blind $0.50
+Villain: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to Hero [As Kc]
+Hero: raises $1.50 to $2.00
+Villain: calls $1.00
+*** FLOP *** [Ad 7h 2s]
+Villain: checks
+Hero: bets $2.60
+Villain: folds
+Uncalled bet ($2.60) returned to Hero
+Hero collected $4.00 from pot
+*** SUMMARY ***
+Total pot $4.00 | Rake $0
+
+PokerStars Hand #88100003:  Hold'em No Limit ($0.50/$1.00 USD) - 2026/12/03 10:00:00 UTC
+Table 'Multi3' 6-max Seat #1 is the button
+Seat 1: Hero ($150.00 in chips)
+Seat 2: Villain ($150.00 in chips)
+Hero: posts small blind $0.50
+Villain: posts big blind $1.00
+*** HOLE CARDS ***
+Dealt to Hero [7c 7d]
+Hero: raises $1.50 to $2.00
+Villain: calls $1.00
+*** FLOP *** [7h 2s Jc]
+Villain: checks
+Hero: bets $4.80
+Villain: folds
+Uncalled bet ($4.80) returned to Hero
+Hero collected $4.00 from pot
+*** SUMMARY ***
+Total pot $4.00 | Rake $0
+";
+        fs::write(dir.0.join("src").join("cbet.txt"), hh).unwrap();
+
+        let (addr, _srv) = spawn_test_server(None, cfg_path).await;
+        assert_eq!(
+            http_request(
+                addr,
+                "POST",
+                "/api/databases",
+                Some(&serde_json::json!({
+                    "path": db_path,
+                    "create_if_missing": true,
+                    "activate": true
+                })),
+            )
+            .await
+            .status,
+            200
+        );
+        assert_eq!(
+            http_request(
+                addr,
+                "POST",
+                "/api/import",
+                Some(&serde_json::json!({ "path": dir.0.join("src").display().to_string() })),
+            )
+            .await
+            .status,
+            200
+        );
+
+        // 1. Aqua Splash theme roundtrip
+        let save_theme = http_request(
+            addr,
+            "POST",
+            "/api/settings",
+            Some(&serde_json::json!({ "ui_theme": "aqua" })),
+        )
+        .await;
+        assert_eq!(save_theme.status, 200);
+        assert_eq!(save_theme.json()["ui_theme"], "aqua");
+        let get_theme = http_request(addr, "GET", "/api/settings", None).await;
+        assert_eq!(get_theme.status, 200);
+        assert_eq!(get_theme.json()["ui_theme"], "aqua");
+
+        let players = http_request(addr, "GET", "/api/players?q=Hero", None).await;
+        let hero_pid = players.json()["players"][0]["player_id"].as_u64().unwrap();
+
+        // 2. Inspect CBET_FLOP -> discover exact populated hand_class_slots & bucket_indices
+        let base_resp = http_request(
+            addr,
+            "POST",
+            "/api/stats/inspect",
+            Some(&serde_json::json!({
+                "stat_id": "CBET_FLOP",
+                "subject": { "kind": "player", "player_id": hero_pid },
+                "hand_set": "action",
+                "sizing_basis": "amount_to_pot"
+            })),
+        )
+        .await;
+        assert_eq!(base_resp.status, 200);
+        let bj = base_resp.json();
+        let populated_slots: Vec<u64> = bj["postflop_diagram"]["classes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|c| c["count"].as_u64().unwrap_or(0) > 0)
+            .map(|c| c["slot"].as_u64().unwrap())
+            .collect();
+        assert_eq!(populated_slots.len(), 3, "expected 3 distinct postflop strength slots, got {populated_slots:?}");
+
+        let populated_buckets: Vec<u64> = bj["histograms"][0]["buckets"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|b| b["count"].as_u64().unwrap_or(0) > 0)
+            .map(|b| b["index"].as_u64().unwrap())
+            .collect();
+        assert_eq!(populated_buckets.len(), 3, "expected 3 distinct sizing buckets, got {populated_buckets:?}");
+
+        // Multi-slot selection returns union of 2 classes in newest-first order
+        let ms_slots = http_request(
+            addr,
+            "POST",
+            "/api/stats/inspect",
+            Some(&serde_json::json!({
+                "stat_id": "CBET_FLOP",
+                "subject": { "kind": "player", "player_id": hero_pid },
+                "hand_set": "action",
+                "sizing_basis": "amount_to_pot",
+                "hand_class_slots": [populated_slots[0], populated_slots[2]],
+                "hands_only": true
+            })),
+        )
+        .await;
+        assert_eq!(ms_slots.status, 200);
+        let slot_items = ms_slots.json()["hands"]["items"].as_array().unwrap().clone();
+        assert_eq!(slot_items.len(), 2);
+        assert!(slot_items[0]["timestamp_utc"].as_i64().unwrap() > slot_items[1]["timestamp_utc"].as_i64().unwrap());
+
+        // Multi-bucket selection returns union of 2 sizing buckets
+        let ms_buckets = http_request(
+            addr,
+            "POST",
+            "/api/stats/inspect",
+            Some(&serde_json::json!({
+                "stat_id": "CBET_FLOP",
+                "subject": { "kind": "player", "player_id": hero_pid },
+                "hand_set": "action",
+                "sizing_basis": "amount_to_pot",
+                "bucket_indices": [populated_buckets[0], populated_buckets[1]],
+                "hands_only": true
+            })),
+        )
+        .await;
+        assert_eq!(ms_buckets.status, 200);
+        let b_items = ms_buckets.json()["hands"]["items"].as_array().unwrap().clone();
+        assert_eq!(b_items.len(), 2);
+        assert!(b_items[0]["timestamp_utc"].as_i64().unwrap() > b_items[1]["timestamp_utc"].as_i64().unwrap());
+    }
+
+    #[tokio::test]
+    async fn window_zoom_endpoints_and_detached_popup_float_zoom() {
+        use std::sync::Mutex;
+
+        struct MockZoomHost {
+            main_zoom: Mutex<f64>,
+        }
+        impl DesktopWindowHost for MockZoomHost {
+            fn open_hand_window(&self, _req: OpenHandWindowRequest) -> Result<u64, String> {
+                Ok(99)
+            }
+            fn set_window_always_on_top(&self, _window_id: u64, _on_top: bool) -> Result<(), String> {
+                Ok(())
+            }
+            fn resize_window(
+                &self,
+                _window_id: u64,
+                _width: u32,
+                _height: u32,
+                _mode: Option<String>,
+                _auto_fit: bool,
+            ) -> Result<(), String> {
+                Ok(())
+            }
+            fn get_main_zoom(&self) -> f64 {
+                *self.main_zoom.lock().unwrap()
+            }
+            fn set_main_zoom(&self, zoom: f64) -> Result<f64, String> {
+                *self.main_zoom.lock().unwrap() = zoom;
+                Ok(zoom)
+            }
+        }
+
+        // 1. Standalone mode (no DesktopWindowHost): persists in ui_prefs_json
+        let tmp_standalone = TempDir::new("zoom_standalone");
+        let cfg1 = ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            initial_db: None,
+            ui_dist_dir: None,
+            ..Default::default()
+        };
+        let state1 = AppState::new_with_config_path(cfg1, tmp_standalone.0.join("cfg.sqlite")).unwrap();
+        let listener1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr1 = listener1.local_addr().unwrap();
+        let h1 = tokio::spawn(async move {
+            let _ = axum::serve(listener1, build_router(state1)).await;
+        });
+
+        let g0 = http_request(addr1, "GET", "/api/windows/zoom", None).await;
+        assert_eq!(g0.status, 200);
+        assert_eq!(g0.json()["native"], false);
+        assert_eq!(g0.json()["zoom"], 1.0);
+
+        let bad_z = http_request(
+            addr1,
+            "POST",
+            "/api/windows/zoom",
+            Some(&serde_json::json!({ "zoom": -1.0 })),
+        )
+        .await;
+        assert_eq!(bad_z.status, 400);
+
+        let s1 = http_request(
+            addr1,
+            "POST",
+            "/api/windows/zoom",
+            Some(&serde_json::json!({ "zoom": 0.854 })),
+        )
+        .await;
+        assert_eq!(s1.status, 200);
+        assert_eq!(s1.json()["native"], false);
+        assert_eq!(s1.json()["zoom"], 0.85);
+
+        let g1 = http_request(addr1, "GET", "/api/windows/zoom", None).await;
+        assert_eq!(g1.status, 200);
+        assert_eq!(g1.json()["zoom"], 0.85);
+
+        let settings = http_request(addr1, "GET", "/api/settings", None).await;
+        assert_eq!(settings.json()["ui_prefs"]["app_zoom"], 0.85);
+
+        let s_reset = http_request(
+            addr1,
+            "POST",
+            "/api/windows/zoom",
+            Some(&serde_json::json!({ "zoom": 1.0 })),
+        )
+        .await;
+        assert_eq!(s_reset.status, 200);
+        assert_eq!(s_reset.json()["zoom"], 1.0);
+        let settings_after = http_request(addr1, "GET", "/api/settings", None).await;
+        assert!(settings_after.json()["ui_prefs"]["app_zoom"].is_null());
+
+        // Float zoom & zoom_mode on POST /api/windows/popup
+        let pop_float = http_request(
+            addr1,
+            "POST",
+            "/api/windows/popup",
+            Some(&serde_json::json!({
+                "popup_id": 1,
+                "zoom": 0.85
+            })),
+        )
+        .await;
+        assert_eq!(pop_float.status, 200);
+        let qf = pop_float.json()["query"].as_str().unwrap().to_string();
+        assert!(qf.contains("&zoom=0.85"), "expected float zoom=0.85 in query: {qf}");
+
+        let pop_mode = http_request(
+            addr1,
+            "POST",
+            "/api/windows/popup",
+            Some(&serde_json::json!({
+                "popup_id": 1,
+                "zoom_mode": "fit-width"
+            })),
+        )
+        .await;
+        assert_eq!(pop_mode.status, 200);
+        let qm = pop_mode.json()["query"].as_str().unwrap().to_string();
+        assert!(qm.contains("&zoom=fit-width"), "expected zoom=fit-width in query: {qm}");
+
+        h1.abort();
+
+        // 2. Native DesktopWindowHost mock mode
+        let tmp_native = TempDir::new("zoom_native");
+        let cfg2 = ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            initial_db: None,
+            ui_dist_dir: None,
+            ..Default::default()
+        };
+        let state2 = AppState::new_with_config_path(cfg2, tmp_native.0.join("cfg.sqlite")).unwrap();
+        state2.set_window_host(Arc::new(MockZoomHost {
+            main_zoom: Mutex::new(1.15),
+        }));
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let h2 = tokio::spawn(async move {
+            let _ = axum::serve(listener2, build_router(state2)).await;
+        });
+
+        let gn = http_request(addr2, "GET", "/api/windows/zoom", None).await;
+        assert_eq!(gn.status, 200);
+        assert_eq!(gn.json()["native"], true);
+        assert_eq!(gn.json()["zoom"], 1.15);
+
+        let sn = http_request(
+            addr2,
+            "POST",
+            "/api/windows/zoom",
+            Some(&serde_json::json!({ "zoom": 5.0 })),
+        )
+        .await;
+        assert_eq!(sn.status, 200);
+        assert_eq!(sn.json()["native"], true);
+        assert_eq!(sn.json()["zoom"], 2.0);
+
+        let gn2 = http_request(addr2, "GET", "/api/windows/zoom", None).await;
+        assert_eq!(gn2.json()["zoom"], 2.0);
+
+        h2.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn v5077_server_audit_regressions() {
+        use pd_model::{ActionKind, Currency, GameFormat, GameType, Room, Street};
+        use pd_storage::Database;
+
+        let tmp = TempDir::new("pd_server_v5077_audit");
+        let db_path = tmp.0.join("audit.pddb");
+        let cfg_path = tmp.0.join("cfg.sqlite");
+
+        // 1. PersistedDbSummaryEntry preserves all 11 GameFormat variants across serialization
+        {
+            let all_formats = [
+                GameFormat::Cash,
+                GameFormat::Mtt,
+                GameFormat::Pko,
+                GameFormat::MysteryBounty,
+                GameFormat::BlastSpin,
+                GameFormat::Sng,
+                GameFormat::SnapZoom,
+                GameFormat::AllInOrFold,
+                GameFormat::Satellite,
+                GameFormat::Flipout,
+                GameFormat::BattleRoyale,
+            ];
+            let entry = handlers_db::PersistedDbSummaryEntry {
+                stamp: 123,
+                name: "audit".to_string(),
+                path: db_path.display().to_string(),
+                format_version: 2,
+                active_segments: 1,
+                total_hands: 11,
+                tombstoned_hands: 0,
+                total_events: 50,
+                total_player_hands: 33,
+                unique_players: 3,
+                uploads_count: 1,
+                tombstoned_uploads_count: 0,
+                quarantined_hands: 0,
+                card_overlays_live: 0,
+                min_timestamp_utc: Some(1000),
+                max_timestamp_utc: Some(2000),
+                disk_bytes: 4096,
+                bytes_per_hand: Some(372.0),
+                db_snapshot_sig: "1".to_string(),
+                game_types: vec![("nlh".to_string(), 11)],
+                game_formats: all_formats
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &f)| (dto::game_format_str(f).to_string(), (i + 1) as u64))
+                    .collect(),
+                summary_dirty: false,
+            };
+            let rt_dto = entry.to_dto();
+            for (i, &f) in all_formats.iter().enumerate() {
+                assert_eq!(rt_dto.game_formats[i].game_format, dto::game_format_str(f));
+            }
+        }
+
+        // 2. Build DB with 30 prefixed players (`PrefixHero00..29`), Splash/CashOut/Meta hand, and varied stacks/levels
+        let bb = 10_000;
+        let mut raw_hands: Vec<pd_model::CanonicalHand> = Vec::new();
+        {
+            let mut db = Database::open_or_create(&db_path).unwrap();
+            // Hand 1: MTT PKO $25 level 5, 15bb stack, CashOut + Splash fee + Street::Meta Show
+            let mut raw_meta = pd_model::RawParsedHand {
+                room: Room::GGPoker,
+                room_hand_id: "META_CASHOUT_1".into(),
+                tournament_id: Some("777001".into()),
+                table_name: "T_Meta".into(),
+                game_type: GameType::Nlh,
+                format: GameFormat::Pko,
+                currency: Currency::Chips,
+                table_max: 6,
+                button_seat: 1,
+                timestamp_utc: 1_750_000_000,
+                sb_units: 5_000,
+                bb_units: bb,
+                ante_units: 0,
+                straddle_units: 0,
+                buyin_cents: 2_500,
+                bounty_pool_cents: 0,
+                tournament_level: 5,
+                rake_units: 4_000,
+                splash_fee_units: 2_000,
+                splash_dropped_units: 0,
+                jackpot_units: 0,
+                cashout_fee_units: 0,
+                total_pot_reported: None,
+                is_rit: false,
+                is_two_boards: false,
+                is_bomb_pot: false,
+                buyin_currency: Currency::Usd,
+                buyin_known: true,
+                fixed_short_bb: false,
+                seats: vec![
+                    pd_model::RawSeat {
+                        seat_no: 1,
+                        player_name: "MetaHero".into(),
+                        starting_stack: 15 * bb,
+                        bounty: 0,
+                        hole_cards: pd_model::HoleCards::parse_tokens("As Ks"),
+                        is_hero: true,
+                        is_sitting_out: false,
+                        showed_hand: true,
+                        mucked_hand: false,
+                    },
+                    pd_model::RawSeat {
+                        seat_no: 2,
+                        player_name: "MetaVillain".into(),
+                        starting_stack: 15 * bb,
+                        bounty: 0,
+                        hole_cards: pd_model::HoleCards::parse_tokens("Qh Qd"),
+                        is_hero: false,
+                        is_sitting_out: false,
+                        showed_hand: true,
+                        mucked_hand: false,
+                    },
+                ],
+                events: vec![
+                    pd_model::RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, 5_000),
+                    pd_model::RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, 10_000),
+                    pd_model::RawEvent {
+                        actor_seat: 1,
+                        street: Street::Preflop,
+                        action: ActionKind::SplashDrop,
+                        amount: 0,
+                        is_raise_to: false,
+                        is_allin_marked: false,
+                        board_idx: 0,
+                        time_ms: 0,
+                        synthesized: true,
+                    },
+                    pd_model::RawEvent::simple(1, Street::Preflop, ActionKind::AllIn, 145_000),
+                    pd_model::RawEvent::simple(2, Street::Preflop, ActionKind::Call, 140_000),
+                    pd_model::RawEvent::simple(1, Street::Showdown, ActionKind::CashOut, 294_000),
+                ],
+                boards: {
+                    let mut bs = pd_model::BoardSet::EMPTY;
+                    bs.set_board(
+                        0,
+                        &[
+                            pd_model::Card::parse("2c").unwrap(),
+                            pd_model::Card::parse("5d").unwrap(),
+                            pd_model::Card::parse("9h").unwrap(),
+                            pd_model::Card::parse("Jc").unwrap(),
+                            pd_model::Card::parse("4s").unwrap(),
+                        ],
+                    );
+                    bs
+                },
+                raw_text: String::new(),
+            };
+            let _ = &mut raw_meta;
+            let mut ch1 = pd_model::canonicalize_and_verify(raw_meta, 1, 1).unwrap();
+            // Inject Street::Meta observer / chat note at start to test exporter resilience
+            ch1.events.insert(
+                0,
+                pd_model::EventV2Rec {
+                    actor_seat: 0xFF,
+                    street: Street::Meta as u8,
+                    action: ActionKind::Check as u8,
+                    action_num_on_street: 0,
+                    active_players_with_chips: 2,
+                    players_in_pot: 2,
+                    aggressor_seat: 0xFF,
+                    board_idx: 0,
+                    flags: 0,
+                    time_ms: 0,
+                    amount: 0,
+                    total_street_bet: 0,
+                    effective_amount: 0,
+                    pot_before: 0,
+                    street_initial_pot: 0,
+                    prev_bet_increment: 0,
+                    own_stack_before: 0,
+                    eff_stack_at_decision: 0,
+                    eff_stack_vpiped: 0,
+                    actor_invested_before: 0,
+                },
+            );
+            raw_hands.push(ch1);
+
+            // Hand 2: 60bb eff, $5 buyin, level 1, BTN
+            let mut raw2 = pd_model::RawParsedHand {
+                room: Room::GGPoker,
+                room_hand_id: "STACK_60BB".into(),
+                tournament_id: Some("777002".into()),
+                table_name: "T_Deep".into(),
+                game_type: GameType::Nlh,
+                format: GameFormat::Mtt,
+                currency: Currency::Chips,
+                table_max: 6,
+                button_seat: 1,
+                timestamp_utc: 1_750_001_000,
+                sb_units: 5_000,
+                bb_units: bb,
+                ante_units: 0,
+                straddle_units: 0,
+                buyin_cents: 500,
+                bounty_pool_cents: 0,
+                tournament_level: 1,
+                rake_units: 0,
+                splash_fee_units: 0,
+                splash_dropped_units: 0,
+                jackpot_units: 0,
+                cashout_fee_units: 0,
+                total_pot_reported: None,
+                is_rit: false,
+                is_two_boards: false,
+                is_bomb_pot: false,
+                buyin_currency: Currency::Usd,
+                buyin_known: true,
+                fixed_short_bb: false,
+                seats: vec![
+                    pd_model::RawSeat {
+                        seat_no: 1,
+                        player_name: "MetaHero".into(),
+                        starting_stack: 60 * bb,
+                        bounty: 0,
+                        hole_cards: pd_model::HoleCards::parse_tokens("Ac Qc"),
+                        is_hero: true,
+                        is_sitting_out: false,
+                        showed_hand: false,
+                        mucked_hand: false,
+                    },
+                    pd_model::RawSeat {
+                        seat_no: 2,
+                        player_name: "DeepSb".into(),
+                        starting_stack: 60 * bb,
+                        bounty: 0,
+                        hole_cards: pd_model::HoleCards::EMPTY,
+                        is_hero: false,
+                        is_sitting_out: false,
+                        showed_hand: false,
+                        mucked_hand: false,
+                    },
+                    pd_model::RawSeat {
+                        seat_no: 3,
+                        player_name: "DeepBb".into(),
+                        starting_stack: 60 * bb,
+                        bounty: 0,
+                        hole_cards: pd_model::HoleCards::EMPTY,
+                        is_hero: false,
+                        is_sitting_out: false,
+                        showed_hand: false,
+                        mucked_hand: false,
+                    },
+                ],
+                events: vec![
+                    pd_model::RawEvent::simple(2, Street::Preflop, ActionKind::PostSb, 5_000),
+                    pd_model::RawEvent::simple(3, Street::Preflop, ActionKind::PostBb, 10_000),
+                    pd_model::RawEvent {
+                        is_raise_to: true,
+                        ..pd_model::RawEvent::simple(1, Street::Preflop, ActionKind::Raise, 25_000)
+                    },
+                    pd_model::RawEvent::simple(2, Street::Preflop, ActionKind::Fold, 0),
+                    pd_model::RawEvent::simple(3, Street::Preflop, ActionKind::Fold, 0),
+                    pd_model::RawEvent::simple(1, Street::Preflop, ActionKind::UncalledReturn, 15_000),
+                    pd_model::RawEvent::simple(1, Street::Showdown, ActionKind::Collect, 25_000),
+                ],
+                boards: pd_model::BoardSet::EMPTY,
+                raw_text: String::new(),
+            };
+            let _ = &mut raw2;
+            let mut ch2 = pd_model::canonicalize_and_verify(raw2, 2, 1).unwrap();
+            ch2.events.insert(
+                0,
+                pd_model::EventV2Rec {
+                    actor_seat: 0xFF,
+                    street: Street::Meta as u8,
+                    action: ActionKind::Check as u8,
+                    action_num_on_street: 0,
+                    active_players_with_chips: 3,
+                    players_in_pot: 3,
+                    aggressor_seat: 0xFF,
+                    board_idx: 0,
+                    flags: 0,
+                    time_ms: 0,
+                    amount: 0,
+                    total_street_bet: 0,
+                    effective_amount: 0,
+                    pot_before: 0,
+                    street_initial_pot: 0,
+                    prev_bet_increment: 0,
+                    own_stack_before: 0,
+                    eff_stack_at_decision: 0,
+                    eff_stack_vpiped: 0,
+                    actor_invested_before: 0,
+                },
+            );
+            raw_hands.push(ch2);
+
+            // 30 prefixed players (PrefixHero00..29) so q="PrefixHero"&limit=25 would miss PrefixHero29!
+            let mut batch = Vec::new();
+            for i in 0..30usize {
+                let name = format!("PrefixHero{i:02}");
+                let mut r_p = pd_model::RawParsedHand {
+                    room: Room::PokerStars,
+                    room_hand_id: format!("PREF_{i}"),
+                    tournament_id: None,
+                    table_name: "T_Pref".into(),
+                    game_type: GameType::Nlh,
+                    format: GameFormat::Cash,
+                    currency: Currency::Usd,
+                    table_max: 2,
+                    button_seat: 1,
+                    timestamp_utc: 1_750_002_000 + i as i64,
+                    sb_units: 5_000,
+                    bb_units: bb,
+                    ante_units: 0,
+                    straddle_units: 0,
+                    buyin_cents: 0,
+                    bounty_pool_cents: 0,
+                    tournament_level: 0,
+                    rake_units: 0,
+                    splash_fee_units: 0,
+                    splash_dropped_units: 0,
+                    jackpot_units: 0,
+                    cashout_fee_units: 0,
+                    total_pot_reported: None,
+                    is_rit: false,
+                    is_two_boards: false,
+                    is_bomb_pot: false,
+                    buyin_currency: Currency::Usd,
+                    buyin_known: false,
+                    fixed_short_bb: false,
+                    seats: vec![
+                        pd_model::RawSeat {
+                            seat_no: 1,
+                            player_name: name,
+                            starting_stack: 100 * bb,
+                            bounty: 0,
+                            hole_cards: pd_model::HoleCards::parse_tokens("Ah Kd"),
+                            is_hero: true,
+                            is_sitting_out: false,
+                            showed_hand: false,
+                            mucked_hand: false,
+                        },
+                        pd_model::RawSeat {
+                            seat_no: 2,
+                            player_name: "StaticBot".into(),
+                            starting_stack: 100 * bb,
+                            bounty: 0,
+                            hole_cards: pd_model::HoleCards::EMPTY,
+                            is_hero: false,
+                            is_sitting_out: false,
+                            showed_hand: false,
+                            mucked_hand: false,
+                        },
+                    ],
+                    events: vec![
+                        pd_model::RawEvent::simple(1, Street::Preflop, ActionKind::PostSb, 5_000),
+                        pd_model::RawEvent::simple(2, Street::Preflop, ActionKind::PostBb, 10_000),
+                        pd_model::RawEvent::simple(1, Street::Preflop, ActionKind::Fold, 0),
+                        pd_model::RawEvent::simple(2, Street::Preflop, ActionKind::UncalledReturn, 5_000),
+                        pd_model::RawEvent::simple(2, Street::Showdown, ActionKind::Collect, 10_000),
+                    ],
+                    boards: pd_model::BoardSet::EMPTY,
+                    raw_text: String::new(),
+                };
+                let _ = &mut r_p;
+                batch.push(pd_model::canonicalize_and_verify(r_p, 10 + i as u64, 1).unwrap());
+            }
+            raw_hands.extend(batch);
+            db.ingest_hands("v5077_audit.txt", raw_hands, vec![]).unwrap();
+        }
+
+        let cfg = ServerConfig {
+            host: "127.0.0.1".into(),
+            port: 0,
+            initial_db: Some(db_path.clone()),
+            ui_dist_dir: None,
+            ..Default::default()
+        };
+        let state = AppState::new_with_config_path(cfg, cfg_path).unwrap();
+        let state_ref = state.clone();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = axum::serve(listener, build_router(state)).await;
+        });
+
+        let pl_meta = http_request(addr, "GET", "/api/players?q=MetaHero", None).await;
+        let meta_pid = pl_meta.json()["players"][0]["player_id"].as_u64().unwrap();
+
+        // 3. Direct GET /api/players?player_id=... for 30th prefixed player
+        let pl29_list = http_request(addr, "GET", "/api/players?q=PrefixHero29&limit=5", None).await;
+        let pid29 = pl29_list.json()["players"][0]["player_id"].as_u64().unwrap();
+        let direct = http_request(addr, "GET", &format!("/api/players?player_id={pid29}"), None).await;
+        assert_eq!(direct.status, 200);
+        assert_eq!(direct.json()["total"], 1);
+        assert_eq!(direct.json()["players"][0]["name"], "PrefixHero29");
+
+        // 4. player_graph (pool + single player) respects eff_stack_at_decision & min_tournament_level
+        let pg_single = http_request(
+            addr,
+            "POST",
+            "/api/players/graph",
+            Some(&serde_json::json!({
+                "subject": { "kind": "player", "player_id": meta_pid },
+                "filter": {
+                    "stack_filters": [{ "basis": "eff_stack_at_decision", "min_bb": 10.0, "max_bb": 20.0 }]
+                }
+            })),
+        )
+        .await;
+        assert_eq!(pg_single.status, 200);
+        assert_eq!(pg_single.json()["total_hands"], 1);
+
+        let pg_pool = http_request(
+            addr,
+            "POST",
+            "/api/players/graph",
+            Some(&serde_json::json!({
+                "subject": { "kind": "all" },
+                "filter": {
+                    "min_level": 5,
+                    "stack_filters": [{ "basis": "eff_stack_at_decision", "min_bb": 10.0, "max_bb": 20.0 }]
+                }
+            })),
+        )
+        .await;
+        assert_eq!(pg_pool.status, 200);
+        assert_eq!(pg_pool.json()["total_hands"], 1);
+
+        // 5. Synthesized PokerStars HH exporter (`Street::Meta`, `SplashDrop`, CashOut, Rake, Splash fee sign)
+        let exp = http_request(addr, "GET", "/api/hands/1", None).await;
+        assert_eq!(exp.status, 200);
+        let hh_text = exp.json()["export_hh"].as_str().unwrap().to_string();
+        let hc_pos = hh_text.find("*** HOLE CARDS ***").expect("hole cards header");
+        let sb_pos = hh_text.find("posts small blind").expect("sb post");
+        assert!(sb_pos < hc_pos, "SplashDrop/Meta must not emit HOLE CARDS before blinds:\n{hh_text}");
+        let pre_allin_pos = hh_text.find("is all-in").expect("preflop allin line");
+        assert!(
+            !hh_text[..pre_allin_pos].contains("*** FLOP ***"),
+            "Street::Meta must not prematurely emit FLOP:\n{hh_text}"
+        );
+        assert!(hh_text.contains("Board [2c 5d 9h Jc 4s]"), "Summary board missing:\n{hh_text}");
+        assert!(hh_text.contains("collected"), "CashOut must emit collected:\n{hh_text}");
+        assert!(
+            hh_text.contains("Total pot 30 | Rake 0.4"),
+            "Total pot (294k + 4k + 2k = 300k units = 30 chips) & Rake (4k units = 0.4 chips) must match:\n{hh_text}"
+        );
+        // Round-trip parse with pd_parsers::parse_hand_auto
+        let parsed_rt = pd_parsers::parse_hand_auto(&hh_text);
+        assert!(parsed_rt.is_ok(), "exported HH must parse cleanly: {:?}\n{hh_text}", parsed_rt.err());
+
+        // Also check Bulochka internal exporter (`format_hand_as_ps_tournament_utc_with_names`) on supported MTT hand #2 with Street::Meta
+        {
+            let (_p, db_arc) = state_ref.active_db().unwrap();
+            let db = db_arc.read().unwrap();
+            let stored = db.get_hand_by_uid(2).unwrap().unwrap();
+            let (_, _, bul_hh) = handlers_bulochka::format_hand_as_ps_tournament_utc_with_names(
+                &stored,
+                meta_pid,
+                |pid| db.player_name_owned(pid).map(|(_, n)| n),
+            )
+            .unwrap();
+            let b_hc = bul_hh.find("*** HOLE CARDS ***").unwrap();
+            let b_sb = bul_hh.find("posts small blind").unwrap();
+            assert!(b_sb < b_hc);
+            assert!(
+                bul_hh.contains("Total pot 2.5 | Rake 0"),
+                "Bulochka HH Total pot/Rake:\n{bul_hh}"
+            );
+            let b_parsed = pd_parsers::parse_hand_auto(&bul_hh);
+            assert!(b_parsed.is_ok(), "Bulochka HH must parse cleanly: {:?}\n{bul_hh}", b_parsed.err());
+        }
+
+        // 6. Vychitka preview applies buyin, position, and stack filters
+        let vy_all = http_request(
+            addr,
+            "POST",
+            "/api/bulochka/vychitka/preview",
+            Some(&serde_json::json!({
+                "subject": { "kind": "player", "player_id": meta_pid }
+            })),
+        )
+        .await;
+        assert_eq!(vy_all.json()["eligible_mtt_nlh"], 1);
+
+        let vy_matching = http_request(
+            addr,
+            "POST",
+            "/api/bulochka/vychitka/preview",
+            Some(&serde_json::json!({
+                "subject": { "kind": "player", "player_id": meta_pid },
+                "filter": {
+                    "min_buyin_cents": 400,
+                    "max_buyin_cents": 600,
+                    "positions": ["BTN"],
+                    "stack_filters": [{ "basis": "eff_stack_at_decision", "min_bb": 50.0, "max_bb": 70.0 }]
+                }
+            })),
+        )
+        .await;
+        assert_eq!(vy_matching.json()["eligible_mtt_nlh"], 1);
+
+        let vy_filtered = http_request(
+            addr,
+            "POST",
+            "/api/bulochka/vychitka/preview",
+            Some(&serde_json::json!({
+                "subject": { "kind": "player", "player_id": meta_pid },
+                "filter": {
+                    "min_buyin_cents": 2000,
+                    "stack_filters": [{ "basis": "eff_stack_at_decision", "min_bb": 10.0, "max_bb": 20.0 }]
+                }
+            })),
+        )
+        .await;
+        assert_eq!(vy_filtered.json()["eligible_mtt_nlh"], 0);
+
+        // 7. Dirty summary flag bypasses O(1) summaries
+        {
+            let (_p, db_arc) = state_ref.active_db().unwrap();
+            let mut db = db_arc.write().unwrap();
+            db.debug_force_summary_dirty_delta(meta_pid, 99_999).unwrap();
+            assert!(db.is_summary_dirty(), "summary_dirty flag must be set");
+        }
+
+        let sb = http_request(
+            addr,
+            "POST",
+            "/api/stats/by-player",
+            Some(&serde_json::json!({ "stat_ids": ["HANDS"], "min_hands": 1, "limit": 50 })),
+        )
+        .await;
+        assert_eq!(sb.status, 200);
+        let meta_row = sb.json()["players"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["player_id"].as_u64() == Some(meta_pid))
+            .cloned()
+            .unwrap();
+        assert_eq!(
+            meta_row["stats"]["HANDS"]["opps"], 2,
+            "dirty summary must bypass stale 99999 summary row in stats_by_player"
+        );
+
+        let hd = http_request(
+            addr,
+            "GET",
+            &format!("/api/hands/1?target_player_id={meta_pid}"),
+            None,
+        )
+        .await;
+        assert_eq!(hd.status, 200);
+        let hero_badge_hands = hd.json()["seats"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["player_id"].as_u64() == Some(meta_pid))
+            .and_then(|p| p["live_stats"]["hands"].as_u64())
+            .unwrap();
+        assert_eq!(
+            hero_badge_hands, 2,
+            "dirty summary must bypass stale 99999 summary row in quick_stats"
+        );
+
+        srv.abort();
     }
 }

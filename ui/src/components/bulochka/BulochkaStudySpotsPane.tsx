@@ -18,7 +18,7 @@ import type {
   SubjectSpec,
 } from '../../api/types';
 import { useI18n } from '../../i18n';
-import { fmtDateCompact, fmtInt, fmtSignedBb } from '../../utils/format';
+import { fmtDateCompact, fmtInt, fmtSignedBb, formatPositionLabel } from '../../utils/format';
 import { CardRow } from '../CardTile';
 import { Modal } from '../Modal';
 import { PdSelect } from '../PdSelect';
@@ -78,6 +78,7 @@ function isCleanMistakesHand(
 
 interface BulochkaStudySpotsPaneProps {
   dbKey: string;
+  dbIdentity?: string;
   subject: SubjectSpec;
   bulochkaStatus: BulochkaStatusDto | null;
   pendingStudySetId?: string | null;
@@ -89,6 +90,7 @@ interface BulochkaStudySpotsPaneProps {
 
 export const BulochkaStudySpotsPane: React.FC<BulochkaStudySpotsPaneProps> = ({
   dbKey,
+  dbIdentity,
   subject,
   bulochkaStatus,
   pendingStudySetId,
@@ -98,6 +100,7 @@ export const BulochkaStudySpotsPane: React.FC<BulochkaStudySpotsPaneProps> = ({
   onNotify,
 }) => {
   const { lang, tr } = useI18n();
+  const stableDb = dbIdentity ?? (dbKey ? dbKey.replace(/:[^:]*$/, '') : '');
   const [sets, setSets] = useState<BulochkaStudySetRecord[]>([]);
   const [folders, setFolders] = useState<string[]>([]);
   const [loadingSets, setLoadingSets] = useState(false);
@@ -166,7 +169,7 @@ export const BulochkaStudySpotsPane: React.FC<BulochkaStudySpotsPaneProps> = ({
       }
     },
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    [dbKey, refreshRev]
+    [stableDb, refreshRev]
   );
 
   useEffect(() => {
@@ -188,13 +191,16 @@ export const BulochkaStudySpotsPane: React.FC<BulochkaStudySpotsPaneProps> = ({
     return () => ac.abort();
   }, [loadSets]);
 
+  const detailSeqRef = useRef(0);
+
   const loadDetail = useCallback(
     async (setId: string, signal?: AbortSignal, silent = false) => {
       if (!setId) return;
+      const seq = ++detailSeqRef.current;
       if (!silent) setLoadingDetail(true);
       try {
         const res = await api.bulochkaStudySetDetail(setId, undefined, signal);
-        if (signal?.aborted) return;
+        if (signal?.aborted || detailSeqRef.current !== seq) return;
         setDetail(res);
         setSets((prev) => {
           if (setId === SINGLE_EVALS_ID) return prev;
@@ -205,9 +211,9 @@ export const BulochkaStudySpotsPane: React.FC<BulochkaStudySpotsPaneProps> = ({
           return copy;
         });
       } catch {
-        if (!signal?.aborted && !silent) setDetail(null);
+        if (!signal?.aborted && !silent && detailSeqRef.current === seq) setDetail(null);
       } finally {
-        if (!signal?.aborted && !silent) setLoadingDetail(false);
+        if (!signal?.aborted && !silent && detailSeqRef.current === seq) setLoadingDetail(false);
       }
     },
     []
@@ -224,7 +230,7 @@ export const BulochkaStudySpotsPane: React.FC<BulochkaStudySpotsPaneProps> = ({
     const ac = new AbortController();
     void loadDetail(selectedSetId, ac.signal, false);
     return () => ac.abort();
-  }, [selectedSetId, dbKey, loadDetail]);
+  }, [selectedSetId, loadDetail]);
 
   const detailActive = isStudyActiveStatus(detail?.set.status);
 
@@ -232,14 +238,19 @@ export const BulochkaStudySpotsPane: React.FC<BulochkaStudySpotsPaneProps> = ({
   useEffect(() => {
     if (!detailActive || !selectedSetId || selectedSetId === SINGLE_EVALS_ID) return;
     let cancelled = false;
+    let tickAc: AbortController | null = null;
     const tick = async () => {
-      await loadDetail(selectedSetId, undefined, true);
-      if (cancelled) return;
+      tickAc?.abort();
+      const ac = new AbortController();
+      tickAc = ac;
+      await loadDetail(selectedSetId, ac.signal, true);
+      if (cancelled || ac.signal.aborted) return;
       pollRef.current = window.setTimeout(() => void tick(), 1500);
     };
     pollRef.current = window.setTimeout(() => void tick(), 1500);
     return () => {
       cancelled = true;
+      tickAc?.abort();
       if (pollRef.current != null) window.clearTimeout(pollRef.current);
     };
   }, [detailActive, selectedSetId, loadDetail]);
@@ -955,7 +966,7 @@ export const BulochkaStudySpotsPane: React.FC<BulochkaStudySpotsPaneProps> = ({
                       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 6 }}>
                         <div style={{ display: 'inline-flex', alignItems: 'center', gap: 5, minWidth: 0, flexWrap: 'wrap' }}>
                           <CardRow cards={it.hole_cards} width={20} flat tight emptyPlaceholder />
-                          <span className="pd-badge" style={{ fontSize: 10 }}>{it.position || '—'}</span>
+                          <span className="pd-badge" style={{ fontSize: 10 }}>{formatPositionLabel(it.position) || '—'}</span>
                           {distinctHeroes.length > 1 && it.hero_name ? (
                             <span className="pd-badge" style={{ fontSize: 10 }}>{it.hero_name}</span>
                           ) : null}
@@ -1060,6 +1071,9 @@ export const BulochkaStudySpotsPane: React.FC<BulochkaStudySpotsPaneProps> = ({
                     onUnitModeChange={setUnitMode}
                     maskNames={maskNames}
                     onMaskNamesChange={setMaskNames}
+                    showTableMeta
+                    showHandActions
+                    onNotify={onNotify}
                   />
                 ) : (
                   <div className="pd-empty" style={{ margin: 'auto' }}>

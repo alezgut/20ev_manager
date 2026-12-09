@@ -643,9 +643,6 @@
 /* Structured 2-column Topics popover & History popover */
 .vy-topics-popover,
 .vy-history-popover {
-  position: absolute;
-  top: calc(100% + 6px);
-  z-index: 60;
   border-radius: var(--r-md);
   background: var(--surface-popover);
   border: 1px solid var(--line-3);
@@ -656,12 +653,10 @@
 }
 
 .vy-topics-popover {
-  left: 0;
   width: min(500px, calc(100vw - 28px));
 }
 
 .vy-history-popover {
-  right: 0;
   width: min(400px, calc(100vw - 28px));
 }
 
@@ -847,6 +842,12 @@
   opacity: 0.7;
 }
 
+.vy-fmt-tag {
+  padding: 1px 5px;
+  font-size: 9.5px;
+  line-height: 1.25;
+}
+
 .vy-detail-pane {
   display: grid;
   grid-template-columns: minmax(0, 1fr) minmax(300px, 370px);
@@ -907,6 +908,10 @@
   border: 1px solid var(--accent-border);
 }
 
+.hstrip-bul-badge.is-reviewed {
+  opacity: 0.68;
+}
+
 /* Settings Bulochka card */
 .bul-settings-balances {
   display: grid;
@@ -957,6 +962,11 @@
   .vy-detail-pane .tbl-stage {
     flex: none;
     min-height: 310px;
+  }
+  .vy-detail-pane .tbl-text-pane {
+    flex: none;
+    min-height: 320px;
+    max-height: 520px;
   }
   .vy-detail-pane .bul-panel {
     flex: none;
@@ -1484,6 +1494,11 @@
   .bul-study-main .tbl-stage {
     flex: none;
     min-height: 310px;
+  }
+  .bul-study-main .tbl-text-pane {
+    flex: none;
+    min-height: 320px;
+    max-height: 520px;
   }
   .bul-study-main .vy-detail-pane .bul-panel {
     flex: none;

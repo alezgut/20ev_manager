@@ -153,14 +153,32 @@ function cellPalette(theme: string, filled: boolean, h: number) {
     if (h >= 0.85) return { bg: '#0b2538', fg: '#031520', sub: 'rgba(3, 21, 32, 0.84)', shadow: undefined };
     return { bg: '#101a38', fg: '#f0f9ff', sub: '#cdefff', shadow: '0 1px 2px rgba(2, 6, 18, 0.85)' };
   }
+  if (theme === 'aqua') {
+    if (!filled) return { bg: '#111c20', fg: '#4d6f74', sub: '#416065', shadow: undefined };
+    if (h >= 0.85) return { bg: '#19323a', fg: '#071e22', sub: 'rgba(7, 30, 34, 0.84)', shadow: undefined };
+    return { bg: '#15252b', fg: '#eefafa', sub: '#cbeceb', shadow: '0 1px 2px rgba(4, 16, 18, 0.85)' };
+  }
   if (!filled) return { bg: '#15181c', fg: '#4c525b', sub: '#454b54', shadow: undefined };
   // A full bright fill reads better with dark text, as in the popup matrix.
   if (h >= 0.85) return { bg: '#241e15', fg: '#151007', sub: 'rgba(21, 16, 7, 0.82)', shadow: undefined };
   return { bg: '#1b1f25', fg: '#f6f2ea', sub: '#e8dec9', shadow: '0 1px 2px rgba(0, 0, 0, 0.9)' };
 }
 
-/** EV cell colours of the popup matrix: green for a won result, red for a lost one, alpha by size. */
+/** A mean result below this (bb) is shown as `0.0`, in the neutral colour. */
+const EV_ZERO_BB = 0.05;
+
+/**
+ * EV cell colours of the popup matrix: green for a won result, red for a lost one, alpha by size.
+ * A zero result (hands folded outside the blinds) is neutral, the popup's "no EV" cell: here half
+ * of the matrix can be such folds, and a green tint would read as a win.
+ */
 function evCellStyle(theme: string, mean: number, scale: number) {
+  if (Math.abs(mean) < EV_ZERO_BB) {
+    if (theme === 'light') return { bg: '#e5e2da', fg: '#565c66', sub: '#747a84' };
+    if (theme === 'neon') return { bg: '#111936', fg: '#8b9cc4', sub: '#63739c' };
+    if (theme === 'aqua') return { bg: '#162429', fg: '#9ab9bc', sub: '#67878b' };
+    return { bg: '#1b1f24', fg: '#9aa0a8', sub: '#767c85' };
+  }
   const norm = Math.min(1, Math.abs(mean) / scale);
   const alpha = 0.14 + norm * 0.74;
   if (theme === 'light') {
@@ -174,6 +192,12 @@ function evCellStyle(theme: string, mean: number, scale: number) {
     return alpha >= 0.58
       ? { bg, fg: '#041218', sub: 'rgba(4, 18, 24, 0.86)' }
       : { bg, fg: '#edf3ff', sub: 'rgba(237, 243, 255, 0.84)' };
+  }
+  if (theme === 'aqua') {
+    const bg = mean >= 0 ? `rgba(76, 224, 166, ${alpha.toFixed(2)})` : `rgba(242, 109, 125, ${alpha.toFixed(2)})`;
+    return alpha >= 0.6
+      ? { bg, fg: '#071e22', sub: 'rgba(7, 30, 34, 0.86)' }
+      : { bg, fg: '#eaf6f6', sub: 'rgba(234, 246, 246, 0.84)' };
   }
   const bg = mean >= 0 ? `rgba(47, 174, 122, ${alpha.toFixed(2)})` : `rgba(242, 119, 122, ${alpha.toFixed(2)})`;
   return alpha >= 0.64
@@ -205,7 +229,9 @@ function GtoMatrix({
   const kinds = node?.kinds ?? report?.kinds ?? [];
   const colors = nodeColors(kinds, node?.sizes ?? report?.gto_sizes ?? []);
   const foldIdx = kinds.indexOf('F');
-  // EV colour scale: the 90th percentile of |mean result| over played hands, as in the popup matrix.
+  // EV colour scale: the 90th percentile of |mean result| over played hands. The popup matrix
+  // scales to the largest cell; here one lucky all-in (+47 bb in a hand played once) would take
+  // all the colour and leave the rest of the matrix pale.
   const evScale = useMemo(() => {
     const vals = Object.values(report?.hands ?? {})
       .map((r) => {
@@ -276,7 +302,10 @@ function GtoMatrix({
         extraCls = '';
         if (pPresent) {
           const mean = row!.ev_bb / n;
-          sub = `${mean > 0 ? '+' : mean < 0 ? '−' : ''}${Math.abs(mean) >= 10 ? Math.abs(mean).toFixed(0) : Math.abs(mean).toFixed(1)}`;
+          sub =
+            Math.abs(mean) < EV_ZERO_BB
+              ? '0.0'
+              : `${mean > 0 ? '+' : '−'}${Math.abs(mean) >= 10 ? Math.abs(mean).toFixed(0) : Math.abs(mean).toFixed(1)}`;
           evCell = evCellStyle(theme, mean, evScale);
         }
         title = `${h} · ${pTitle}${pPresent ? ` · ${tr('средний результат', 'mean result')} ${(row!.ev_bb / n).toFixed(2)} bb (${tr('EV олл-инов', 'all-in EV')})` : ''}`;

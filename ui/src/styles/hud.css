@@ -278,8 +278,8 @@
   flex-direction: column;
   align-items: center;
   gap: 0.15em;
-  /* 0.85em × DYN_BASE_SCALE (1.35): the default, slightly enlarged size. */
-  font-size: 1.15em;
+  /* 0.85em × DYN_BASE_SCALE (1.35) × 0.75 (user: 25% smaller, 2026-12-09). */
+  font-size: 0.86em;
   /* Transform (offset + zoom) is set inline. Only the tables themselves are hit regions:
      the gaps between them stay click-through. */
   pointer-events: none;
@@ -290,7 +290,7 @@
 .hud-dyn .hud-dyn-panel { position: relative; pointer-events: auto; }
 .hud-dyn .hud-dyn-panel,
 .hud-dyn-free { cursor: grab; user-select: none; touch-action: none; }
-.hud-dyn-free { position: absolute; z-index: 5; font-size: 1.15em; pointer-events: auto; }
+.hud-dyn-free { position: absolute; z-index: 5; font-size: 0.86em; pointer-events: auto; }
 .hud-dyn-panel.is-pinned { z-index: 8; box-shadow: inset 0 0 0 1px #c9a24a; }
 .hud-dyn-panel.is-drag { cursor: grabbing; z-index: 10; }
 .hud-dyn-panel {
@@ -337,8 +337,8 @@
   flex-direction: column;
   align-items: center;
   gap: 2px;
-  /* 8.5px × DYN_BASE_SCALE (1.35). */
-  font-size: 11.5px;
+  /* 8.5px × DYN_BASE_SCALE (1.35) × 0.75 (25% smaller). */
+  font-size: 8.6px;
   opacity: 0.92;
   /* The stack itself is click-through; only its tables (.hud-dyn-rb) take the mouse. */
   pointer-events: none !important;
@@ -356,7 +356,7 @@
   touch-action: none;
   transition: transform 0.12s ease-out;
 }
-.hud-dyn-rfree { position: absolute; z-index: 1; font-size: 11.5px; opacity: 0.92; }
+.hud-dyn-rfree { position: absolute; z-index: 1; font-size: 8.6px; opacity: 0.92; }
 .hud-dyn-rb.is-pinned { z-index: 40; opacity: 1; box-shadow: 0 0 0 1px #c9a24a; }
 .hud-dyn-rb:hover { z-index: 50; opacity: 1; }
 .hud-dyn-rb.is-drag { cursor: grabbing; transition: none; z-index: 55; }

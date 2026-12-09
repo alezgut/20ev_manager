@@ -579,7 +579,6 @@ const CHART_SKIP_LABEL: Record<string, [string, string]> = {
   not_nlh: ['не NL холдем', "not NL hold'em"],
   limp_raise: ['лимп и рейз до героя', 'limp and raise before the hero'],
   format: ['спины, all-in-or-fold и флипауты', 'spins, all-in-or-fold and flipouts'],
-  format_switch: ['другой формат (переключатель «Формат»)', 'another format (the Format switch)'],
   cold_3bet: ['3-бет до героя', '3-bet before the hero'],
   open_shove: ['опен олл-ином до героя', 'open shove before the hero'],
   '3bet_shove': ['3-бет олл-ином', '3-bet shove'],
@@ -827,8 +826,12 @@ function ChartReportBody({ report, template, numLocale }: { report: GtoReport; t
   const shownHand = hoverHand ?? selHand;
   const rightMode: MatrixMode = matrixMode === 'gto' ? 'player' : matrixMode;
   const selColors = selReport ? chartColors(selReport.kinds, selNode?.chart ?? selReport.spot) : [];
-  const skippedTotal = Object.values(report.skipped).reduce((a, b) => a + b, 0);
+  // Hands of another format are the user's own choice (the Format switch), not "outside the template".
+  const switchedOff = report.skipped.format_switch ?? 0;
+  const handsInFormat = report.hands_scanned - switchedOff;
+  const skippedTotal = Object.values(report.skipped).reduce((a, b) => a + b, 0) - switchedOff;
   const reasons = [...Object.entries(report.skipped), ...Object.entries(report.off_reasons ?? {})]
+    .filter(([k]) => k !== 'format_switch')
     .sort((a, b) => b[1] - a[1])
     .map(([k, v]) => `${CHART_SKIP_LABEL[k] ? tr(CHART_SKIP_LABEL[k][0], CHART_SKIP_LABEL[k][1]) : k}: ${v.toLocaleString(numLocale)}`)
     .join('\n');
@@ -856,8 +859,8 @@ function ChartReportBody({ report, template, numLocale }: { report: GtoReport; t
           <b>{(report.decisions - report.off_template).toLocaleString(numLocale)}</b>
           <i>
             {tr(
-              `в ${report.hands_matched.toLocaleString(numLocale)} из ${report.hands_scanned.toLocaleString(numLocale)} раздач`,
-              `in ${report.hands_matched.toLocaleString(numLocale)} of ${report.hands_scanned.toLocaleString(numLocale)} hands`
+              `в ${report.hands_matched.toLocaleString(numLocale)} из ${handsInFormat.toLocaleString(numLocale)} раздач`,
+              `in ${report.hands_matched.toLocaleString(numLocale)} of ${handsInFormat.toLocaleString(numLocale)} hands`
             )}
           </i>
         </div>

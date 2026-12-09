@@ -4,6 +4,7 @@ import {
   api,
   type GtoChartSpot,
   type GtoChartStage,
+  type GtoChartFormats,
   type GtoChartVillain,
   type GtoNodeData,
   type GtoNodeReport,
@@ -577,6 +578,8 @@ const CHART_SKIP_LABEL: Record<string, [string, string]> = {
   positions: ['не удалось определить позиции', 'positions could not be determined'],
   not_nlh: ['не NL холдем', "not NL hold'em"],
   limp_raise: ['лимп и рейз до героя', 'limp and raise before the hero'],
+  format: ['спины, all-in-or-fold и флипауты', 'spins, all-in-or-fold and flipouts'],
+  format_switch: ['другой формат (переключатель «Формат»)', 'another format (the Format switch)'],
   cold_3bet: ['3-бет до героя', '3-bet before the hero'],
   open_shove: ['опен олл-ином до героя', 'open shove before the hero'],
   '3bet_shove': ['3-бет олл-ином', '3-bet shove'],
@@ -589,6 +592,12 @@ const CHART_STAGES: [GtoChartStage, string, string][] = [
   ['early', 'Ранняя', 'Early'],
   ['late', 'Поздняя', 'Late'],
   ['prebubble', 'Пребабл', 'Pre-bubble'],
+];
+
+const CHART_FORMATS: [GtoChartFormats, string, string][] = [
+  ['all', 'Все', 'All'],
+  ['mtt', 'МТТ', 'MTT'],
+  ['bounty', 'Баунти', 'Bounty'],
 ];
 
 const CHART_VILLAINS: [GtoChartVillain, string, string][] = [
@@ -646,12 +655,25 @@ function chartHandText(node: GtoNodeData | undefined, hand: string, tr: Tr): str
     .join(' · ');
 }
 
-function ChartSpotLabel({ spot, fallback, path, inline }: { spot?: GtoChartSpot; fallback: string; path?: string; inline?: boolean }) {
+/** `via`: the seat the chart is drawn for, when the row is another seat judged by that chart. */
+function ChartSpotLabel({
+  spot,
+  fallback,
+  path,
+  inline,
+  via,
+}: {
+  spot?: GtoChartSpot;
+  fallback: string;
+  path?: string;
+  inline?: boolean;
+  via?: string;
+}) {
   const { tr } = useI18n();
   if (!spot) return <span className="gto-spot-title">{fallback}</span>;
   const d = describeChartSpot(spot);
   const title = tr(d.title.ru, d.title.en);
-  const sub = tr(d.sub.ru, d.sub.en);
+  const sub = tr(d.sub.ru, d.sub.en) + (via ? tr(` · по чарту ${via}`, ` · by the ${via} chart`) : '');
   const tip = `${title}\n${sub}${path ? `\n${path}` : ''}`;
   if (inline) {
     return (
@@ -800,7 +822,8 @@ function ChartReportBody({ report, template, numLocale }: { report: GtoReport; t
   }, [selKey, rows]);
 
   const selReport = report.nodes.find((n) => n.key === selKey);
-  const selNode = selKey ? nodeByKey.get(selKey) : undefined;
+  // A row can be a seat judged by another seat's chart (`chart_key` names the template node).
+  const selNode = selReport ? nodeByKey.get(selReport.chart_key ?? selReport.key) : undefined;
   const shownHand = hoverHand ?? selHand;
   const rightMode: MatrixMode = matrixMode === 'gto' ? 'player' : matrixMode;
   const selColors = selReport ? chartColors(selReport.kinds, selNode?.chart ?? selReport.spot) : [];
@@ -909,7 +932,7 @@ function ChartReportBody({ report, template, numLocale }: { report: GtoReport; t
                 </thead>
                 <tbody>
                   {rows.map((n) => {
-                    const colors = chartColors(n.kinds, nodeByKey.get(n.key)?.chart ?? n.spot);
+                    const colors = chartColors(n.kinds, nodeByKey.get(n.chart_key ?? n.key)?.chart ?? n.spot);
                     const na = n.actions.length;
                     const chartTip = n.actions.map((_, i) => `${actionTxt(n, i)} ${pct(n.gto_mix[i], 1)}`).join(' · ');
                     const playerTip =
@@ -929,7 +952,12 @@ function ChartReportBody({ report, template, numLocale }: { report: GtoReport; t
                           <PosBadge pos={n.hero} />
                         </td>
                         <td className="gto-spot">
-                          <ChartSpotLabel spot={nodeByKey.get(n.key)?.chart ?? n.spot} fallback={n.name} path={`${n.path} / ${n.name}`} />
+                          <ChartSpotLabel
+                            spot={nodeByKey.get(n.chart_key ?? n.key)?.chart ?? n.spot}
+                            fallback={n.name}
+                            path={`${n.path} / ${n.name}`}
+                            via={n.chart_hero}
+                          />
                         </td>
                         <td className="num">{n.n}</td>
                         <td title={`${tr('Чарт', 'Chart')}: ${chartTip}\n${tr('Игрок', 'Player')}: ${playerTip}`}>
@@ -981,7 +1009,7 @@ function ChartReportBody({ report, template, numLocale }: { report: GtoReport; t
                   </thead>
                   <tbody>
                     {report.leaks.map((l) => {
-                      const nd = nodeByKey.get(l.key);
+                      const nd = nodeByKey.get(l.chart_key ?? l.key);
                       const nr = report.nodes.find((x) => x.key === l.key);
                       const pi = nd ? nd.actions.indexOf(l.played) : -1;
                       return (
@@ -994,7 +1022,12 @@ function ChartReportBody({ report, template, numLocale }: { report: GtoReport; t
                             <PosBadge pos={nr?.hero ?? l.spot.split(' / ')[0]} />
                           </td>
                           <td className="gto-spot">
-                            <ChartSpotLabel spot={nd?.chart ?? nr?.spot} fallback={l.spot} path={nr ? `${nr.path} / ${nr.name}` : undefined} />
+                            <ChartSpotLabel
+                              spot={nd?.chart ?? nr?.spot}
+                              fallback={l.spot}
+                              path={nr ? `${nr.path} / ${nr.name}` : undefined}
+                              via={nr?.chart_hero}
+                            />
                           </td>
                           <td>
                             <span className="gto-hand">
@@ -1024,7 +1057,13 @@ function ChartReportBody({ report, template, numLocale }: { report: GtoReport; t
               <div className="ins-sec-head gto-detail-head">
                 <span className="ins-sec-title gto-detail-title">
                   <PosBadge pos={selReport.hero} />
-                  <ChartSpotLabel spot={selNode?.chart ?? selReport.spot} fallback={selReport.name} path={`${selReport.path} / ${selReport.name}`} inline />
+                  <ChartSpotLabel
+                    spot={selNode?.chart ?? selReport.spot}
+                    fallback={selReport.name}
+                    path={`${selReport.path} / ${selReport.name}`}
+                    via={selReport.chart_hero}
+                    inline
+                  />
                   <span className="dim" style={{ fontWeight: 500 }}>
                     · {selReport.n} {tr('решений', 'decisions')}
                     {(selReport.off_chart ?? 0) > 0
@@ -1195,6 +1234,7 @@ export function GtoView({ visible, dbLoaded, dbKey, subject, subjectLabel, filte
   // Chart templates: stage and villain type of the report; charts the last import could not read.
   const [chartStage, setChartStage] = useState<GtoChartStage>('early');
   const [chartVillain, setChartVillain] = useState<GtoChartVillain>('reg');
+  const [chartFormats, setChartFormats] = useState<GtoChartFormats>('all');
   const [importNote, setImportNote] = useState<string[] | null>(null);
 
   const loadTemplates = useCallback(async () => {
@@ -1247,7 +1287,7 @@ export function GtoView({ visible, dbLoaded, dbKey, subject, subjectLabel, filte
         subject,
         filter,
         ac.signal,
-        isChartTpl ? { stage: chartStage, villain: chartVillain } : undefined
+        isChartTpl ? { stage: chartStage, villain: chartVillain, formats: chartFormats } : undefined
       );
       if (!ac.signal.aborted) setReport(r);
     } catch (e) {
@@ -1256,7 +1296,7 @@ export function GtoView({ visible, dbLoaded, dbKey, subject, subjectLabel, filte
       if (!ac.signal.aborted) setLoading(false);
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [dbLoaded, activeId, subjectKey, filterKey, dbKey, isChartTpl, chartStage, chartVillain]);
+  }, [dbLoaded, activeId, subjectKey, filterKey, dbKey, isChartTpl, chartStage, chartVillain, chartFormats]);
 
   useEffect(() => {
     if (visible) void runReport();
@@ -1408,6 +1448,34 @@ export function GtoView({ visible, dbLoaded, dbKey, subject, subjectLabel, filte
                   {tr(ru, en)}
                 </button>
               ))}
+            </span>
+          </span>
+        ) : null}
+        {isChartTpl && template?.kind === 'chart' ? (
+          <span className="gto-chart-param">
+            {tr('Формат:', 'Format:')}
+            <span className="pd-seg" role="group" aria-label={tr('Формат турниров', 'Tournament format')}>
+              {CHART_FORMATS.map(([k, ru, en]) => {
+                const fn = report?.template_kind === 'chart' ? report.formats_n : undefined;
+                const cnt = fn ? (k === 'all' ? Object.values(fn).reduce((a, b) => a + b, 0) : (fn[k] ?? 0)) : null;
+                const what =
+                  k === 'all'
+                    ? tr('Все форматы, кроме спинов', 'Every format but spins')
+                    : k === 'mtt'
+                      ? tr('Обычные турниры', 'Regular tournaments')
+                      : tr('PKO и mystery bounty', 'PKO and mystery bounty');
+                return (
+                  <button
+                    key={k}
+                    type="button"
+                    aria-pressed={chartFormats === k}
+                    onClick={() => setChartFormats(k)}
+                    title={cnt != null ? `${what} · ${cnt.toLocaleString(numLocale)} ${tr('раздач', 'hands')}` : what}
+                  >
+                    {tr(ru, en)}
+                  </button>
+                );
+              })}
             </span>
           </span>
         ) : null}

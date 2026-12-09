@@ -713,6 +713,13 @@ pub struct NodeReport {
     /// `off_chart / judged`, %.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub off_chart_pct: Option<f64>,
+    /// Chart templates: key of the template node (the row `key` can be `node key@seat`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chart_key: Option<String>,
+    /// Chart templates: the seat the chart is drawn for, when the row is another seat that has
+    /// no chart of its own (`hero` LJ judged by the MP chart).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chart_hero: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -728,6 +735,9 @@ pub struct LeakRow {
     /// Chart templates: how many of the `n` decisions were not by the chart.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub off_chart: Option<u32>,
+    /// Chart templates: key of the template node (`key` is the report row).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chart_key: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -776,6 +786,11 @@ pub struct GtoReport {
     pub stage: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub villain: Option<String>,
+    /// Chart templates: the format switch (`all`, `mtt`, `bounty`) and hands by format class.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub formats: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub formats_n: Option<BTreeMap<String, u64>>,
 }
 
 /// `open` (first in), `vs_open` (one raise before the hero, hero not in yet), `vs_3bet` (hero
@@ -861,6 +876,7 @@ fn build_report(t: &GtoTemplate, agg: ScanAgg, subject_label: String, t0: Instan
                     gto_freq,
                     ev_loss: ha.ev_loss,
                     off_chart: None,
+                    chart_key: None,
                 });
             }
             hands.insert(h, HandRow { cnt: ha.cnt, ev_loss: ha.ev_loss, ev_bb: ha.ev_bb, off_chart: None });
@@ -886,6 +902,8 @@ fn build_report(t: &GtoTemplate, agg: ScanAgg, subject_label: String, t0: Instan
             judged: None,
             off_chart: None,
             off_chart_pct: None,
+            chart_key: None,
+            chart_hero: None,
         });
     }
     nodes.sort_by(|a, b| b.n.cmp(&a.n).then_with(|| a.key.cmp(&b.key)));
@@ -930,6 +948,8 @@ fn build_report(t: &GtoTemplate, agg: ScanAgg, subject_label: String, t0: Instan
         off_reasons: None,
         stage: None,
         villain: None,
+        formats: None,
+        formats_n: None,
     }
 }
 
@@ -1365,6 +1385,9 @@ pub struct ReportRequest {
     /// Chart templates: villain type (`reg` default, `fish`); ignored for GTO.
     #[serde(default)]
     pub villain: Option<String>,
+    /// Chart templates: tournament formats (`all` default, `mtt`, `bounty`); ignored for GTO.
+    #[serde(default)]
+    pub formats: Option<String>,
 }
 
 pub async fn gto_report(
@@ -1377,7 +1400,10 @@ pub async fn gto_report(
             .ok_or_else(|| ApiError::bad_request("сначала загрузите шаблон (.fbrange2)"))?,
     };
     let chart_params = (t.kind == KIND_CHART)
-        .then(|| crate::chart_preflop::ChartParams::new(req.stage.as_deref(), req.villain.as_deref()));
+        .then(|| {
+            crate::chart_preflop::ChartParams::new(req.stage.as_deref(), req.villain.as_deref())
+                .with_formats(req.formats.as_deref())
+        });
     let (_p, db_arc) = state.active_db()?;
     let sig = db_arc.read().map(|db| db.db_snapshot_sig()).unwrap_or_default();
     let mut cache_key = format!(
@@ -1388,7 +1414,7 @@ pub async fn gto_report(
         serde_json::to_string(&req.filter).unwrap_or_default()
     );
     if let Some(p) = &chart_params {
-        cache_key.push_str(&format!("|{}|{}", p.stage, p.villain));
+        cache_key.push_str(&format!("|{}|{}|{}", p.stage, p.villain, p.formats));
     }
     if let Some(r) = report_cache().lock().ok().and_then(|c| {
         c.get(&cache_key)

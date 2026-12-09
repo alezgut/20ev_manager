@@ -1030,7 +1030,9 @@ export const api = {
   gtoReport: (subject: SubjectSpec, filter: FilterSpec | null, signal?: AbortSignal, chart?: GtoChartParams) =>
     requestJson<GtoReport>('/api/gto/report', {
       method: 'POST',
-      body: JSON.stringify(chart ? { subject, filter, stage: chart.stage, villain: chart.villain } : { subject, filter }),
+      body: JSON.stringify(
+        chart ? { subject, filter, stage: chart.stage, villain: chart.villain, formats: chart.formats } : { subject, filter }
+      ),
       signal,
     }),
 
@@ -1868,9 +1870,13 @@ export type GtoChartGroup = 'rfi' | 'iso' | 'bb_def' | 'bvb' | 'vs_open' | 'sque
 export type GtoChartStage = 'early' | 'late' | 'prebubble';
 export type GtoChartVillain = 'reg' | 'fish';
 
+/** Tournament formats of a chart report: all, regular MTT, or bounty (PKO and mystery bounty). */
+export type GtoChartFormats = 'all' | 'mtt' | 'bounty';
+
 export interface GtoChartParams {
   stage: GtoChartStage;
   villain: GtoChartVillain;
+  formats: GtoChartFormats;
 }
 
 /** The spot of a chart, read from the pack's folders and the chart name. */
@@ -1995,6 +2001,10 @@ export interface GtoNodeReport {
   judged?: number;
   off_chart?: number;
   off_chart_pct?: number;
+  /** Chart templates: key of the template node; the row `key` can be `node key@seat`. */
+  chart_key?: string;
+  /** Chart templates: the seat the chart is drawn for when `hero` is another seat judged by it. */
+  chart_hero?: string;
 }
 
 export interface GtoLeakRow {
@@ -2007,6 +2017,8 @@ export interface GtoLeakRow {
   ev_loss: number;
   /** Chart templates: how many of the `n` decisions were not by the chart. */
   off_chart?: number;
+  /** Chart templates: key of the template node (`key` is the report row). */
+  chart_key?: string;
 }
 
 export interface GtoReport {
@@ -2030,6 +2042,9 @@ export interface GtoReport {
   off_reasons?: Record<string, number>;
   stage?: GtoChartStage;
   villain?: GtoChartVillain;
+  /** Chart templates: the format switch and hands by format class (`mtt`, `bounty`, `other`). */
+  formats?: GtoChartFormats;
+  formats_n?: Record<string, number>;
 }
 
 export type HudArchetype =

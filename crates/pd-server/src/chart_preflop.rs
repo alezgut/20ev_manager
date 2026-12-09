@@ -115,14 +115,39 @@ pub struct ChartSpot {
     pub colors: Vec<String>,
 }
 
-/// Stage and villain type of a report.
+/// Stage, villain type and tournament formats of a report.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ChartParams {
     pub stage: String,
     pub villain: String,
+    /// `all`, `mtt` (regular tournaments) or `bounty` (PKO and mystery bounty).
+    pub formats: String,
+}
+
+pub const DEFAULT_FORMATS: &str = "all";
+
+/// Formats of a hand for the report's switch: `mtt`, `bounty`, `other` (cash, SNG, satellites...)
+/// or `None` for formats the charts never fit (spins, all-in-or-fold, flipouts): those are
+/// outside the template whatever the switch says.
+pub fn format_class(format: u8) -> Option<&'static str> {
+    use pd_model::GameFormat as F;
+    match format {
+        x if x == F::Mtt as u8 => Some("mtt"),
+        x if x == F::Pko as u8 || x == F::MysteryBounty as u8 => Some("bounty"),
+        x if x == F::BlastSpin as u8 || x == F::AllInOrFold as u8 || x == F::Flipout as u8 || x == F::BattleRoyale as u8 => None,
+        _ => Some("other"),
+    }
 }
 
 impl ChartParams {
+    pub fn with_formats(mut self, formats: Option<&str>) -> Self {
+        self.formats = match formats.map(|s| s.trim().to_ascii_lowercase()) {
+            Some(s) if s == "mtt" || s == "bounty" => s,
+            _ => DEFAULT_FORMATS.to_string(),
+        };
+        self
+    }
+
     pub fn new(stage: Option<&str>, villain: Option<&str>) -> Self {
         let stage = match stage.map(|s| s.trim().to_ascii_lowercase()) {
             Some(s) if ["early", "late", "prebubble"].contains(&s.as_str()) => s,
@@ -132,7 +157,7 @@ impl ChartParams {
             Some(s) if s == "reg" || s == "fish" => s,
             _ => DEFAULT_VILLAIN.to_string(),
         };
-        Self { stage, villain }
+        Self { stage, villain, formats: DEFAULT_FORMATS.to_string() }
     }
 }
 
@@ -1207,7 +1232,11 @@ pub struct ChartAgg {
     off_template: u64,
     skipped: BTreeMap<String, u64>,
     off_reasons: BTreeMap<String, u64>,
-    nodes: HashMap<usize, CNodeAgg>,
+    /// Hands by format class (`mtt`, `bounty`, `other`), before the format switch.
+    formats_n: BTreeMap<String, u64>,
+    /// By chart and, when the hero's seat has no chart of its own and an earlier seat's chart
+    /// was taken (LJ by the MP chart), by that seat: such decisions get a row of their own.
+    nodes: HashMap<(usize, Option<&'static str>), CNodeAgg>,
 }
 
 pub fn add_chart_hand(
@@ -1222,6 +1251,15 @@ pub fn add_chart_hand(
     // GameType::Nlh = 0: the charts are NL hold'em.
     if hand.game_type != 0 {
         *agg.skipped.entry("not_nlh".into()).or_default() += 1;
+        return;
+    }
+    let Some(class) = format_class(hand.format) else {
+        *agg.skipped.entry("format".into()).or_default() += 1;
+        return;
+    };
+    *agg.formats_n.entry(class.to_string()).or_default() += 1;
+    if params.formats != DEFAULT_FORMATS && params.formats != class {
+        *agg.skipped.entry("format_switch".into()).or_default() += 1;
         return;
     }
     let ds = match mtt_decisions(hand, rec.seat_idx, events) {
@@ -1249,7 +1287,11 @@ pub fn add_chart_hand(
         let na = node.actions.len();
         let f = label.as_ref().and_then(|l| node.hands.get(l)).map(|g| g.f.as_slice());
         let ai = action_index(node, d.kind, f);
-        let a = agg.nodes.entry(ni).or_insert_with(|| CNodeAgg { cnt: vec![0; na + 1], ..Default::default() });
+        let own_seat = node.chart.as_ref().is_some_and(|s| s.heroes.iter().any(|h| h == d.hero));
+        let a = agg
+            .nodes
+            .entry((ni, (!own_seat).then_some(d.hero)))
+            .or_insert_with(|| CNodeAgg { cnt: vec![0; na + 1], ..Default::default() });
         a.cnt[ai] += 1;
         if let Some(s) = d.size_bb {
             a.size_sum += s;
@@ -1307,9 +1349,15 @@ pub fn build_chart_report(
     // (n, Σ n·player_aggr, Σ n·chart_aggr, Σ n·player_fold, Σ n·chart_fold, judged, off)
     let mut groups: BTreeMap<&'static str, (u64, f64, f64, f64, f64, u64, u64)> = BTreeMap::new();
     let (mut judged_total, mut off_total) = (0u64, 0u64);
-    for (ni, a) in agg.nodes {
+    for ((ni, seat), a) in agg.nodes {
         let node = &t.nodes[ni];
         let Some(spot) = &node.chart else { continue };
+        // A seat played by another seat's chart: its own row, `chart key@seat`.
+        let row_key = match seat {
+            Some(s) => format!("{}@{s}", node.key),
+            None => node.key.clone(),
+        };
+        let hero = seat.map(str::to_string).unwrap_or_else(|| node.hero.clone());
         let n: u64 = a.cnt.iter().sum();
         if n == 0 {
             continue;
@@ -1331,7 +1379,7 @@ pub fn build_chart_report(
         g.6 += a.off;
         judged_total += a.known;
         off_total += a.off;
-        let spot_txt = format!("{} / {}", node.hero, node.name);
+        let spot_txt = format!("{hero} / {}", node.name);
         let mut hands = BTreeMap::new();
         for (h, ha) in a.hands {
             if ha.off > 0 {
@@ -1356,7 +1404,7 @@ pub fn build_chart_report(
                     ha.off,
                     ha.off as f64 / total.max(1) as f64,
                     LeakRow {
-                        key: node.key.clone(),
+                        key: row_key.clone(),
                         spot: spot_txt.clone(),
                         hand: h.clone(),
                         n: total,
@@ -1364,16 +1412,17 @@ pub fn build_chart_report(
                         gto_freq: f.and_then(|f| f.get(played_i)).map(|x| *x as f64 * 100.0).unwrap_or(0.0),
                         ev_loss: 0.0,
                         off_chart: Some(ha.off),
+                        chart_key: Some(node.key.clone()),
                     },
                 ));
             }
             hands.insert(h, HandRow { cnt: ha.cnt, ev_loss: 0.0, ev_bb: ha.ev_bb, off_chart: Some(ha.off) });
         }
         nodes.push(NodeReport {
-            key: node.key.clone(),
+            key: row_key,
             path: node.path.clone(),
             name: node.name.clone(),
-            hero: node.hero.clone(),
+            hero,
             group,
             actions: node.actions.clone(),
             kinds: node.kinds.clone(),
@@ -1390,6 +1439,8 @@ pub fn build_chart_report(
             judged: Some(a.known),
             off_chart: Some(a.off),
             off_chart_pct: Some(if a.known > 0 { 100.0 * a.off as f64 / a.known as f64 } else { 0.0 }),
+            chart_key: Some(node.key.clone()),
+            chart_hero: seat.map(|_| node.hero.clone()),
         });
     }
     nodes.sort_by(|a, b| {
@@ -1443,6 +1494,8 @@ pub fn build_chart_report(
         off_reasons: Some(agg.off_reasons),
         stage: Some(params.stage.clone()),
         villain: Some(params.villain.clone()),
+        formats: Some(params.formats.clone()),
+        formats_n: Some(agg.formats_n),
     }
 }
 
@@ -2209,6 +2262,82 @@ mod tests {
         assert_eq!((rep.groups[0].group, rep.groups[0].off_chart), ("rfi", Some(1)));
         assert_eq!(rep.ev_loss_total, 0.0);
     }
+
+    #[test]
+    fn a_seat_without_its_own_chart_gets_its_own_row() {
+        // RFI 40+ has EP, MP, HJ, CO, BTN: the LJ is judged by the MP chart, in a row of its own.
+        let t = rfi_pack();
+        let idx = ChartIndex::new(&t);
+        let params = ChartParams::new(None, None);
+        let mut agg = ChartAgg::default();
+        let mut r: PlayerHandRec = unsafe { std::mem::zeroed() };
+        r.hole_len = 2;
+        r.hole_cards[..2].copy_from_slice(&[5 * 4, 1]);
+        let stacks = [5000; 8];
+        // Seat 1 = MP opens twice, seat 2 = LJ once.
+        let acts = folds_then(0..1, &[(1, Raise, 220), (2, Fold, 0), (3, Fold, 0), (4, Fold, 0), (5, Fold, 0), (6, Fold, 0), (7, Fold, 0)]);
+        let (h, e) = hand_of(8, true, &stacks, &acts);
+        r.seat_idx = 1;
+        add_chart_hand(&mut agg, &idx, &params, &h, &r, &e);
+        add_chart_hand(&mut agg, &idx, &params, &h, &r, &e);
+        let acts = folds_then(0..2, &[(2, Raise, 220), (3, Fold, 0), (4, Fold, 0), (5, Fold, 0), (6, Fold, 0), (7, Fold, 0)]);
+        let (h, e) = hand_of(8, true, &stacks, &acts);
+        r.seat_idx = 2;
+        add_chart_hand(&mut agg, &idx, &params, &h, &r, &e);
+        let rep = build_chart_report(&t, agg, "p".into(), Instant::now(), &params);
+        let mut rows: Vec<_> = rep.nodes.iter().map(|n| (n.key.as_str(), n.hero.as_str(), n.chart_hero.as_deref(), n.n)).collect();
+        rows.sort();
+        assert_eq!(
+            rows,
+            vec![
+                ("chart|RFI NEW / 40+ / MP", "MP", None, 2),
+                ("chart|RFI NEW / 40+ / MP@LJ", "LJ", Some("MP"), 1),
+            ]
+        );
+        assert!(rep.nodes.iter().all(|n| n.chart_key.as_deref() == Some("chart|RFI NEW / 40+ / MP")));
+        // The deviations name the row and the chart.
+        let l = rep.leaks.iter().find(|l| l.key.ends_with("@LJ")).expect("LJ leak");
+        assert_eq!(l.chart_key.as_deref(), Some("chart|RFI NEW / 40+ / MP"));
+    }
+
+    #[test]
+    fn format_switch() {
+        use pd_model::GameFormat as F;
+        assert_eq!(format_class(F::Mtt as u8), Some("mtt"));
+        assert_eq!(format_class(F::Pko as u8), Some("bounty"));
+        assert_eq!(format_class(F::MysteryBounty as u8), Some("bounty"));
+        assert_eq!(format_class(F::Cash as u8), Some("other"));
+        assert_eq!(format_class(F::BlastSpin as u8), None);
+        assert_eq!(ChartParams::new(None, None).with_formats(Some("nonsense")).formats, "all");
+
+        let t = rfi_pack();
+        let idx = ChartIndex::new(&t);
+        let mut r: PlayerHandRec = unsafe { std::mem::zeroed() };
+        r.seat_idx = 4;
+        r.hole_len = 2;
+        r.hole_cards[..2].copy_from_slice(&[12 * 4, 12 * 4 + 1]);
+        let acts = folds_then(0..4, &[(4, Raise, 220), (5, Fold, 0), (6, Fold, 0), (7, Fold, 0)]);
+        let run = |formats: &str| {
+            let params = ChartParams::new(None, None).with_formats(Some(formats));
+            let mut agg = ChartAgg::default();
+            for f in [F::Mtt, F::Mtt, F::Pko, F::MysteryBounty, F::Cash, F::BlastSpin] {
+                let (mut h, e) = hand_of(8, true, &[], &acts);
+                h.format = f as u8;
+                add_chart_hand(&mut agg, &idx, &params, &h, &r, &e);
+            }
+            build_chart_report(&t, agg, "p".into(), Instant::now(), &params)
+        };
+        let all = run("all");
+        // Spins are outside whatever the switch says; the rest is judged.
+        assert_eq!((all.hands_scanned, all.decisions, all.skipped.get("format")), (6, 5, Some(&1)));
+        let n = all.formats_n.clone().unwrap();
+        assert_eq!((n["mtt"], n["bounty"], n["other"]), (2, 2, 1));
+        let mtt = run("mtt");
+        assert_eq!((mtt.decisions, mtt.skipped.get("format_switch"), mtt.formats.as_deref()), (2, Some(&3), Some("mtt")));
+        // The counts by format do not depend on the switch.
+        assert_eq!(mtt.formats_n, all.formats_n);
+        assert_eq!(run("bounty").decisions, 2);
+    }
 }
 
 /// The real pack and real hands; nothing is written anywhere.
@@ -2290,8 +2419,8 @@ mod probe {
         };
         let name = db.player_name_owned(pid).map(|x| x.1).unwrap_or_default();
         let idx = ChartIndex::new(&t);
-        for (stage, villain) in [("early", "reg"), ("late", "reg"), ("early", "fish")] {
-            let params = ChartParams::new(Some(stage), Some(villain));
+        for (stage, villain, fmt) in [("early", "reg", "all"), ("early", "reg", "mtt"), ("early", "reg", "bounty"), ("late", "reg", "all"), ("early", "fish", "all")] {
+            let params = ChartParams::new(Some(stage), Some(villain)).with_formats(Some(fmt));
             let mut agg = ChartAgg::default();
             let t0 = Instant::now();
             let mut formats: BTreeMap<u8, u64> = BTreeMap::new();
@@ -2301,12 +2430,12 @@ mod probe {
             });
             let r = build_chart_report(&t, agg, name.clone(), t0, &params);
             // CHART_DUMP_DIR: the template and this report as the API would return them (for a UI stand).
-            if let (Ok(dir), "early", "reg") = (std::env::var("CHART_DUMP_DIR"), stage, villain) {
+            if let (Ok(dir), "early", "reg", "all") = (std::env::var("CHART_DUMP_DIR"), stage, villain, fmt) {
                 std::fs::write(format!("{dir}/template.json"), serde_json::to_vec(&t).unwrap()).unwrap();
                 std::fs::write(format!("{dir}/report.json"), serde_json::to_vec(&r).unwrap()).unwrap();
             }
             let pct = |a: u64, b: u64| 100.0 * a as f64 / b.max(1) as f64;
-            println!("\n=== {name} stage={stage} villain={villain}; hands by format {formats:?}");
+            println!("\n=== {name} stage={stage} villain={villain} formats={fmt}; hands by format {formats:?}");
             println!(
                 "hands {} with a decision in the template {}; decisions {} in template {} outside {}; judged {} not by chart {} ({:.1}%); {:.0} ms",
                 r.hands_scanned,
@@ -2335,14 +2464,15 @@ mod probe {
                     g.gto_fold_pct,
                 );
             }
-            if stage == "early" && villain == "reg" {
+            if stage == "early" && villain == "reg" && fmt != "bounty" {
                 println!("spots (most off-chart first):");
                 for n in r.nodes.iter().take(20) {
                     println!(
-                        "  {:>5} off {:>4} ({:>5.1}%) {} / {} | chart {:?} player {:?}",
+                        "  {:>5} off {:>4} ({:>5.1}%) [{}] {} / {} | chart {:?} player {:?}",
                         n.n,
                         n.off_chart.unwrap_or(0),
                         n.off_chart_pct.unwrap_or(0.0),
+                        n.hero,
                         n.path,
                         n.name,
                         n.actions.iter().zip(&n.gto_mix).map(|(a, x)| format!("{a} {x:.0}")).collect::<Vec<_>>(),
@@ -2351,7 +2481,7 @@ mod probe {
                 }
                 println!("most frequent deviations:");
                 for l in r.leaks.iter().take(10) {
-                    let node = t.nodes.iter().find(|n| n.key == l.key).unwrap();
+                    let node = t.nodes.iter().find(|n| Some(&n.key) == l.chart_key.as_ref()).unwrap();
                     let chart: Vec<String> = node.hands[&l.hand]
                         .f
                         .iter()

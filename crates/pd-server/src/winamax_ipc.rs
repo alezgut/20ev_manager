@@ -12,7 +12,7 @@ use std::collections::HashMap;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
-use std::time::{Instant, SystemTime};
+use std::time::{Duration, Instant, SystemTime};
 
 /// How much of an already-written log is read when the tailer (re)attaches to it.
 const INITIAL_TAIL_BYTES: u64 = 3 * 1024 * 1024;
@@ -35,7 +35,28 @@ pub struct IpcTable {
     pub sb: f64,
     pub bb: f64,
     pub seats: Vec<IpcSeat>,
+    /// When the tailer read the message.
     pub received: Instant,
+    /// Start of the hand (unix seconds): the third part of `HAND_ID`.
+    pub hand_unix: Option<i64>,
+    /// How old the message already was when it was read (a seating found in the part of the log
+    /// written before the tailer attached); zero for messages read as the client writes them.
+    pub backlog_age: Duration,
+}
+
+impl IpcTable {
+    /// Seconds since the client received this seating.
+    pub fn age_secs(&self) -> u64 {
+        (self.received.elapsed() + self.backlog_age).as_secs()
+    }
+}
+
+/// Age of a seating found in the already-written part of a log: the time since its hand started,
+/// and never less than the time since the file was last written (the client's clock is used for
+/// this old part only, so a wrong clock cannot hide a table that is being played).
+fn backlog_age(now_unix: i64, hand_unix: Option<i64>, file_age: Duration) -> Duration {
+    let by_hand = hand_unix.map(|h| Duration::from_secs(now_unix.saturating_sub(h).max(0) as u64));
+    by_hand.unwrap_or_default().max(file_age)
 }
 
 #[derive(Default)]
@@ -147,6 +168,8 @@ fn parse_status_message(msg: &[u8]) -> Option<(String, IpcTable)> {
             if parts.len() > 3 { parts[..3].join("-") } else { h.to_string() }
         })
         .unwrap_or_default();
+    // The third part is the hand's start time in unix seconds.
+    let hand_unix = hand_id.split('-').nth(2).and_then(|t| t.parse::<i64>().ok());
     let button_seat = game.get("DEALER").and_then(money).and_then(seat_no_of);
     let mut seats = Vec::new();
     for s in st.get("SEATS")?.as_array()? {
@@ -162,7 +185,20 @@ fn parse_status_message(msg: &[u8]) -> Option<(String, IpcTable)> {
         return None;
     }
     let running = game.get("STATUS").and_then(Value::as_str) == Some("RUNNING");
-    Some((rk, IpcTable { hand_id, running, button_seat, sb, bb, seats, received: Instant::now() }))
+    Some((
+        rk,
+        IpcTable {
+            hand_id,
+            running,
+            button_seat,
+            sb,
+            bb,
+            seats,
+            received: Instant::now(),
+            hand_unix,
+            backlog_age: Duration::ZERO,
+        },
+    ))
 }
 
 impl IpcTail {
@@ -186,6 +222,15 @@ impl IpcTail {
             return;
         }
         let skip_partial = attach && self.offset > 0;
+        // What is read right after attaching was written before: those seatings are not fresh.
+        let backlog = attach.then(|| {
+            let now_unix = SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_secs() as i64)
+                .unwrap_or(0);
+            let file_age = meta.modified().ok().and_then(|m| m.elapsed().ok()).unwrap_or_default();
+            (now_unix, file_age)
+        });
         self.offset += buf.len() as u64;
         let mut data = std::mem::take(&mut self.carry);
         data.extend_from_slice(&buf);
@@ -200,7 +245,10 @@ impl IpcTail {
         while let Some(nl) = data[start..].iter().position(|&b| b == b'\n') {
             let line = &data[start..start + nl];
             if let Some(msg) = decode_buffer_line(line) {
-                if let Some((rk, t)) = parse_status_message(&msg) {
+                if let Some((rk, mut t)) = parse_status_message(&msg) {
+                    if let Some((now_unix, file_age)) = backlog {
+                        t.backlog_age = backlog_age(now_unix, t.hand_unix, file_age);
+                    }
                     self.tables.insert(rk, t);
                 }
             }
@@ -295,5 +343,24 @@ mod tests {
         t.attach(PathBuf::from("ipc_log_2_1.data"), 10);
         assert!(t.tables.is_empty());
         assert_eq!(t.offset, 0);
+    }
+
+    #[test]
+    fn backlog_seating_is_as_old_as_its_hand() {
+        let (_, t) = parse_status_message(&status_msg("0", &["0", "1"])).unwrap();
+        // Read live: fresh, whatever the hand id says.
+        assert_eq!(t.hand_unix, Some(3));
+        assert_eq!(t.age_secs(), 0);
+        let body = r#"{"GAME":{"BETTING":"0.25-0.5-no-limit","DEALER":"0","HAND_ID":"23262326-127255-1796580595-1"},"SEATS":[{"SEAT_ID":"0","PLAYER":{"LOGIN":"a","MONEY":"10"}}]}"#;
+        let msg = serde_json::json!({"CMD":"RECV","DATA":{"RK":"gf.t","RESULT":format!("TABLE:STATUS {body}")}}).to_string();
+        let (_, mut t) = parse_status_message(msg.as_bytes()).unwrap();
+        assert_eq!(t.hand_unix, Some(1_796_580_595));
+        // Found in the old part of the log 20 minutes after the hand started.
+        t.backlog_age = backlog_age(1_796_580_595 + 1200, t.hand_unix, Duration::from_secs(5));
+        assert!(t.age_secs() >= 1200);
+        // The file's own age is the floor (no hand time, or a clock behind the hand time).
+        assert_eq!(backlog_age(100, None, Duration::from_secs(90)), Duration::from_secs(90));
+        assert_eq!(backlog_age(100, Some(500), Duration::from_secs(7)), Duration::from_secs(7));
+        assert_eq!(backlog_age(100, Some(40), Duration::ZERO), Duration::from_secs(60));
     }
 }

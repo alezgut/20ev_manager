@@ -29,6 +29,46 @@ pub struct HudTableWindow {
     pub occluders: Vec<[i32; 4]>,
 }
 
+/// Overlay creation attempts for one table window before giving up on it.
+pub const MAX_OVERLAY_ATTEMPTS: u32 = 5;
+/// Shortest pause between two attempts for the same table (a table being dragged resyncs many
+/// times a second: those must not burn every attempt at once).
+pub const OVERLAY_RETRY_GAP: std::time::Duration = std::time::Duration::from_secs(4);
+
+/// Failed overlay creations per table window: a window or WebView that cannot be built is retried
+/// a few times, then left alone until the table window is closed (not forever every few seconds).
+#[derive(Default)]
+pub struct OverlayAttempts {
+    failed: std::collections::HashMap<isize, (u32, std::time::Instant)>,
+}
+
+impl OverlayAttempts {
+    /// Whether an overlay for this table may be created now.
+    pub fn may_try(&self, hwnd: isize, now: std::time::Instant) -> bool {
+        self.failed.get(&hwnd).is_none_or(|(n, at)| {
+            *n < MAX_OVERLAY_ATTEMPTS && now.saturating_duration_since(*at) >= OVERLAY_RETRY_GAP
+        })
+    }
+
+    /// Records a failed creation; `true` when that was the last attempt (report it once).
+    pub fn failed(&mut self, hwnd: isize, now: std::time::Instant) -> bool {
+        let e = self.failed.entry(hwnd).or_insert((0, now));
+        e.0 += 1;
+        e.1 = now;
+        e.0 == MAX_OVERLAY_ATTEMPTS
+    }
+
+    /// The overlay was built.
+    pub fn succeeded(&mut self, hwnd: isize) {
+        self.failed.remove(&hwnd);
+    }
+
+    /// Forgets tables whose window is gone (a new window gets its attempts afresh).
+    pub fn retain_tables(&mut self, alive: impl Fn(isize) -> bool) {
+        self.failed.retain(|h, _| alive(*h));
+    }
+}
+
 /// Extracts the table name from a Winamax table window title, or `None` for non-table windows.
 pub fn winamax_table_name_from_title(title: &str) -> Option<&str> {
     let name = title.strip_prefix("Winamax ")?.trim();
@@ -437,6 +477,32 @@ mod tests {
         assert_eq!(parse_region_message(r#"{"type":"hud_region","rects":[]}"#), Some(vec![]));
         assert!(parse_region_message(r#"{"type":"other"}"#).is_none());
         assert!(parse_region_message("not json").is_none());
+    }
+
+    #[test]
+    fn overlay_attempts_are_spaced_and_limited() {
+        use std::time::{Duration, Instant};
+        let mut a = OverlayAttempts::default();
+        let t0 = Instant::now();
+        assert!(a.may_try(7, t0));
+        let mut now = t0;
+        for i in 1..=MAX_OVERLAY_ATTEMPTS {
+            assert!(a.may_try(7, now), "attempt {i}");
+            // Only the last failure is reported.
+            assert_eq!(a.failed(7, now), i == MAX_OVERLAY_ATTEMPTS);
+            // Right after a failure: not yet (the table may resync many times a second).
+            assert!(!a.may_try(7, now + Duration::from_millis(200)));
+            now += OVERLAY_RETRY_GAP;
+        }
+        // Out of attempts, however long we wait; other tables are not affected.
+        assert!(!a.may_try(7, now + Duration::from_secs(3600)));
+        assert!(a.may_try(8, now));
+        // The table window was closed: a new one starts afresh.
+        a.retain_tables(|h| h != 7);
+        assert!(a.may_try(7, now));
+        a.failed(7, now);
+        a.succeeded(7);
+        assert!(a.may_try(7, now));
     }
 
     #[test]

@@ -816,7 +816,10 @@ export function HudOverlay() {
                 name={seat.sitting_stats ? null : seat.name}
                 note={
                   seat.sitting_stats
-                    ? tr('инкогнито: только эта сессия', 'incognito: this session only')
+                    ? seat.player_id !== null
+                      ? // `Incognito N-XXXX`: this sitting's hands are in the database, the popup works
+                        tr('инкогнито: только эта сессия · клик — попап', 'incognito: this session only · click — popup')
+                      : tr('инкогнито: только эта сессия', 'incognito: this session only')
                     : tr('клик — попап · ПКМ — сброс места', 'click — popup · RMB — reset spot')
                 }
               />

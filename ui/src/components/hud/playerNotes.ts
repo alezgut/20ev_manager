@@ -15,9 +15,20 @@ export function noteColorCss(c: PlayerNoteColor | undefined | null): string | un
   return NOTE_COLORS.find((x) => x.id === c)?.css;
 }
 
-/** Nickname used as the note key: a trailing " (Room)" from subject labels is dropped. */
+const ROOM_SUFFIX = /\s+\((Winamax|PokerStars|GGPoker|iPoker|888|ClubGG)\)\s*$/i;
+/** Winamax incognito names: `Incognito 3` (everybody at seat 3) and `Incognito 3-riHp` (one sitting). */
+const INCOGNITO_NAME = /^Incognito \d+(-\S+)?$/;
+
+/**
+ * Nickname used as the note key: a trailing " (Room)" from subject labels is dropped.
+ * Empty (no note) for Winamax incognito names: they never identify the player again.
+ */
 export function noteKey(name: string | null | undefined): string {
-  return (name ?? '').replace(/\s+\((Winamax|PokerStars|GGPoker|iPoker|888|ClubGG)\)\s*$/i, '').trim();
+  const raw = (name ?? '').trim();
+  const room = ROOM_SUFFIX.exec(raw)?.[1];
+  const key = raw.replace(ROOM_SUFFIX, '').trim();
+  if (INCOGNITO_NAME.test(key) && (!room || room.toLowerCase() === 'winamax')) return '';
+  return key;
 }
 
 // One shared store per window: the HUD overlay, the replayer and popup windows each poll it.

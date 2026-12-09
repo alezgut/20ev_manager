@@ -638,6 +638,25 @@ struct PendingHudOpen {
     window: Window,
 }
 
+/// Reports a HUD overlay that could not be created: stderr and `logs\hud.log` next to
+/// `crash.log` (the release build has no console).
+fn log_hud_overlay_failure(table_name: &str, what: &str) {
+    let line = format!(
+        "[pd-desktop] HUD overlay for table '{table_name}': {what}; gave up after {} attempts (reopen the table to retry)",
+        hud::MAX_OVERLAY_ATTEMPTS
+    );
+    eprintln!("{line}");
+    let path = config::resolve_crash_log_path().with_file_name("hud.log");
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        use std::io::Write as _;
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = writeln!(f, "{ts} {line}");
+    }
+}
+
 fn build_hud_webview(
     ctx: &mut WebContext,
     pending: PendingHudOpen,
@@ -1174,6 +1193,7 @@ fn run() -> Result<()> {
         hud_closing: Vec::new(),
     }));
     let hud_overlays = Rc::new(RefCell::new(HashMap::<isize, HudOverlayEntry>::new()));
+    let hud_attempts = Rc::new(RefCell::new(hud::OverlayAttempts::default()));
     let mut cascade_idx: u32 = 0;
 
     let mut webview_slot = Some(webview);
@@ -1191,6 +1211,7 @@ fn run() -> Result<()> {
         let replay_proxy = proxy.clone();
         let detached_init_script = token_init_script.clone();
         let hud_rc = Rc::clone(&hud_overlays);
+        let hud_attempts_rc = Rc::clone(&hud_attempts);
         win32::set_deferred_ops_handler(Some(Rc::new(move || {
             let (to_close, hud_to_close) = {
                 let mut q = q_rc.borrow_mut();
@@ -1218,12 +1239,18 @@ fn run() -> Result<()> {
                     break;
                 };
                 let table_hwnd = pending.table.hwnd;
+                let table_name = pending.table.table_name.clone();
                 let built = build_hud_webview(&mut ctx, pending, devtools_enabled, &detached_init_script);
                 *wc_rc.borrow_mut() = Some(ctx);
                 if let Some(entry) = built {
+                    hud_attempts_rc.borrow_mut().succeeded(table_hwnd);
                     // The table may have moved while the WebView was being created.
                     let stale = hud_rc.borrow_mut().insert(table_hwnd, entry);
                     drop(stale);
+                } else if !win32::is_shutdown_requested()
+                    && hud_attempts_rc.borrow_mut().failed(table_hwnd, Instant::now())
+                {
+                    log_hud_overlay_failure(&table_name, "WebView2 could not be created");
                 }
             }
             loop {
@@ -1308,6 +1335,7 @@ fn run() -> Result<()> {
                     })
                     .map(|(h, _)| *h)
                     .collect();
+                hud_attempts.borrow_mut().retain_tables(|h| live.contains_key(&h));
                 let mut need_flush = false;
                 for h in gone {
                     if let Some(entry) = hud_overlays.borrow_mut().remove(&h) {
@@ -1353,7 +1381,11 @@ fn run() -> Result<()> {
                         .hud_opening
                         .iter()
                         .any(|p| p.table.hwnd == t.hwnd);
-                    if exists || queued || !hud::is_window_alive(t.hwnd) {
+                    if exists
+                        || queued
+                        || !hud::is_window_alive(t.hwnd)
+                        || !hud_attempts.borrow().may_try(t.hwnd, Instant::now())
+                    {
                         continue;
                     }
                     let wb = WindowBuilder::new()
@@ -1369,6 +1401,9 @@ fn run() -> Result<()> {
                     #[cfg(windows)]
                     let wb = wb.with_skip_taskbar(true);
                     let Ok(ow) = wb.build(target) else {
+                        if hud_attempts.borrow_mut().failed(t.hwnd, Instant::now()) {
+                            log_hud_overlay_failure(&t.table_name, "overlay window could not be created");
+                        }
                         continue;
                     };
                     hud::configure_overlay(window_hwnd_raw(&ow), t.hwnd);

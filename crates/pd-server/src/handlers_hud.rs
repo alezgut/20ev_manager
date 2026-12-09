@@ -452,8 +452,9 @@ const INCOGNITO_READ_BYTES: u64 = 4 * 1024 * 1024;
 #[derive(Clone, Debug)]
 struct IncognitoHand {
     timestamp_utc: i64,
-    /// `(seat_no, anonymous name, summary delta)`; the delta is empty if the hand did not parse.
-    seats: Vec<(u8, bool, PlayerSummaryDelta)>,
+    /// `(seat_no, incognito name, summary delta)`: the name is `Some` for an incognito opponent
+    /// (`Incognito 3` or `Incognito 3-riHp`); the delta is empty if the hand did not parse.
+    seats: Vec<(u8, Option<String>, PlayerSummaryDelta)>,
 }
 
 struct IncognitoFileCache {
@@ -499,7 +500,8 @@ fn parse_incognito_hand(hand: &str) -> Option<IncognitoHand> {
             .seats
             .iter()
             .map(|s| {
-                let anon = live.hero_name.as_deref() != Some(s.name.as_str()) && is_anonymous_name(&s.name);
+                let anon = (live.hero_name.as_deref() != Some(s.name.as_str()) && is_incognito_name(&s.name))
+                    .then(|| s.name.clone());
                 (s.seat_no, anon, deltas.get(&s.seat_no).copied().unwrap_or_default())
             })
             .collect(),
@@ -558,18 +560,24 @@ fn incognito_hands(path: &Path) -> std::io::Result<Arc<Vec<IncognitoHand>>> {
 }
 
 /// Stats of whoever sits at `seat_no` now: hands going back from the newest one while that seat
-/// stayed taken by an `Incognito N` player without a break longer than `INCOGNITO_MAX_GAP_SECS`.
+/// stayed taken by the same incognito name (`Incognito N`, or `Incognito N-XXXX` whose code
+/// changes with the player) without a break longer than `INCOGNITO_MAX_GAP_SECS`.
 /// An empty seat in any hand ends the sitting (someone else may sit down after it).
 fn incognito_sitting_stats(hands: &[IncognitoHand], seat_no: u8) -> Option<HudSeatStats> {
     let mut sum = PlayerSummaryDelta::default();
     let mut newer_ts: Option<i64> = None;
+    let mut who: Option<&str> = None;
     for h in hands.iter().rev() {
-        let Some(&(_, anon, d)) = h.seats.iter().find(|(s, _, _)| *s == seat_no) else {
+        let Some((_, anon, d)) = h.seats.iter().find(|(s, _, _)| *s == seat_no) else {
             break;
         };
-        if !anon {
+        let Some(name) = anon.as_deref() else {
+            break;
+        };
+        if who.is_some_and(|w| w != name) {
             break;
         }
+        who = Some(name);
         if newer_ts.is_some_and(|t| t - h.timestamp_utc > INCOGNITO_MAX_GAP_SECS) {
             break;
         }
@@ -614,6 +622,25 @@ fn incognito_sitting_stats(hands: &[IncognitoHand], seat_no: u8) -> Option<HudSe
 pub fn is_anonymous_name(name: &str) -> bool {
     name.strip_prefix("Incognito ")
         .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// `Incognito N-XXXX` (Winamax since late 2026): seat number plus a code given for one sitting
+/// and never seen again. The name does identify the player, but only until he leaves the table:
+/// his stats in the database are this sitting's, and a note on the name would never show again.
+pub fn is_sitting_code_name(name: &str) -> bool {
+    name.strip_prefix("Incognito ")
+        .and_then(|rest| rest.split_once('-'))
+        .is_some_and(|(n, code)| {
+            !n.is_empty()
+                && n.bytes().all(|b| b.is_ascii_digit())
+                && !code.is_empty()
+                && !code.contains(char::is_whitespace)
+        })
+}
+
+/// Either incognito name: `Incognito N` or `Incognito N-XXXX`.
+pub fn is_incognito_name(name: &str) -> bool {
+    is_anonymous_name(name) || is_sitting_code_name(name)
 }
 
 // ============================================================================
@@ -937,7 +964,7 @@ fn hud_table_blocking(hud: Option<&HudDb>, cfg: HudConfig, table_name: String) -
         };
 
         let incognito = live.seats.iter().any(|s| {
-            live.hero_name.as_deref() != Some(s.name.as_str()) && is_anonymous_name(&s.name)
+            live.hero_name.as_deref() != Some(s.name.as_str()) && is_incognito_name(&s.name)
         });
         let incognito_hands = if incognito { incognito_hands(&path).ok() } else { None };
         let db_guard = hud.and_then(|(_, d)| d.read().ok());
@@ -950,24 +977,33 @@ fn hud_table_blocking(hud: Option<&HudDb>, cfg: HudConfig, table_name: String) -
             if is_hero {
                 hero_seat = Some(s.seat_no);
             }
-            let anonymous = !is_hero && is_anonymous_name(&s.name);
+            // `Incognito 4-riHp`: one sitting under this name, so the database row (when the
+            // hands are imported) is exactly this sitting, with the full hover card.
+            let coded = !is_hero && is_sitting_code_name(&s.name);
+            let anonymous = !is_hero && is_incognito_name(&s.name);
             anonymous_seen |= anonymous;
-            let (player_id, stats) = match (&db_guard, anonymous) {
-                (Some(db), false) => {
-                    let pid = db.resolve_player_id(Room::Winamax, &s.name).ok().flatten();
-                    let stats = pid
-                        .and_then(|p| db.get_player_summary(p).ok().flatten())
-                        .filter(|sum| sum.hands > 0)
-                        .map(|sum| HudSeatStats::from_summary(&sum, db_key));
-                    (pid, stats)
+            let from_db = || {
+                let db = db_guard.as_ref()?;
+                let pid = db.resolve_player_id(Room::Winamax, &s.name).ok().flatten()?;
+                let stats = db
+                    .get_player_summary(pid)
+                    .ok()
+                    .flatten()
+                    .filter(|sum| sum.hands > 0)
+                    .map(|sum| HudSeatStats::from_summary(&sum, db_key));
+                Some((pid, stats))
+            };
+            let from_file = || incognito_hands.as_deref().and_then(|h| incognito_sitting_stats(h, s.seat_no));
+            let (player_id, stats) = if !anonymous {
+                from_db().map_or((None, None), |(pid, stats)| (Some(pid), stats))
+            } else if coded {
+                match from_db() {
+                    Some((pid, Some(stats))) => (Some(pid), Some(stats)),
+                    // Not imported (yet): the sitting's hands from the table file.
+                    _ => (None, from_file()),
                 }
-                (_, true) => (
-                    None,
-                    incognito_hands
-                        .as_deref()
-                        .and_then(|h| incognito_sitting_stats(h, s.seat_no)),
-                ),
-                _ => (None, None),
+            } else {
+                (None, from_file())
             };
             seats.push(HudSeatDto {
                 seat_no: s.seat_no,
@@ -1079,7 +1115,7 @@ fn fast_fold_response(hud: Option<&HudDb>, table_name: &str, dirs: &[PathBuf]) -
             sitting_stats: false,
         });
     }
-    let age = st.received.elapsed().as_secs();
+    let age = st.age_secs();
     Some(HudTableResponse {
         found: true,
         reason: None,
@@ -1108,8 +1144,38 @@ mod tests {
     use super::*;
 
     fn ih(ts: i64, seats: &[(u8, bool)]) -> IncognitoHand {
+        let named: Vec<(u8, Option<String>)> =
+            seats.iter().map(|&(s, a)| (s, a.then(|| format!("Incognito {s}")))).collect();
+        ih_named(ts, &named)
+    }
+
+    fn ih_named(ts: i64, seats: &[(u8, Option<String>)]) -> IncognitoHand {
         let d = PlayerSummaryDelta { hands: 1, vpip_opps: 1, vpip_count: 1, ..Default::default() };
-        IncognitoHand { timestamp_utc: ts, seats: seats.iter().map(|&(s, a)| (s, a, d)).collect() }
+        IncognitoHand { timestamp_utc: ts, seats: seats.iter().map(|(s, a)| (*s, a.clone(), d)).collect() }
+    }
+
+    #[test]
+    fn coded_incognito_names_are_one_sitting() {
+        assert!(is_sitting_code_name("Incognito 4-riHp"));
+        assert!(is_sitting_code_name("Incognito 12-ab3D"));
+        assert!(!is_sitting_code_name("Incognito 4"));
+        assert!(!is_sitting_code_name("Incognito 4-"));
+        assert!(!is_sitting_code_name("Incognito -riHp"));
+        assert!(!is_sitting_code_name("Incognito Fan-club"));
+        assert!(!is_sitting_code_name("Incognito 4-ri Hp"));
+        assert!(!is_anonymous_name("Incognito 4-riHp"));
+        assert!(is_incognito_name("Incognito 4-riHp") && is_incognito_name("Incognito 4"));
+        assert!(!is_incognito_name("Poker.EXP"));
+
+        // Seat 2 changed hands without ever being empty: the code tells the players apart.
+        let s = |n: &str| Some(n.to_string());
+        let hands = vec![
+            ih_named(0, &[(2, s("Incognito 2-AAAA")), (3, s("Incognito 3-CCCC"))]),
+            ih_named(10, &[(2, s("Incognito 2-AAAA")), (3, s("Incognito 3-CCCC"))]),
+            ih_named(20, &[(2, s("Incognito 2-BBBB")), (3, s("Incognito 3-CCCC"))]),
+        ];
+        assert_eq!(incognito_sitting_stats(&hands, 2).unwrap().hands, 1);
+        assert_eq!(incognito_sitting_stats(&hands, 3).unwrap().hands, 3);
     }
 
     #[test]

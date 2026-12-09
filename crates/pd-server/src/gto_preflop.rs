@@ -974,6 +974,14 @@ fn groups_cache_put(key: GroupsKey, v: Vec<GroupSummary>) {
     c.insert(key, (Instant::now(), v));
 }
 
+/// Drops the cached groups of one template (it was imported again under the same id, or deleted).
+fn forget_template_groups(template_id: &str) {
+    groups_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .retain(|(_, t, _), _| t != template_id);
+}
+
 /// [`player_groups`] with a 10-minute cache per (database, template, player); `db_key` is the
 /// path of `db`.
 pub fn player_groups_cached(db_key: &Path, db: &Database, t: &GtoTemplate, player_id: u64) -> Vec<GroupSummary> {
@@ -1112,10 +1120,13 @@ pub async fn import_template(
     });
     idx.active = Some(t.id.clone());
     save_index(&state, &idx)?;
+    // A pack imported again keeps its id: nothing computed from the old ranges may survive.
+    forget_template_groups(&t.id);
     if let Ok(mut c) = template_cache().lock() {
         c.insert(t.id.clone(), Arc::new(t));
     }
     clear_report_cache();
+    crate::handlers_hud::clear_hud_detail_cache();
     Ok(Json(templates_response(idx)))
 }
 
@@ -1166,6 +1177,7 @@ pub async fn delete_template(
     if let Ok(mut c) = template_cache().lock() {
         c.remove(&id);
     }
+    forget_template_groups(&id);
     clear_report_cache();
     crate::handlers_hud::clear_hud_detail_cache();
     Ok(Json(templates_response(idx)))
@@ -1281,6 +1293,14 @@ mod tests {
         groups_cache_put(b.clone(), vec![g(9)]);
         assert_eq!(groups_cache_get(&a).map(|v| v[0].n), Some(7));
         assert_eq!(groups_cache_get(&b).map(|v| v[0].n), Some(9));
+
+        // Importing the template again drops its groups in every database, and only its own.
+        let other = (PathBuf::from("D:/test/groups_a.pddb"), "test-groups-cache-other".to_string(), 424_242);
+        groups_cache_put(other.clone(), vec![g(3)]);
+        forget_template_groups("test-groups-cache-tpl");
+        assert!(groups_cache_get(&a).is_none());
+        assert!(groups_cache_get(&b).is_none());
+        assert_eq!(groups_cache_get(&other).map(|v| v[0].n), Some(3));
     }
 
     #[test]

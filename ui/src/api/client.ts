@@ -1027,10 +1027,10 @@ export const api = {
   gtoDeleteTemplate: (id: string) =>
     requestJson<GtoTemplatesResponse>(`/api/gto/templates/${encodeURIComponent(id)}`, { method: 'DELETE' }),
   gtoTemplate: (id: string) => requestJson<GtoTemplateData>(`/api/gto/templates/${encodeURIComponent(id)}`),
-  gtoReport: (subject: SubjectSpec, filter: FilterSpec | null, signal?: AbortSignal) =>
+  gtoReport: (subject: SubjectSpec, filter: FilterSpec | null, signal?: AbortSignal, chart?: GtoChartParams) =>
     requestJson<GtoReport>('/api/gto/report', {
       method: 'POST',
-      body: JSON.stringify({ subject, filter }),
+      body: JSON.stringify(chart ? { subject, filter, stage: chart.stage, villain: chart.villain } : { subject, filter }),
       signal,
     }),
 
@@ -1861,6 +1861,40 @@ export interface HudPlayerDetail {
 /* GTO preflop templates (.fbrange2) and deviation reports */
 export type GtoStyle = 'nit' | 'passive' | 'gto' | 'aggro' | 'super_aggro' | 'low';
 export type GtoGroup = 'open' | 'vs_open' | 'vs_3bet' | 'other';
+/** `gto`: solver pack (6-max cash); `chart`: hand-drawn charts (e.g. MTT). Missing: `gto`. */
+export type GtoTemplateKind = 'gto' | 'chart';
+/** Groups of a chart template report (the pack's scenarios). */
+export type GtoChartGroup = 'rfi' | 'iso' | 'bb_def' | 'bvb' | 'vs_open' | 'squeeze' | 'vs_3bet';
+export type GtoChartStage = 'early' | 'late' | 'prebubble';
+export type GtoChartVillain = 'reg' | 'fish';
+
+export interface GtoChartParams {
+  stage: GtoChartStage;
+  villain: GtoChartVillain;
+}
+
+/** The spot of a chart, read from the pack's folders and the chart name. */
+export interface GtoChartSpot {
+  scenario: 'rfi' | 'iso' | 'bb_def' | 'vs_open' | 'squeeze' | 'vs_3bet' | 'bvb_limp' | 'bvb_raise';
+  group: GtoChartGroup;
+  heroes: string[];
+  villains: string[];
+  callers: string[];
+  /** Stack as the pack writes it: point (from = to) or range (`to` null: "+"). */
+  stack_from: number;
+  stack_to: number | null;
+  stack_point: boolean;
+  /** Effective stacks (bb) the chart covers; `stack_hi` exclusive, null: no limit. */
+  stack_lo: number;
+  stack_hi: number | null;
+  stage: GtoChartStage | null;
+  opp: GtoChartVillain | null;
+  open_min: number | null;
+  open_max: number | null;
+  section: string;
+  /** The pack's colour of each action ('' for the unpainted rest). */
+  colors: string[];
+}
 
 export interface GtoGroupSummary {
   group: GtoGroup;
@@ -1870,6 +1904,9 @@ export interface GtoGroupSummary {
   fold_pct: number;
   gto_fold_pct: number;
   style: GtoStyle;
+  /** Chart templates: decisions with known cards and those of them not by the chart. */
+  judged?: number;
+  off_chart?: number;
 }
 
 export interface GtoTemplateMeta {
@@ -1878,11 +1915,16 @@ export interface GtoTemplateMeta {
   source_file: string;
   imported_at: number;
   nodes: number;
+  kind?: GtoTemplateKind;
 }
 
 export interface GtoTemplatesResponse {
   active: string | null;
+  /** The GTO template the HUD uses (never a chart template). */
+  hud_active?: string | null;
   templates: GtoTemplateMeta[];
+  /** Only after an import: what was imported and the charts that could not be read. */
+  imported?: { id: string; kind: GtoTemplateKind; nodes: number; unrecognized: string[] };
 }
 
 export interface GtoHandData {
@@ -1903,6 +1945,8 @@ export interface GtoNodeData {
   mix: number[];
   reach: number;
   hands: Record<string, GtoHandData>;
+  /** Chart templates only. */
+  chart?: GtoChartSpot;
 }
 
 export interface GtoTemplateData {
@@ -1910,7 +1954,12 @@ export interface GtoTemplateData {
   name: string;
   source_file: string;
   imported_at: number;
+  kind?: GtoTemplateKind;
   nodes: GtoNodeData[];
+  /** Chart templates: stages and villain types the pack has charts for. */
+  stages?: GtoChartStage[];
+  villains?: GtoChartVillain[];
+  unrecognized?: string[];
 }
 
 export interface GtoHandRow {
@@ -1919,6 +1968,8 @@ export interface GtoHandRow {
   ev_loss: number;
   /** Sum of the hands' all-in adjusted results (bb); mean = ev_bb / count. */
   ev_bb: number;
+  /** Chart templates: decisions not by the chart. */
+  off_chart?: number;
 }
 
 export interface GtoNodeReport {
@@ -1939,6 +1990,11 @@ export interface GtoNodeReport {
   known: number;
   ev_loss: number;
   hands: Record<string, GtoHandRow>;
+  /** Chart templates. */
+  spot?: GtoChartSpot;
+  judged?: number;
+  off_chart?: number;
+  off_chart_pct?: number;
 }
 
 export interface GtoLeakRow {
@@ -1949,6 +2005,8 @@ export interface GtoLeakRow {
   played: string;
   gto_freq: number;
   ev_loss: number;
+  /** Chart templates: how many of the `n` decisions were not by the chart. */
+  off_chart?: number;
 }
 
 export interface GtoReport {
@@ -1965,6 +2023,13 @@ export interface GtoReport {
   groups: GtoGroupSummary[];
   leaks: GtoLeakRow[];
   eval_ms: number;
+  template_kind?: GtoTemplateKind;
+  /** Chart templates. */
+  judged_total?: number;
+  off_chart_total?: number;
+  off_reasons?: Record<string, number>;
+  stage?: GtoChartStage;
+  villain?: GtoChartVillain;
 }
 
 export type HudArchetype =

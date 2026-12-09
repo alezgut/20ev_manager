@@ -27,6 +27,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 pub const SETTING_INDEX: &str = "gto_templates_v1";
+pub use crate::chart_preflop::{KIND_CHART, KIND_GTO};
 const POS: [&str; 6] = ["LJ", "HJ", "CO", "BU", "SB", "BB"];
 const RANKS: &[u8; 13] = b"23456789TJQKA";
 /// Fewer decisions than this in a spot: no colour, the sample is too small.
@@ -69,6 +70,13 @@ pub struct GtoNode {
     /// Combos reaching the node (out of 1326).
     pub reach: f64,
     pub hands: BTreeMap<String, GtoHand>,
+    /// Chart templates only: the spot the chart is for (from the pack's folders and the chart name).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub chart: Option<crate::chart_preflop::ChartSpot>,
+}
+
+fn kind_gto() -> String {
+    KIND_GTO.to_string()
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -77,7 +85,20 @@ pub struct GtoTemplate {
     pub name: String,
     pub source_file: String,
     pub imported_at: i64,
+    /// `gto` (solver pack, 6-max cash) or `chart` (hand-drawn charts); templates saved before
+    /// kinds existed are GTO.
+    #[serde(default = "kind_gto")]
+    pub kind: String,
     pub nodes: Vec<GtoNode>,
+    /// Chart templates: stages (`early`, `late`, `prebubble`) and villain types (`reg`, `fish`)
+    /// the pack has charts for.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub stages: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub villains: Vec<String>,
+    /// Chart templates: charts that could not be read, `path — reason`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub unrecognized: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -87,14 +108,63 @@ pub struct TemplateMeta {
     pub source_file: String,
     pub imported_at: i64,
     pub nodes: usize,
+    #[serde(default = "kind_gto")]
+    pub kind: String,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct TemplateIndex {
+    /// The template of the report window (either kind).
     #[serde(default)]
     pub active: Option<String>,
+    /// The GTO template of the HUD: the last GTO template chosen. A chart template is never used
+    /// by the HUD, so choosing one in the report leaves this as it was.
+    #[serde(default)]
+    pub hud_active: Option<String>,
     #[serde(default)]
     pub templates: Vec<TemplateMeta>,
+}
+
+impl TemplateIndex {
+    fn is_gto(&self, id: &str) -> bool {
+        self.templates.iter().any(|m| m.id == id && m.kind != KIND_CHART)
+    }
+
+    /// Template of the report window: the active one, else the first.
+    pub fn report_id(&self) -> Option<String> {
+        self.active.clone().or_else(|| self.templates.first().map(|t| t.id.clone()))
+    }
+
+    /// GTO template of the HUD: the last GTO template chosen, else the active one if it is GTO,
+    /// else the first GTO template. Never a chart template.
+    pub fn hud_id(&self) -> Option<String> {
+        self.hud_active
+            .clone()
+            .filter(|id| self.is_gto(id))
+            .or_else(|| self.active.clone().filter(|id| self.is_gto(id)))
+            .or_else(|| self.templates.iter().find(|m| m.kind != KIND_CHART).map(|m| m.id.clone()))
+    }
+
+    /// Makes `id` the report template; a GTO template becomes the HUD one as well.
+    pub fn activate(&mut self, id: &str) {
+        if self.is_gto(id) {
+            self.hud_active = Some(id.to_string());
+        } else if self.hud_active.is_none() {
+            // An index saved before `hud_active` existed: keep the HUD on the GTO template it used.
+            self.hud_active = self.hud_id();
+        }
+        self.active = Some(id.to_string());
+    }
+
+    pub fn remove(&mut self, id: &str) {
+        self.templates.retain(|t| t.id != id);
+        if self.active.as_deref() == Some(id) {
+            self.active = self.templates.first().map(|t| t.id.clone());
+        }
+        if self.hud_active.as_deref() == Some(id) {
+            self.hud_active = None;
+        }
+    }
 }
 
 fn template_setting(id: &str) -> String {
@@ -112,7 +182,7 @@ pub fn hand_label(r1: u8, r2: u8, suited: bool) -> String {
     s
 }
 
-fn combos(label: &str) -> f64 {
+pub(crate) fn combos(label: &str) -> f64 {
     match label.len() {
         2 => 6.0,
         _ if label.ends_with('s') => 4.0,
@@ -205,6 +275,11 @@ pub fn parse_fbrange(bytes: &[u8], source_file: &str) -> Result<GtoTemplate, Str
     }
     if ents.is_empty() {
         return Err("в архиве нет диапазонов".into());
+    }
+    // Hand-drawn charts: ranges with painted cells and no solver data.
+    let ranges = || ents.iter().filter(|(u, _)| u.starts_with("r_")).map(|(_, e)| e);
+    if !ranges().any(|e| e.get("equity").is_some()) && ranges().any(|e| e.get("cells").is_some()) {
+        return crate::chart_preflop::parse_chart_pack(&ents, bytes, source_file);
     }
     let name_of = |u: &str| {
         ents.get(u)
@@ -310,6 +385,7 @@ pub fn parse_fbrange(bytes: &[u8], source_file: &str) -> Result<GtoTemplate, Str
             mix,
             reach: wsum,
             hands,
+            chart: None,
         });
     }
     if nodes.is_empty() {
@@ -328,12 +404,16 @@ pub fn parse_fbrange(bytes: &[u8], source_file: &str) -> Result<GtoTemplate, Str
         name: if pack_name.is_empty() { source_file.to_string() } else { pack_name },
         source_file: source_file.to_string(),
         imported_at,
+        kind: kind_gto(),
         nodes,
+        stages: Vec::new(),
+        villains: Vec::new(),
+        unrecognized: Vec::new(),
     })
 }
 
 /// Small stable hash for template ids (FNV-1a 64).
-fn seahash(bytes: &[u8]) -> u64 {
+pub(crate) fn seahash(bytes: &[u8]) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
     for &b in bytes {
         h ^= b as u64;
@@ -446,7 +526,7 @@ pub fn preflop_decisions(
     Ok(out)
 }
 
-fn hole_label(rec: &PlayerHandRec) -> Option<String> {
+pub(crate) fn hole_label(rec: &PlayerHandRec) -> Option<String> {
     if rec.hole_len < 2 {
         return None;
     }
@@ -598,6 +678,9 @@ pub struct HandRow {
     pub ev_loss: f64,
     /// Sum of the hands' all-in adjusted results (bb); divide by the count for the mean.
     pub ev_bb: f64,
+    /// Chart templates: decisions not by the chart.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub off_chart: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -619,6 +702,17 @@ pub struct NodeReport {
     pub known: u64,
     pub ev_loss: f64,
     pub hands: BTreeMap<String, HandRow>,
+    /// Chart templates: the chart's spot (scenario, positions, stack range, stage, villain type).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub spot: Option<crate::chart_preflop::ChartSpot>,
+    /// Chart templates: decisions with known cards (judged) and those of them not by the chart.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub judged: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub off_chart: Option<u64>,
+    /// `off_chart / judged`, %.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub off_chart_pct: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -631,6 +725,9 @@ pub struct LeakRow {
     pub played: String,
     pub gto_freq: f64,
     pub ev_loss: f64,
+    /// Chart templates: how many of the `n` decisions were not by the chart.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub off_chart: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -642,6 +739,11 @@ pub struct GroupSummary {
     pub fold_pct: f64,
     pub gto_fold_pct: f64,
     pub style: &'static str,
+    /// Chart templates: decisions with known cards and those of them not by the chart.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub judged: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub off_chart: Option<u64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -659,6 +761,21 @@ pub struct GtoReport {
     pub groups: Vec<GroupSummary>,
     pub leaks: Vec<LeakRow>,
     pub eval_ms: f64,
+    /// `gto` or `chart`.
+    pub template_kind: String,
+    /// Chart templates: decisions judged against the chart (known cards) and not by the chart.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub judged_total: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub off_chart_total: Option<u64>,
+    /// Chart templates: why decisions were outside the template (`skipped` has the hand-level reasons).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub off_reasons: Option<BTreeMap<String, u64>>,
+    /// Chart templates: the stage and villain type the charts were chosen for.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stage: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub villain: Option<String>,
 }
 
 /// `open` (first in), `vs_open` (one raise before the hero, hero not in yet), `vs_3bet` (hero
@@ -743,9 +860,10 @@ fn build_report(t: &GtoTemplate, agg: ScanAgg, subject_label: String, t0: Instan
                     played: node.actions.get(best_i).cloned().unwrap_or_else(|| "Другое".into()),
                     gto_freq,
                     ev_loss: ha.ev_loss,
+                    off_chart: None,
                 });
             }
-            hands.insert(h, HandRow { cnt: ha.cnt, ev_loss: ha.ev_loss, ev_bb: ha.ev_bb });
+            hands.insert(h, HandRow { cnt: ha.cnt, ev_loss: ha.ev_loss, ev_bb: ha.ev_bb, off_chart: None });
         }
         nodes.push(NodeReport {
             key: node.key.clone(),
@@ -764,6 +882,10 @@ fn build_report(t: &GtoTemplate, agg: ScanAgg, subject_label: String, t0: Instan
             known: a.known,
             ev_loss: a.ev_loss,
             hands,
+            spot: None,
+            judged: None,
+            off_chart: None,
+            off_chart_pct: None,
         });
     }
     nodes.sort_by(|a, b| b.n.cmp(&a.n).then_with(|| a.key.cmp(&b.key)));
@@ -783,6 +905,8 @@ fn build_report(t: &GtoTemplate, agg: ScanAgg, subject_label: String, t0: Instan
                 fold_pct: pf,
                 gto_fold_pct: gf,
                 style: style(v.0, pr, gr, pf, gf),
+                judged: None,
+                off_chart: None,
             })
         })
         .collect();
@@ -800,6 +924,12 @@ fn build_report(t: &GtoTemplate, agg: ScanAgg, subject_label: String, t0: Instan
         groups,
         leaks,
         eval_ms: t0.elapsed().as_secs_f64() * 1000.0,
+        template_kind: kind_gto(),
+        judged_total: None,
+        off_chart_total: None,
+        off_reasons: None,
+        stage: None,
+        villain: None,
     }
 }
 
@@ -841,10 +971,15 @@ pub fn load_template(state: &AppState, id: &str) -> ApiResult<Arc<GtoTemplate>> 
     Ok(t)
 }
 
-/// The active template, if any.
+/// The GTO template of the HUD, if any: never a chart template (see [`TemplateIndex::hud_id`]).
 pub fn active_template(state: &AppState) -> Option<Arc<GtoTemplate>> {
-    let idx = load_index(state);
-    let id = idx.active.or_else(|| idx.templates.first().map(|t| t.id.clone()))?;
+    let id = load_index(state).hud_id()?;
+    load_template(state, &id).ok().filter(|t| t.kind != KIND_CHART)
+}
+
+/// The template of the report window (either kind).
+fn report_template(state: &AppState) -> Option<Arc<GtoTemplate>> {
+    let id = load_index(state).report_id()?;
     load_template(state, &id).ok()
 }
 
@@ -883,6 +1018,24 @@ pub fn scan_subject(
     cancel: &AtomicBool,
 ) -> ApiResult<GtoReport> {
     let t0 = Instant::now();
+    let lk = TemplateLookup::new(t);
+    let mut agg = ScanAgg::default();
+    let label = for_each_subject_hand(state, db, spec, filter, cancel, |hand, rec, events| {
+        add_hand(&mut agg, &lk, hand, rec, events)
+    })?;
+    Ok(build_report(t, agg, label, t0))
+}
+
+/// Calls `f` for each hand of the subject (one player or an alias) that passes the filter, once
+/// per hand; returns the subject's label.
+pub(crate) fn for_each_subject_hand(
+    state: &AppState,
+    db: &Database,
+    spec: &SubjectSpec,
+    filter: Option<&FilterSpec>,
+    cancel: &AtomicBool,
+    mut f: impl FnMut(&HandRec, &PlayerHandRec, &[EventV2Rec]),
+) -> ApiResult<String> {
     let (subject, label) = resolve_subject_global(state, db, spec)?;
     let members: Vec<(u64, Option<i64>, Option<i64>)> = match &subject {
         Subject::SinglePlayer(pid) => vec![(*pid, None, None)],
@@ -902,8 +1055,6 @@ pub fn scan_subject(
     let compiled = qf.compile(&subject);
     let overlays = db.card_overlay_view();
     let apply_overlays = db.has_overlays();
-    let lk = TemplateLookup::new(t);
-    let mut agg = ScanAgg::default();
     let mut seen = std::collections::HashSet::new();
     for seg in db.segments() {
         if cancel.load(Ordering::Relaxed) {
@@ -944,10 +1095,10 @@ pub fn scan_subject(
                 continue;
             }
             let Ok(events) = seg.read_hand_events(hand) else { continue };
-            add_hand(&mut agg, &lk, hand, &rec, &events);
+            f(hand, &rec, &events);
         }
     }
-    Ok(build_report(t, agg, label, t0))
+    Ok(label)
 }
 
 const GROUPS_TTL_SECS: u64 = 600;
@@ -1067,12 +1218,24 @@ fn merge(into: &mut ScanAgg, from: ScanAgg) {
 #[derive(Debug, Serialize)]
 pub struct TemplatesResponse {
     pub active: Option<String>,
+    /// The GTO template the HUD uses.
+    pub hud_active: Option<String>,
     pub templates: Vec<TemplateMeta>,
+    /// Only in the answer to an import: what was imported, with the charts that could not be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub imported: Option<ImportInfo>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ImportInfo {
+    pub id: String,
+    pub kind: String,
+    pub nodes: usize,
+    pub unrecognized: Vec<String>,
 }
 
 fn templates_response(idx: TemplateIndex) -> TemplatesResponse {
-    let active = idx.active.clone().or_else(|| idx.templates.first().map(|t| t.id.clone()));
-    TemplatesResponse { active, templates: idx.templates }
+    TemplatesResponse { active: idx.report_id(), hud_active: idx.hud_id(), templates: idx.templates, imported: None }
 }
 
 pub async fn list_templates(State(state): State<Arc<AppState>>) -> ApiResult<Json<TemplatesResponse>> {
@@ -1117,9 +1280,16 @@ pub async fn import_template(
         source_file: t.source_file.clone(),
         imported_at: t.imported_at,
         nodes: t.nodes.len(),
+        kind: t.kind.clone(),
     });
-    idx.active = Some(t.id.clone());
+    idx.activate(&t.id);
     save_index(&state, &idx)?;
+    let imported = ImportInfo {
+        id: t.id.clone(),
+        kind: t.kind.clone(),
+        nodes: t.nodes.len(),
+        unrecognized: t.unrecognized.clone(),
+    };
     // A pack imported again keeps its id: nothing computed from the old ranges may survive.
     forget_template_groups(&t.id);
     if let Ok(mut c) = template_cache().lock() {
@@ -1127,7 +1297,9 @@ pub async fn import_template(
     }
     clear_report_cache();
     crate::handlers_hud::clear_hud_detail_cache();
-    Ok(Json(templates_response(idx)))
+    let mut resp = templates_response(idx);
+    resp.imported = Some(imported);
+    Ok(Json(resp))
 }
 
 pub async fn get_template(
@@ -1150,7 +1322,7 @@ pub async fn activate_template(
     if !idx.templates.iter().any(|t| t.id == req.id) {
         return Err(ApiError::not_found("template not found"));
     }
-    idx.active = Some(req.id);
+    idx.activate(&req.id);
     save_index(&state, &idx)?;
     clear_report_cache();
     crate::handlers_hud::clear_hud_detail_cache();
@@ -1162,10 +1334,7 @@ pub async fn delete_template(
     AxPath(id): AxPath<String>,
 ) -> ApiResult<Json<TemplatesResponse>> {
     let mut idx = load_index(&state);
-    idx.templates.retain(|t| t.id != id);
-    if idx.active.as_deref() == Some(id.as_str()) {
-        idx.active = idx.templates.first().map(|t| t.id.clone());
-    }
+    idx.remove(&id);
     {
         let mut cfg = state
             .global_config
@@ -1190,6 +1359,12 @@ pub struct ReportRequest {
     pub filter: Option<FilterSpec>,
     #[serde(default)]
     pub template_id: Option<String>,
+    /// Chart templates: tournament stage (`early` default, `late`, `prebubble`); ignored for GTO.
+    #[serde(default)]
+    pub stage: Option<String>,
+    /// Chart templates: villain type (`reg` default, `fish`); ignored for GTO.
+    #[serde(default)]
+    pub villain: Option<String>,
 }
 
 pub async fn gto_report(
@@ -1198,18 +1373,23 @@ pub async fn gto_report(
 ) -> ApiResult<Json<GtoReport>> {
     let t = match &req.template_id {
         Some(id) => load_template(&state, id)?,
-        None => active_template(&state)
-            .ok_or_else(|| ApiError::bad_request("сначала загрузите GTO-шаблон (.fbrange2)"))?,
+        None => report_template(&state)
+            .ok_or_else(|| ApiError::bad_request("сначала загрузите шаблон (.fbrange2)"))?,
     };
+    let chart_params = (t.kind == KIND_CHART)
+        .then(|| crate::chart_preflop::ChartParams::new(req.stage.as_deref(), req.villain.as_deref()));
     let (_p, db_arc) = state.active_db()?;
     let sig = db_arc.read().map(|db| db.db_snapshot_sig()).unwrap_or_default();
-    let cache_key = format!(
+    let mut cache_key = format!(
         "{}|{}|{}|{}",
         t.id,
         sig,
         serde_json::to_string(&req.subject).unwrap_or_default(),
         serde_json::to_string(&req.filter).unwrap_or_default()
     );
+    if let Some(p) = &chart_params {
+        cache_key.push_str(&format!("|{}|{}", p.stage, p.villain));
+    }
     if let Some(r) = report_cache().lock().ok().and_then(|c| {
         c.get(&cache_key)
             .filter(|(at, _)| at.elapsed().as_secs() < REPORT_TTL_SECS)
@@ -1229,7 +1409,10 @@ pub async fn gto_report(
     let report = tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let db = db_arc.read().map_err(|_| ApiError::internal("db lock poisoned"))?;
-        scan_subject(&st, &db, &t, &req.subject, req.filter.as_ref(), &cancel)
+        match &chart_params {
+            Some(p) => crate::chart_preflop::scan_subject_chart(&st, &db, &t, &req.subject, req.filter.as_ref(), p, &cancel),
+            None => scan_subject(&st, &db, &t, &req.subject, req.filter.as_ref(), &cancel),
+        }
     })
     .await
     .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
@@ -1282,6 +1465,8 @@ mod tests {
             fold_pct: 0.0,
             gto_fold_pct: 0.0,
             style: "gto",
+            judged: None,
+            off_chart: None,
         };
         let tpl = "test-groups-cache-tpl".to_string();
         let a = (PathBuf::from("D:/test/groups_a.pddb"), tpl.clone(), 424_242);

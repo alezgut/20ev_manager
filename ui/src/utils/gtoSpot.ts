@@ -1,3 +1,5 @@
+import type { GtoChartSpot } from '../api/client';
+
 /**
  * Human-readable description of a GTO template spot, built from the node's `hero` and `line`.
  * Pure (no React): every text comes in two languages, the caller picks with `tr`.
@@ -122,4 +124,104 @@ export function gtoSpotChainText(d: GtoSpotDesc, isEn: boolean): string {
   const pick = (t: GtoText) => (isEn ? t.en : t.ru);
   if (d.chain.length === 0) return pick(d.note);
   return d.chain.map((s) => pick(s.text)).join(' → ') + pick(d.tail);
+}
+
+/* ---------------------------------------------------------------------------------------------
+ * Chart templates (hand-drawn charts): the spot comes as a structure, not as a line.
+ * ------------------------------------------------------------------------------------------- */
+
+
+export interface ChartSpotDesc {
+  /** "Опен-рейз", "Защита BB против CO", "Сквиз: ранний + поздний". */
+  title: GtoText;
+  /** "20 bb (17.5–22.5) · поздняя · против рега". */
+  sub: GtoText;
+}
+
+const SQZ_EARLY = ['EP', 'MP', 'LJ'];
+
+function seats(list: string[]): string {
+  if (list.length === 0) return '';
+  if (list.length === 1) return list[0];
+  return `${list[0]}–${list[list.length - 1]}`;
+}
+
+function num(v: number): string {
+  return Number.isInteger(v) ? String(v) : v.toFixed(1);
+}
+
+/** "20 bb (17.5–22.5)", "40+ bb (от 32.5)", "15–25 bb". */
+export function chartStackText(s: GtoChartSpot): GtoText {
+  const written = s.stack_point
+    ? num(s.stack_from)
+    : s.stack_to == null
+      ? `${num(s.stack_from)}+`
+      : `${num(s.stack_from)}–${num(s.stack_to)}`;
+  const lo = num(s.stack_lo);
+  const hi = s.stack_hi == null ? null : num(s.stack_hi);
+  const sameAsWritten = s.stack_lo === s.stack_from && (s.stack_hi ?? null) === (s.stack_to ?? null);
+  if (sameAsWritten) return { ru: `${written} bb`, en: `${written} bb` };
+  if (hi == null) return { ru: `${written} bb (от ${lo})`, en: `${written} bb (from ${lo})` };
+  return { ru: `${written} bb (${lo}–${hi})`, en: `${written} bb (${lo}–${hi})` };
+}
+
+const STAGE_TEXT: Record<string, GtoText> = {
+  early: { ru: 'ранняя', en: 'early' },
+  late: { ru: 'поздняя', en: 'late' },
+  prebubble: { ru: 'пребабл', en: 'pre-bubble' },
+};
+
+export function describeChartSpot(s: GtoChartSpot): ChartSpotDesc {
+  const v = seats(s.villains);
+  let title: GtoText;
+  switch (s.scenario) {
+    case 'rfi':
+      title =
+        s.group === 'bvb'
+          ? { ru: 'SB против BB · нет опена', en: 'SB vs BB · unopened' }
+          : { ru: 'Опен-рейз', en: 'Open raise' };
+      break;
+    case 'iso':
+      title = { ru: 'Изолейт против лимпа', en: 'Isolation vs limp' };
+      break;
+    case 'bb_def':
+      title = {
+        ru: `Защита BB против ${v}${s.open_min != null ? ` · опен ${num(s.open_min)}+ bb` : ''}`,
+        en: `BB defence vs ${v}${s.open_min != null ? ` · open ${num(s.open_min)}+ bb` : ''}`,
+      };
+      break;
+    case 'vs_open':
+      title = v ? { ru: `Против опена ${v}`, en: `vs ${v} open` } : { ru: 'Против опена', en: 'vs open' };
+      break;
+    case 'squeeze': {
+      const g = (list: string[]): GtoText =>
+        list.length > 0 && list.every((p) => SQZ_EARLY.includes(p))
+          ? { ru: 'ранний', en: 'early' }
+          : { ru: 'поздний', en: 'late' };
+      const a = g(s.villains);
+      const b = g(s.callers);
+      title = { ru: `Сквиз: ${a.ru} + ${b.ru}`, en: `Squeeze: ${a.en} + ${b.en}` };
+      break;
+    }
+    case 'vs_3bet':
+      title = { ru: `Против 3-бета ${v}`, en: `vs ${v} 3-bet` };
+      break;
+    case 'bvb_limp':
+      title = { ru: 'BB против лимпа SB', en: 'BB vs SB limp' };
+      break;
+    case 'bvb_raise':
+      title = { ru: 'BB против рейза SB', en: 'BB vs SB raise' };
+      break;
+    default:
+      title = { ru: s.section, en: s.section };
+  }
+  const st = chartStackText(s);
+  const parts: GtoText[] = [st];
+  if (s.stage) parts.push(STAGE_TEXT[s.stage] ?? { ru: s.stage, en: s.stage });
+  if (s.opp) parts.push(s.opp === 'fish' ? { ru: 'против фиша', en: 'vs fish' } : { ru: 'против рега', en: 'vs reg' });
+  if (s.open_max != null) parts.push({ ru: `опен < ${num(s.open_max)} bb`, en: `open < ${num(s.open_max)} bb` });
+  return {
+    title,
+    sub: { ru: parts.map((p) => p.ru).join(' · '), en: parts.map((p) => p.en).join(' · ') },
+  };
 }

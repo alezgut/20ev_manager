@@ -4415,6 +4415,13 @@
 .gto-key { display: inline-block; width: 9px; height: 9px; border: 1.5px solid; border-radius: 2px; }
 .gto-key.is-more { border-color: var(--bad); }
 .gto-key.is-less { border-color: var(--info); margin-left: 8px; }
+/* Chart templates (hand-drawn charts) */
+.gto-chart-param { display: inline-flex; align-items: center; gap: 6px; font-size: 12px; color: var(--dim); }
+.gto-kind-key { display: inline-flex; align-items: center; gap: 4px; margin-right: 6px; }
+.gto-chart-hand { white-space: nowrap; font-size: 12px; color: var(--dim); }
+.gto-import-note { border: 1px solid var(--line); border-left: 3px solid var(--warn); border-radius: 6px; padding: 6px 10px; font-size: 12px; max-height: 160px; overflow: auto; }
+.gto-import-note-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.gto-import-note ul { margin: 4px 0 0; padding-left: 18px; color: var(--dim); }
 
 /* ── MTT EV report ─────────────────────────────────────────────── */
 .mtt-ev-controls {

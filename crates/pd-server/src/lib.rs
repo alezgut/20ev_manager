@@ -11,6 +11,7 @@ pub mod handlers_hands;
 pub mod handlers_hud;
 pub mod handlers_etalon;
 pub mod handlers_notes;
+pub mod chart_preflop;
 pub mod fish_lines;
 pub mod gto_preflop;
 pub mod winamax_ipc;

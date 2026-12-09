@@ -1667,6 +1667,11 @@ impl AppState {
             if let Some(dir) = exe.parent() {
                 candidates.push(dir.join("pokerdesk.dll"));
             }
+            // Self-built exe deep inside a checkout (crates/pd-desktop/target/release): the SDK DLL
+            // is the workspace build at <repo>/target/release/pokerdesk.dll.
+            for anc in exe.ancestors().skip(2).take(5) {
+                candidates.push(anc.join("target").join("release").join("pokerdesk.dll"));
+            }
         }
         candidates.extend([
             PathBuf::from("dist/pokerdesk.dll"),
@@ -1691,8 +1696,9 @@ impl AppState {
         if let Ok(exe) = std::env::current_exe() {
             if let Some(dir) = exe.parent() {
                 candidates.push(dir.join("bindings").join("python"));
-                if let Some(parent) = dir.parent() {
-                    candidates.push(parent.join("bindings").join("python"));
+                // Also up the tree, for a self-built exe inside a checkout.
+                for anc in dir.ancestors().skip(1).take(5) {
+                    candidates.push(anc.join("bindings").join("python"));
                 }
             }
         }

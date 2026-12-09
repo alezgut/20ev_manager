@@ -133,18 +133,12 @@ struct Row {
     detail: Option<pd_stats::PotTopHand>,
 }
 
+/// Position label as in the rest of the app (`pd_model::Position`: `EP` / `EP1` / `EP2` / `MP`
+/// ...); empty when unknown.
 fn position_label(p: u8) -> &'static str {
-    match p {
-        1 => "SB",
-        2 => "BB",
-        3 => "UTG",
-        4 => "UTG1",
-        5 => "UTG2",
-        6 => "LJ",
-        7 => "HJ",
-        8 => "CO",
-        9 => "BTN",
-        _ => "",
+    match pd_model::Position::from_u8(p) {
+        pd_model::Position::Unknown => "",
+        pos => pos.as_str(),
     }
 }
 
@@ -513,5 +507,13 @@ mod tests {
         let s = split_sessions(&rows, 1800);
         assert_eq!(s.iter().map(|x| x.len()).collect::<Vec<_>>(), vec![3, 1]);
         assert!(split_sessions(&[], 1800).is_empty());
+    }
+
+    #[test]
+    fn position_labels_match_the_model() {
+        let labels: Vec<&str> = [1u8, 2, 3, 4, 5, 6, 7, 8, 9, 11].iter().map(|&p| position_label(p)).collect();
+        assert_eq!(labels, vec!["SB", "BB", "EP1", "EP2", "MP", "LJ", "HJ", "CO", "BTN", "EP"]);
+        assert_eq!(position_label(0), "");
+        assert_eq!(position_label(10), "");
     }
 }

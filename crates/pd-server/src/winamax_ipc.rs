@@ -112,6 +112,15 @@ fn money(v: &Value) -> Option<f64> {
     }
 }
 
+/// Most seats a Winamax table has.
+const MAX_SEATS: u8 = 10;
+
+/// 1-based seat number from a 0-based `SEAT_ID` / `DEALER`; `None` outside the table (negative,
+/// fractional or too large: never an overflowing `as u8 + 1`).
+fn seat_no_of(id: f64) -> Option<u8> {
+    (id >= 0.0 && id < f64::from(MAX_SEATS) && id.fract() == 0.0).then(|| id as u8 + 1)
+}
+
 /// `(routing key, table)` from one decoded message, if it is a `TABLE:STATUS`.
 fn parse_status_message(msg: &[u8]) -> Option<(String, IpcTable)> {
     // Cheap filter before any JSON work (most messages are something else).
@@ -138,20 +147,16 @@ fn parse_status_message(msg: &[u8]) -> Option<(String, IpcTable)> {
             if parts.len() > 3 { parts[..3].join("-") } else { h.to_string() }
         })
         .unwrap_or_default();
-    let button_seat = game
-        .get("DEALER")
-        .and_then(money)
-        .filter(|d| *d >= 0.0)
-        .map(|d| d as u8 + 1);
+    let button_seat = game.get("DEALER").and_then(money).and_then(seat_no_of);
     let mut seats = Vec::new();
     for s in st.get("SEATS")?.as_array()? {
         let Some(p) = s.get("PLAYER") else { continue };
         let Some(login) = p.get("LOGIN").and_then(Value::as_str).filter(|l| !l.is_empty()) else {
             continue;
         };
-        let Some(id) = s.get("SEAT_ID").and_then(money) else { continue };
+        let Some(seat_no) = s.get("SEAT_ID").and_then(money).and_then(seat_no_of) else { continue };
         let stack = p.get("PREV_MONEY").and_then(money).or_else(|| p.get("MONEY").and_then(money));
-        seats.push(IpcSeat { seat_no: id as u8 + 1, login: login.to_string(), stack: stack.unwrap_or(0.0) });
+        seats.push(IpcSeat { seat_no, login: login.to_string(), stack: stack.unwrap_or(0.0) });
     }
     if seats.is_empty() || bb <= 0.0 {
         return None;
@@ -167,9 +172,7 @@ impl IpcTail {
         let len = meta.len();
         let attach = self.path.as_ref() != Some(&path) || len < self.offset;
         if attach {
-            self.path = Some(path.clone());
-            self.offset = len.saturating_sub(INITIAL_TAIL_BYTES);
-            self.carry.clear();
+            self.attach(path.clone(), len);
         }
         if len == self.offset {
             return;
@@ -205,11 +208,21 @@ impl IpcTail {
         }
         self.carry = data[start..].to_vec();
     }
+
+    /// (Re)attaches to a log file (new client launch, or the file was truncated).
+    fn attach(&mut self, path: PathBuf, len: u64) {
+        self.path = Some(path);
+        self.offset = len.saturating_sub(INITIAL_TAIL_BYTES);
+        self.carry.clear();
+        // Seatings of the previous log (client restart) are not current any more.
+        self.tables.clear();
+    }
 }
 
 /// Last seating of the table with this routing key (`gf.cgmatchmaker.gf_1.t23262326.0`).
 pub fn table_status(rk: &str) -> Option<IpcTable> {
-    let mut t = tail().lock().ok()?;
+    // A poisoned lock must not switch Escape seating off until restart.
+    let mut t = tail().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
     t.refresh();
     t.tables.get(rk).cloned()
 }
@@ -244,5 +257,43 @@ mod tests {
         // Other messages are ignored.
         let other = r#"{"CMD":"RECV","DATA":{"RK":"prefs","RESULT":"CLIENT:PING"}}"#;
         assert!(parse_status_message(other.as_bytes()).is_none());
+    }
+
+    fn status_msg(dealer: &str, seat_ids: &[&str]) -> Vec<u8> {
+        let seats: Vec<String> = seat_ids
+            .iter()
+            .enumerate()
+            .map(|(i, id)| format!(r#"{{"SEAT_ID":"{id}","PLAYER":{{"LOGIN":"p{i}","MONEY":"10"}}}}"#))
+            .collect();
+        let body = format!(
+            r#"{{"GAME":{{"BETTING":"0.25-0.5-no-limit","DEALER":"{dealer}","STATUS":"RUNNING","HAND_ID":"1-2-3"}},"SEATS":[{}]}}"#,
+            seats.join(",")
+        );
+        serde_json::json!({"CMD":"RECV","DATA":{"RK":"gf.t","RESULT":format!("TABLE:STATUS {body}")}})
+            .to_string()
+            .into_bytes()
+    }
+
+    #[test]
+    fn out_of_range_seats_do_not_panic() {
+        // 255 used to overflow `as u8 + 1` (panic under the tail lock).
+        let (_, t) = parse_status_message(&status_msg("255", &["0", "255", "1e9", "-1", "2.5", "5"])).unwrap();
+        assert_eq!(t.button_seat, None);
+        let seats: Vec<u8> = t.seats.iter().map(|s| s.seat_no).collect();
+        assert_eq!(seats, vec![1, 6]);
+        let (_, t) = parse_status_message(&status_msg("9", &["9"])).unwrap();
+        assert_eq!(t.button_seat, Some(10));
+        assert_eq!(t.seats[0].seat_no, 10);
+        assert_eq!(seat_no_of(10.0), None);
+    }
+
+    #[test]
+    fn reattaching_drops_old_seatings() {
+        let mut t = IpcTail::default();
+        let (rk, table) = parse_status_message(&status_msg("0", &["0", "1"])).unwrap();
+        t.tables.insert(rk, table);
+        t.attach(PathBuf::from("ipc_log_2_1.data"), 10);
+        assert!(t.tables.is_empty());
+        assert_eq!(t.offset, 0);
     }
 }

@@ -21,6 +21,7 @@ use pd_storage::Database;
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap};
 use std::io::Read;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
@@ -951,24 +952,37 @@ pub fn scan_subject(
 
 const GROUPS_TTL_SECS: u64 = 600;
 
-/// [`player_groups`] with a 10-minute cache per (template, player).
-pub fn player_groups_cached(db: &Database, t: &GtoTemplate, player_id: u64) -> Vec<GroupSummary> {
-    type Cache = Mutex<HashMap<(String, u64), (Instant, Vec<GroupSummary>)>>;
-    static C: OnceLock<Cache> = OnceLock::new();
-    let cache = C.get_or_init(|| Mutex::new(HashMap::new()));
-    let key = (t.id.clone(), player_id);
-    if let Some(v) = cache.lock().ok().and_then(|c| {
-        c.get(&key).filter(|(at, _)| at.elapsed().as_secs() < GROUPS_TTL_SECS).map(|(_, v)| v.clone())
-    }) {
+/// Groups cache key: (database path, template id, player id); player ids are per database.
+type GroupsKey = (PathBuf, String, u64);
+type GroupsCache = HashMap<GroupsKey, (Instant, Vec<GroupSummary>)>;
+
+fn groups_cache() -> &'static Mutex<GroupsCache> {
+    static C: OnceLock<Mutex<GroupsCache>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn groups_cache_get(key: &GroupsKey) -> Option<Vec<GroupSummary>> {
+    let c = groups_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    c.get(key).filter(|(at, _)| at.elapsed().as_secs() < GROUPS_TTL_SECS).map(|(_, v)| v.clone())
+}
+
+fn groups_cache_put(key: GroupsKey, v: Vec<GroupSummary>) {
+    let mut c = groups_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if c.len() > 2048 {
+        c.clear();
+    }
+    c.insert(key, (Instant::now(), v));
+}
+
+/// [`player_groups`] with a 10-minute cache per (database, template, player); `db_key` is the
+/// path of `db`.
+pub fn player_groups_cached(db_key: &Path, db: &Database, t: &GtoTemplate, player_id: u64) -> Vec<GroupSummary> {
+    let key = (db_key.to_path_buf(), t.id.clone(), player_id);
+    if let Some(v) = groups_cache_get(&key) {
         return v;
     }
     let v = player_groups(db, t, player_id);
-    if let Ok(mut c) = cache.lock() {
-        if c.len() > 2048 {
-            c.clear();
-        }
-        c.insert(key, (Instant::now(), v.clone()));
-    }
+    groups_cache_put(key, v.clone());
     v
 }
 
@@ -1069,11 +1083,17 @@ pub async fn import_template(
     Json(req): Json<ImportRequest>,
 ) -> ApiResult<Json<TemplatesResponse>> {
     use base64::Engine as _;
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(req.data_b64.trim())
-        .map_err(|e| ApiError::bad_request(format!("base64: {e}")))?;
-    let t = parse_fbrange(&bytes, &req.file_name).map_err(ApiError::bad_request)?;
-    let raw = serde_json::to_string(&t).map_err(|e| ApiError::internal(e.to_string()))?;
+    // Decoding and parsing a range pack is CPU work: keep it off the async runtime.
+    let (t, raw) = tokio::task::spawn_blocking(move || -> ApiResult<(GtoTemplate, String)> {
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(req.data_b64.trim())
+            .map_err(|e| ApiError::bad_request(format!("base64: {e}")))?;
+        let t = parse_fbrange(&bytes, &req.file_name).map_err(ApiError::bad_request)?;
+        let raw = serde_json::to_string(&t).map_err(|e| ApiError::internal(e.to_string()))?;
+        Ok((t, raw))
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("template import task: {e}")))??;
     {
         let mut cfg = state
             .global_config
@@ -1238,6 +1258,29 @@ mod tests {
         assert_eq!(style(100, 9.0, 13.0, 50.0, 62.0), "passive");
         // BB vs BU: 3-bets 10% (GTO 13%) but defends more by calling.
         assert_eq!(style(100, 9.5, 12.9, 57.1, 62.0), "passive");
+    }
+
+    #[test]
+    fn groups_cache_is_per_database() {
+        let g = |n: u64| GroupSummary {
+            group: "open",
+            n,
+            raise_pct: 0.0,
+            gto_raise_pct: 0.0,
+            fold_pct: 0.0,
+            gto_fold_pct: 0.0,
+            style: "gto",
+        };
+        let tpl = "test-groups-cache-tpl".to_string();
+        let a = (PathBuf::from("D:/test/groups_a.pddb"), tpl.clone(), 424_242);
+        let b = (PathBuf::from("D:/test/groups_b.pddb"), tpl, 424_242);
+        groups_cache_put(a.clone(), vec![g(7)]);
+        assert_eq!(groups_cache_get(&a).map(|v| v[0].n), Some(7));
+        // Same template and player id, other database: never the first database's groups.
+        assert!(groups_cache_get(&b).is_none());
+        groups_cache_put(b.clone(), vec![g(9)]);
+        assert_eq!(groups_cache_get(&a).map(|v| v[0].n), Some(7));
+        assert_eq!(groups_cache_get(&b).map(|v| v[0].n), Some(9));
     }
 
     #[test]

@@ -677,12 +677,16 @@ fn build_hud_webview(
 }
 
 /// Background thread: polls table windows every 120 ms while the HUD is enabled and posts a
-/// `HudSync` snapshot to the event loop whenever the set of tables or any rectangle changes.
+/// `HudSync` snapshot to the event loop whenever the set of tables or any rectangle changes, and
+/// again every `HUD_RESYNC` even without changes, so an overlay whose window or WebView failed
+/// to build is retried without waiting for its table to move.
 fn spawn_hud_tracker(proxy: EventLoopProxy<DesktopCommand>, state: Arc<AppState>) {
+    const HUD_RESYNC: Duration = Duration::from_secs(5);
     let _ = std::thread::Builder::new()
         .name("hud-tracker".into())
         .spawn(move || {
             let mut last: Option<Vec<hud::HudTableWindow>> = None;
+            let mut last_sent = Instant::now();
             let mut enabled = false;
             let mut cfg_checked = Instant::now() - Duration::from_secs(10);
             loop {
@@ -694,7 +698,8 @@ fn spawn_hud_tracker(proxy: EventLoopProxy<DesktopCommand>, state: Arc<AppState>
                     cfg_checked = Instant::now();
                 }
                 let tables = if enabled { hud::enumerate_tables() } else { Vec::new() };
-                if last.as_ref() != Some(&tables) {
+                let resync = !tables.is_empty() && last_sent.elapsed() >= HUD_RESYNC;
+                if last.as_ref() != Some(&tables) || resync {
                     if proxy
                         .send_event(DesktopCommand::HudSync {
                             tables: tables.clone(),
@@ -704,6 +709,7 @@ fn spawn_hud_tracker(proxy: EventLoopProxy<DesktopCommand>, state: Arc<AppState>
                         break;
                     }
                     last = Some(tables);
+                    last_sent = Instant::now();
                 }
                 std::thread::sleep(Duration::from_millis(if enabled { 120 } else { 1000 }));
             }

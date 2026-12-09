@@ -103,14 +103,14 @@ fn pinned_hud_db_cell() -> &'static Mutex<Option<PathBuf>> {
 }
 
 fn remember_pinned_hud_db(cfg: &HudConfig) {
-    if let Ok(mut g) = pinned_hud_db_cell().lock() {
-        *g = cfg.db_path.as_deref().map(PathBuf::from);
-    }
+    // A poisoned cell must not silently drop the pinning (the HUD would read the active base).
+    *pinned_hud_db_cell().lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+        cfg.db_path.as_deref().map(PathBuf::from);
 }
 
 /// The database the HUD is pinned to, as last loaded or saved (no config lock taken).
 pub fn pinned_hud_db_path(_state: &AppState) -> Option<PathBuf> {
-    pinned_hud_db_cell().lock().ok().and_then(|g| g.clone())
+    pinned_hud_db_cell().lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone()
 }
 
 /// Database for every table-HUD read: the pinned one when set and openable, else the active one.
@@ -179,9 +179,59 @@ pub async fn put_hud_config(
 // Hand-history location
 // ============================================================================
 
+/// How long the list of auto-detected history folders (and the hero found in them) is reused:
+/// the overlay polls several times a second per table.
+const HISTORY_DIRS_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+/// How long a table's history file path is reused (while the file still exists).
+const TABLE_FILE_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
+/// [`scan_winamax_history_dirs`], cached for [`HISTORY_DIRS_TTL`].
+pub fn winamax_history_dirs() -> Vec<PathBuf> {
+    type DirsCache = Option<(std::time::Instant, Vec<PathBuf>)>;
+    static C: OnceLock<Mutex<DirsCache>> = OnceLock::new();
+    let cell = C.get_or_init(|| Mutex::new(None));
+    if let Some((at, v)) = cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref()
+        && at.elapsed() < HISTORY_DIRS_TTL
+    {
+        return v.clone();
+    }
+    let v = scan_winamax_history_dirs();
+    *cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some((std::time::Instant::now(), v.clone()));
+    v
+}
+
+type TableFileCache = HashMap<(Vec<PathBuf>, String), (std::time::Instant, PathBuf)>;
+
+fn table_file_cache() -> &'static Mutex<TableFileCache> {
+    static C: OnceLock<Mutex<TableFileCache>> = OnceLock::new();
+    C.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// [`find_table_file`] with a [`TABLE_FILE_TTL`] cache of found paths; a cached path is used only
+/// while it still exists (a miss is never cached: a table's first file may appear any moment).
+pub fn find_table_file_cached(dirs: &[PathBuf], table_name: &str) -> Option<PathBuf> {
+    let key = (dirs.to_vec(), table_name.to_string());
+    {
+        let c = table_file_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some((at, p)) = c.get(&key)
+            && at.elapsed() < TABLE_FILE_TTL
+            && p.is_file()
+        {
+            return Some(p.clone());
+        }
+    }
+    let found = find_table_file(dirs, table_name)?;
+    let mut c = table_file_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    if c.len() > 256 {
+        c.retain(|_, (at, _)| at.elapsed() < TABLE_FILE_TTL);
+    }
+    c.insert(key, (std::time::Instant::now(), found.clone()));
+    Some(found)
+}
+
 /// Auto-detected Winamax hand-history folders: `%APPDATA%\winamax\documents\accounts\*\history`
 /// (current Electron client) and `Documents\Winamax Poker\accounts\*\history` (legacy client).
-pub fn winamax_history_dirs() -> Vec<PathBuf> {
+pub fn scan_winamax_history_dirs() -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::new();
     if let Some(ad) = std::env::var_os("APPDATA") {
         roots.push(PathBuf::from(ad).join("winamax").join("documents").join("accounts"));
@@ -556,7 +606,7 @@ fn incognito_sitting_stats(hands: &[IncognitoHand], seat_no: u8) -> Option<HudSe
         ev_bb_sum: sum.ev_bb_sum,
         ..Default::default()
     };
-    Some(HudSeatStats::from_summary(&rec))
+    Some(HudSeatStats::from_summary(&rec, None))
 }
 
 /// Winamax incognito tables name every opponent `Incognito N` after their seat number, so the
@@ -675,26 +725,49 @@ pub fn classify_archetype(i: ArchetypeInput) -> Option<&'static str> {
 
 const AFQ_TTL_SECS: u64 = 600;
 
+/// AFQ cache key: player ids are per database, so the database path is part of the key.
+type AfqKey = (PathBuf, u64);
+
 #[allow(clippy::type_complexity)]
-fn afq_cache() -> &'static Mutex<(HashMap<u64, (std::time::Instant, Option<(f64, u64)>)>, std::collections::HashSet<u64>)> {
-    static C: OnceLock<Mutex<(HashMap<u64, (std::time::Instant, Option<(f64, u64)>)>, std::collections::HashSet<u64>)>> =
+fn afq_cache() -> &'static Mutex<(HashMap<AfqKey, (std::time::Instant, Option<(f64, u64)>)>, std::collections::HashSet<AfqKey>)> {
+    static C: OnceLock<Mutex<(HashMap<AfqKey, (std::time::Instant, Option<(f64, u64)>)>, std::collections::HashSet<AfqKey>)>> =
         OnceLock::new();
     C.get_or_init(|| Mutex::new((HashMap::new(), std::collections::HashSet::new())))
 }
 
-/// Cached AFQ (% and opportunities) of a player, if computed recently.
-pub fn afq_cached(pid: u64) -> Option<(f64, u64)> {
-    let c = afq_cache().lock().ok()?;
-    c.0.get(&pid).and_then(|(at, v)| (at.elapsed().as_secs() < AFQ_TTL_SECS).then_some(*v)).flatten()
+/// Cached AFQ (% and opportunities) of a player of the database `db`, if computed recently.
+pub fn afq_cached(db: &Path, pid: u64) -> Option<(f64, u64)> {
+    let c = afq_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    c.0.get(&(db.to_path_buf(), pid))
+        .and_then(|(at, v)| (at.elapsed().as_secs() < AFQ_TTL_SECS).then_some(*v))
+        .flatten()
 }
 
-/// Starts background AFQ computations for the given fish players that have no fresh value.
-pub fn request_afq(state: &Arc<AppState>, pids: &[u64]) {
+fn afq_store(db: &Path, pid: u64, v: Option<(f64, u64)>) {
+    let mut c = afq_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let key = (db.to_path_buf(), pid);
+    c.1.remove(&key);
+    if c.0.len() > 4096 {
+        c.0.retain(|_, (at, _)| at.elapsed().as_secs() < AFQ_TTL_SECS);
+    }
+    c.0.insert(key, (std::time::Instant::now(), v));
+}
+
+/// Starts background AFQ computations for the given fish players of the database `db` (the one
+/// their ids were resolved in) that have no fresh value.
+pub fn request_afq(
+    state: &Arc<AppState>,
+    db: (PathBuf, Arc<std::sync::RwLock<pd_storage::Database>>),
+    pids: &[u64],
+) {
+    let (db_key, db) = db;
     let mut todo = Vec::new();
-    if let Ok(mut c) = afq_cache().lock() {
+    {
+        let mut c = afq_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         for &pid in pids {
-            let fresh = c.0.get(&pid).is_some_and(|(at, _)| at.elapsed().as_secs() < AFQ_TTL_SECS);
-            if !fresh && c.1.insert(pid) {
+            let key = (db_key.clone(), pid);
+            let fresh = c.0.get(&key).is_some_and(|(at, _)| at.elapsed().as_secs() < AFQ_TTL_SECS);
+            if !fresh && c.1.insert(key) {
                 todo.push(pid);
             }
         }
@@ -702,14 +775,6 @@ pub fn request_afq(state: &Arc<AppState>, pids: &[u64]) {
     if todo.is_empty() {
         return;
     }
-    let Ok((_, db)) = hud_db(&state) else {
-        if let Ok(mut c) = afq_cache().lock() {
-            for pid in &todo {
-                c.1.remove(pid);
-            }
-        }
-        return;
-    };
     let registry = state.default_registry.clone();
     tokio::task::spawn_blocking(move || {
         for pid in todo {
@@ -724,21 +789,20 @@ pub fn request_afq(state: &Arc<AppState>, pids: &[u64]) {
                 .ok()
                 .and_then(|res| res.get("AFQ").and_then(|r| r.pct.map(|p| (p, r.opps))))
             });
-            if let Ok(mut c) = afq_cache().lock() {
-                c.1.remove(&pid);
-                if c.0.len() > 4096 {
-                    c.0.retain(|_, (at, _)| at.elapsed().as_secs() < AFQ_TTL_SECS);
-                }
-                c.0.insert(pid, (std::time::Instant::now(), v));
-            }
+            afq_store(&db_key, pid, v);
         }
     });
 }
 
 impl HudSeatStats {
-    pub fn from_summary(sum: &PlayerSummaryRecord) -> Self {
+    /// Headline stats from a summary row; `db` is the database the row was read from (keys the
+    /// cached AFQ, `None`: no AFQ).
+    pub fn from_summary(sum: &PlayerSummaryRecord, db: Option<&Path>) -> Self {
         let (vpip, pfr, three_bet) = (sum.vpip_pct(), sum.pfr_pct(), sum.three_bet_pct());
-        let afq = if sum.player_id != 0 { afq_cached(sum.player_id) } else { None };
+        let afq = match db {
+            Some(db) if sum.player_id != 0 => afq_cached(db, sum.player_id),
+            _ => None,
+        };
         let archetype = classify_archetype(ArchetypeInput {
             hands: sum.hands,
             vpip,
@@ -828,13 +892,37 @@ pub async fn hud_table(
     }
     let cfg = load_hud_config(&state);
     let state_cl = state.clone();
-    let resp = tokio::task::spawn_blocking(move || -> ApiResult<HudTableResponse> {
+    let (resp, hud) = tokio::task::spawn_blocking(move || -> ApiResult<(HudTableResponse, Option<HudDb>)> {
+        // One database for the whole response: player ids, summaries and the AFQ requested below.
+        let hud = hud_db(&state_cl).ok();
+        let resp = hud_table_blocking(hud.as_ref(), cfg, table_name)?;
+        Ok((resp, hud))
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
+    if let Some(hud) = hud {
+        let fish: Vec<u64> = resp
+            .seats
+            .iter()
+            .filter(|s| s.stats.as_ref().is_some_and(needs_afq))
+            .filter_map(|s| s.player_id)
+            .collect();
+        request_afq(&state, hud, &fish);
+    }
+    Ok(Json(resp))
+}
+
+/// A database handle with its path (the key of the per-database caches).
+type HudDb = (PathBuf, Arc<std::sync::RwLock<pd_storage::Database>>);
+
+fn hud_table_blocking(hud: Option<&HudDb>, cfg: HudConfig, table_name: String) -> ApiResult<HudTableResponse> {
+    {
         let mut dirs: Vec<PathBuf> = cfg.hh_dirs.iter().map(PathBuf::from).collect();
         dirs.extend(winamax_history_dirs());
-        if let Some(resp) = fast_fold_response(&state_cl, &table_name, &dirs) {
+        if let Some(resp) = fast_fold_response(hud, &table_name, &dirs) {
             return Ok(resp);
         }
-        let Some(path) = find_table_file(&dirs, &table_name) else {
+        let Some(path) = find_table_file_cached(&dirs, &table_name) else {
             return Ok(HudTableResponse::not_found(&table_name, "hand history file not found"));
         };
         let file_age_secs = std::fs::metadata(&path)
@@ -852,8 +940,8 @@ pub async fn hud_table(
             live.hero_name.as_deref() != Some(s.name.as_str()) && is_anonymous_name(&s.name)
         });
         let incognito_hands = if incognito { incognito_hands(&path).ok() } else { None };
-        let db_arc = hud_db(&state_cl).ok().map(|(_, db)| db);
-        let db_guard = db_arc.as_ref().and_then(|d| d.read().ok());
+        let db_guard = hud.and_then(|(_, d)| d.read().ok());
+        let db_key = hud.map(|(p, _)| p.as_path());
         let mut seats = Vec::with_capacity(live.seats.len());
         let mut hero_seat = None;
         let mut anonymous_seen = false;
@@ -870,7 +958,7 @@ pub async fn hud_table(
                     let stats = pid
                         .and_then(|p| db.get_player_summary(p).ok().flatten())
                         .filter(|sum| sum.hands > 0)
-                        .map(|sum| HudSeatStats::from_summary(&sum));
+                        .map(|sum| HudSeatStats::from_summary(&sum, db_key));
                     (pid, stats)
                 }
                 (_, true) => (
@@ -908,21 +996,29 @@ pub async fn hud_table(
             file_age_secs,
             seats,
         })
-    })
-    .await
-    .map_err(|e| ApiError::internal(format!("join error: {e}")))??;
-    let fish: Vec<u64> = resp
-        .seats
-        .iter()
-        .filter(|s| s.stats.as_ref().is_some_and(needs_afq))
-        .filter_map(|s| s.player_id)
-        .collect();
-    request_afq(&state, &fish);
-    Ok(Json(resp))
+    }
+}
+
+/// [`scan_hero_from_history`], a found login reused for [`HISTORY_DIRS_TTL`] (it reads the
+/// metadata of every history file).
+fn hero_from_history(dirs: &[PathBuf]) -> Option<String> {
+    type HeroCache = Option<(std::time::Instant, Vec<PathBuf>, String)>;
+    static C: OnceLock<Mutex<HeroCache>> = OnceLock::new();
+    let cell = C.get_or_init(|| Mutex::new(None));
+    if let Some((at, d, hero)) = cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref()
+        && at.elapsed() < HISTORY_DIRS_TTL
+        && d.as_slice() == dirs
+    {
+        return Some(hero.clone());
+    }
+    let hero = scan_hero_from_history(dirs)?;
+    *cell.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+        Some((std::time::Instant::now(), dirs.to_vec(), hero.clone()));
+    Some(hero)
 }
 
 /// Hero login from the newest hand-history file (`Dealt to <hero> [..]`).
-fn hero_from_history(dirs: &[PathBuf]) -> Option<String> {
+fn scan_hero_from_history(dirs: &[PathBuf]) -> Option<String> {
     let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
     for dir in dirs {
         let Ok(rd) = std::fs::read_dir(dir) else { continue };
@@ -945,14 +1041,14 @@ fn hero_from_history(dirs: &[PathBuf]) -> Option<String> {
 
 /// Escape (fast-fold) window `Nevada 13`: the players change every hand and the history file is
 /// written only after it, so the seating comes from the client's protocol log (`TABLE:STATUS`).
-fn fast_fold_response(state: &AppState, table_name: &str, dirs: &[PathBuf]) -> Option<HudTableResponse> {
+fn fast_fold_response(hud: Option<&HudDb>, table_name: &str, dirs: &[PathBuf]) -> Option<HudTableResponse> {
     let (rk, log_hero) = crate::hud_live::fast_fold_table(table_name)?;
     let Some(st) = crate::winamax_ipc::table_status(&rk) else {
         return Some(HudTableResponse::not_found(table_name, "fast-fold table: no seating yet"));
     };
     let hero = log_hero.or_else(|| hero_from_history(dirs));
-    let db_arc = hud_db(&state).ok().map(|(_, db)| db);
-    let db_guard = db_arc.as_ref().and_then(|d| d.read().ok());
+    let db_guard = hud.and_then(|(_, d)| d.read().ok());
+    let db_key = hud.map(|(p, _)| p.as_path());
     let mut seats = Vec::with_capacity(st.seats.len());
     let mut hero_seat = None;
     for s in &st.seats {
@@ -966,7 +1062,7 @@ fn fast_fold_response(state: &AppState, table_name: &str, dirs: &[PathBuf]) -> O
                 let stats = pid
                     .and_then(|p| db.get_player_summary(p).ok().flatten())
                     .filter(|sum| sum.hands > 0)
-                    .map(|sum| HudSeatStats::from_summary(&sum));
+                    .map(|sum| HudSeatStats::from_summary(&sum, db_key));
                 (pid, stats)
             }
             None => (None, None),
@@ -995,8 +1091,9 @@ fn fast_fold_response(state: &AppState, table_name: &str, dirs: &[PathBuf]) -> O
         hero_seat,
         anonymous_table: false,
         file_name: None,
-        // The seating is current as long as the client keeps sending it.
-        file_age_secs: Some(age.min(1)),
+        // Real age of the last `TABLE:STATUS` (sent at every hand start), so the overlay's
+        // stale-data guard works for Escape tables as well.
+        file_age_secs: Some(age),
         seats,
     })
 }
@@ -1013,6 +1110,32 @@ mod tests {
     fn ih(ts: i64, seats: &[(u8, bool)]) -> IncognitoHand {
         let d = PlayerSummaryDelta { hands: 1, vpip_opps: 1, vpip_count: 1, ..Default::default() };
         IncognitoHand { timestamp_utc: ts, seats: seats.iter().map(|&(s, a)| (s, a, d)).collect() }
+    }
+
+    #[test]
+    fn afq_cache_is_per_database() {
+        let (a, b) = (Path::new("D:/test/afq_a.pddb"), Path::new("D:/test/afq_b.pddb"));
+        let pid = 777_001;
+        afq_store(a, pid, Some((55.0, 80)));
+        assert_eq!(afq_cached(a, pid), Some((55.0, 80)));
+        // Same player id in another database: another player, no value.
+        assert_eq!(afq_cached(b, pid), None);
+        afq_store(b, pid, Some((20.0, 60)));
+        assert_eq!(afq_cached(a, pid), Some((55.0, 80)));
+        assert_eq!(afq_cached(b, pid), Some((20.0, 60)));
+
+        // The fish subtype follows the AFQ of the database the summary was read from.
+        let sum = PlayerSummaryRecord {
+            player_id: pid,
+            hands: 300,
+            vpip_opps: 300,
+            vpip_count: 150,
+            pfr_count: 15,
+            ..Default::default()
+        };
+        assert_eq!(HudSeatStats::from_summary(&sum, Some(a)).archetype, Some("aggro_phone"));
+        assert_eq!(HudSeatStats::from_summary(&sum, Some(b)).archetype, Some("passive_phone"));
+        assert_eq!(HudSeatStats::from_summary(&sum, None).afq, None);
     }
 
     #[test]
@@ -1162,6 +1285,30 @@ Hero.Nick folds\r\n";
         assert!(hand.starts_with("Winamax Poker - CashGame - HandId: #1-2-2"));
         let _ = std::fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn cached_table_file_is_dropped_once_deleted() {
+        let base = Path::new("D:/TEMP");
+        let base = if base.is_dir() { base.to_path_buf() } else { std::env::temp_dir() };
+        let dir = base.join(format!("pd_hud_cache_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let dirs = vec![dir.clone()];
+        assert_eq!(find_table_file_cached(&dirs, "Lyon"), None);
+        let old = dir.join("20261204_Lyon_real_holdem_no-limit.txt");
+        let new = dir.join("20261205_Lyon_real_holdem_no-limit.txt");
+        std::fs::write(&old, TWO_HANDS).unwrap();
+        // A miss is not cached: the new file is found at once.
+        assert_eq!(find_table_file_cached(&dirs, "Lyon"), Some(old.clone()));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        std::fs::write(&new, TWO_HANDS).unwrap();
+        // Within the TTL the cached path is reused...
+        assert_eq!(find_table_file_cached(&dirs, "Lyon"), Some(old.clone()));
+        // ...but never once it is gone.
+        std::fs::remove_file(&old).unwrap();
+        assert_eq!(find_table_file_cached(&dirs, "Lyon"), Some(new));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
 
 // ============================================================================
@@ -1198,7 +1345,8 @@ pub async fn hud_players(
     if req.player_ids.len() > 32 {
         return Err(ApiError::bad_request("at most 32 player_ids"));
     }
-    let (_, db) = hud_db_for(&state, req.db_path.as_deref(), req.active_db)?;
+    let hud = hud_db_for(&state, req.db_path.as_deref(), req.active_db)?;
+    let (db_key, db) = hud.clone();
     let ids = req.player_ids;
     let resp = tokio::task::spawn_blocking(move || -> ApiResult<HudPlayersResponse> {
         let db = db
@@ -1213,7 +1361,7 @@ pub async fn hud_players(
                     .ok()
                     .flatten()
                     .filter(|sum| sum.hands > 0)
-                    .map(|sum| HudSeatStats::from_summary(&sum)),
+                    .map(|sum| HudSeatStats::from_summary(&sum, Some(&db_key))),
             })
             .collect();
         Ok(HudPlayersResponse { players })
@@ -1226,7 +1374,7 @@ pub async fn hud_players(
         .filter(|p| p.stats.as_ref().is_some_and(needs_afq))
         .map(|p| p.player_id)
         .collect();
-    request_afq(&state, &fish);
+    request_afq(&state, hud, &fish);
     Ok(Json(resp))
 }
 
@@ -1290,6 +1438,7 @@ pub struct HudDetailResponse {
 /// Hover-card stats for any stat-engine subject; `pid` (0 for an alias) labels the response and
 /// keys the GTO comparison, which runs only for a single player.
 fn detail_for(
+    db_key: &Path,
     db: &pd_storage::Database,
     registry: &pd_stats::StatRegistry,
     subject: &pd_stats::Subject,
@@ -1321,7 +1470,7 @@ fn detail_for(
         bb_fold_vs_btn: get(HUD_DETAIL_STATS[8]),
         bb_3bet_vs_btn: get(HUD_DETAIL_STATS[9]),
         gto: match (gto_template, pid) {
-            (Some(t), p) if p != 0 => crate::gto_preflop::player_groups_cached(db, t, p),
+            (Some(t), p) if p != 0 => crate::gto_preflop::player_groups_cached(db_key, db, t, p),
             _ => Vec::new(),
         },
     })
@@ -1373,6 +1522,7 @@ pub async fn hud_subject_card(
     let gto_template = crate::gto_preflop::active_template(&state);
     let st = state.clone();
     let spec = req.subject;
+    let db_path = db_key.clone();
     let resp = tokio::task::spawn_blocking(move || -> ApiResult<HudSubjectCardResponse> {
         let db = db
             .read()
@@ -1417,7 +1567,8 @@ pub async fn hud_subject_card(
         )
         .ok()
         .and_then(|res| res.get("AFQ").and_then(|r| r.pct.map(|p| (p, r.opps))));
-        let mut stats = HudSeatStats::from_summary(&sum);
+        // AFQ and archetype are set just below from the engine's AFQ, not from the cache.
+        let mut stats = HudSeatStats::from_summary(&sum, None);
         stats.afq = afq.map(|a| a.0);
         stats.archetype = classify_archetype(ArchetypeInput {
             hands: sum.hands,
@@ -1429,7 +1580,7 @@ pub async fn hud_subject_card(
             afq,
         });
         let pid = if pids.len() == 1 { pids[0] } else { 0 };
-        let detail = detail_for(&db, &registry, &subject, pid, gto_template.as_deref())?;
+        let detail = detail_for(&db_path, &db, &registry, &subject, pid, gto_template.as_deref())?;
         Ok(HudSubjectCardResponse { stats: Some(stats), detail: Some(detail) })
     })
     .await
@@ -1477,11 +1628,12 @@ pub async fn hud_player_detail(
     }
     let registry = state.default_registry.clone();
     let gto_template = crate::gto_preflop::active_template(&state);
+    let db_path = db_key.clone();
     let resp = tokio::task::spawn_blocking(move || -> ApiResult<HudDetailResponse> {
         let db = db
             .read()
             .map_err(|_| ApiError::internal("database lock poisoned"))?;
-        detail_for(&db, &registry, &pd_stats::Subject::player(pid), pid, gto_template.as_deref())
+        detail_for(&db_path, &db, &registry, &pd_stats::Subject::player(pid), pid, gto_template.as_deref())
     })
     .await
     .map_err(|e| ApiError::internal(format!("hud detail task: {e}")))??;

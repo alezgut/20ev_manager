@@ -22,7 +22,7 @@
 use crate::error::{ApiError, ApiResult};
 use crate::fish_lines::{line_hint, LineHintDto};
 use crate::handlers_hud::{
-    find_table_file, is_anonymous_name, is_fish_archetype, load_hud_config, read_last_hand,
+    find_table_file_cached, is_anonymous_name, is_fish_archetype, load_hud_config, read_last_hand,
     winamax_history_dirs, HudSeatStats,
 };
 use crate::state::{AppState, CachedPopup};
@@ -86,6 +86,12 @@ fn log_tail() -> &'static Mutex<LogTail> {
     T.get_or_init(|| Mutex::new(LogTail::default()))
 }
 
+/// The tailer, also after a panic while it was held: a poisoned lock must not switch the dynamic
+/// HUD off until restart (the tail state stays consistent enough to go on reading).
+fn lock_tail() -> std::sync::MutexGuard<'static, LogTail> {
+    log_tail().lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
 fn winamax_logs_dir() -> Option<PathBuf> {
     std::env::var_os("APPDATA").map(|a| PathBuf::from(a).join("winamax").join("logs"))
 }
@@ -115,11 +121,7 @@ impl LogTail {
         let Ok(meta) = std::fs::metadata(&path) else { return };
         let len = meta.len();
         if self.path.as_ref() != Some(&path) || len < self.offset {
-            self.path = Some(path.clone());
-            self.offset = len.saturating_sub(INITIAL_TAIL_BYTES);
-            self.carry.clear();
-            self.hands.clear();
-            // Labels survive a client restart only if the tables are reopened; keep old ones.
+            self.attach(path.clone(), len);
         }
         if len == self.offset {
             return;
@@ -142,6 +144,19 @@ impl LogTail {
             start += nl + 1;
         }
         self.carry = data[start..].to_vec();
+    }
+
+    /// (Re)attaches to a log file (new client launch, or the file was truncated).
+    fn attach(&mut self, path: PathBuf, len: u64) {
+        self.path = Some(path);
+        self.offset = len.saturating_sub(INITIAL_TAIL_BYTES);
+        self.carry.clear();
+        self.hands.clear();
+        // View numbers are reused by a restarted client for other tables, and the hero is
+        // learned again from the new log: never map a window to a table of the old log.
+        self.views.clear();
+        self.heroes.clear();
+        // Labels survive a client restart only if the tables are reopened; keep old ones.
     }
 
     fn ingest_line(&mut self, line: &str) {
@@ -253,13 +268,16 @@ fn percent_decode(s: &str) -> String {
     let b = s.as_bytes();
     let mut out = Vec::with_capacity(b.len());
     let mut i = 0;
+    // Byte-wise: slicing the `&str` after a `%` panics when a multi-byte character follows.
+    let hex = |c: u8| (c as char).to_digit(16).map(|d| d as u8);
     while i < b.len() {
-        if b[i] == b'%' && i + 3 <= b.len() {
-            if let Ok(v) = u8::from_str_radix(&s[i + 1..i + 3], 16) {
-                out.push(v);
-                i += 3;
-                continue;
-            }
+        if b[i] == b'%'
+            && i + 3 <= b.len()
+            && let (Some(h), Some(l)) = (hex(b[i + 1]), hex(b[i + 2]))
+        {
+            out.push(h << 4 | l);
+            i += 3;
+            continue;
         }
         out.push(if b[i] == b'+' { b' ' } else { b[i] });
         i += 1;
@@ -270,7 +288,7 @@ fn percent_decode(s: &str) -> String {
 /// Current (or last) hand of the table whose label is `table_name` (or, for an Escape window
 /// `Nevada 13`, of the fast-fold table behind view 13).
 pub fn live_hand_for_table(table_name: &str) -> Option<LiveHand> {
-    let mut t = log_tail().lock().ok()?;
+    let mut t = lock_tail();
     t.refresh();
     let rk = t
         .labels
@@ -293,7 +311,7 @@ fn fast_fold_rk(t: &LogTail, table_name: &str) -> Option<String> {
 /// Fast-fold (Escape) table behind a window title like `Nevada 13`: its routing key and the
 /// hero's login (when the log has shown his cards there).
 pub fn fast_fold_table(table_name: &str) -> Option<(String, Option<String>)> {
-    let mut t = log_tail().lock().ok()?;
+    let mut t = lock_tail();
     t.refresh();
     let rk = fast_fold_rk(&t, table_name)?;
     let hero = t.heroes.get(&rk).cloned();
@@ -460,7 +478,8 @@ fn current_seating(prev: &PrevHand, hand: &LiveHand) -> Vec<(u8, String, f64)> {
         let mut chosen = None;
         if let Some(a) = after {
             for k in 1..=max {
-                let cand = ((a as u16 - 1 + k as u16) % max as u16 + 1) as u8;
+                // `+ max` keeps the sum non-negative for a seat 0 (never `a - 1` below zero).
+                let cand = ((a as u16 + max as u16 - 1 + k as u16) % max as u16 + 1) as u8;
                 if used.contains(&cand) {
                     // Do not jump over an existing player.
                     if seats.iter().any(|s| s.0 == cand) {
@@ -472,7 +491,7 @@ fn current_seating(prev: &PrevHand, hand: &LiveHand) -> Vec<(u8, String, f64)> {
                 break;
             }
         }
-        let seat = chosen.or_else(|| (1..=max).find(|n| !used.contains(n))).unwrap_or(max + 1);
+        let seat = chosen.or_else(|| (1..=max).find(|n| !used.contains(n))).unwrap_or(max.saturating_add(1));
         seats.push((seat, login.clone(), prev.bb * 100.0));
         seats.sort_by_key(|s| s.0);
     }
@@ -709,17 +728,17 @@ fn dyn_model_cache() -> &'static Mutex<Option<Arc<DynModel>>> {
 
 fn load_model(state: &AppState, popup_id: i64) -> ApiResult<Arc<DynModel>> {
     let popup = state.load_cached_popup(popup_id)?;
-    if let Ok(c) = dyn_model_cache().lock() {
-        if let Some(m) = c.as_ref() {
-            if m.popup_id == popup_id && m.updated_at == popup.updated_at {
-                return Ok(m.clone());
-            }
+    {
+        let c = dyn_model_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(m) = c.as_ref()
+            && m.popup_id == popup_id
+            && m.updated_at == popup.updated_at
+        {
+            return Ok(m.clone());
         }
     }
     let m = Arc::new(build_model(popup));
-    if let Ok(mut c) = dyn_model_cache().lock() {
-        *c = Some(m.clone());
-    }
+    *dyn_model_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(m.clone());
     Ok(m)
 }
 
@@ -773,11 +792,12 @@ async fn player_values(
     db_path: Option<&PathBuf>,
 ) -> Option<Arc<PlayerValues>> {
     let key = (db_path.cloned(), model.popup_id, player_id);
-    if let Ok(c) = values_cache().lock() {
-        if let Some(v) = c.get(&key) {
-            if v.at.elapsed().as_secs() < VALUES_TTL_SECS {
-                return Some(v.clone());
-            }
+    {
+        let c = values_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(v) = c.get(&key)
+            && v.at.elapsed().as_secs() < VALUES_TTL_SECS
+        {
+            return Some(v.clone());
         }
     }
     let req = crate::handlers_popups::EvaluatePopupRequest {
@@ -828,7 +848,8 @@ async fn player_values(
         cells: Arc::new(ev.cells),
         opps,
     });
-    if let Ok(mut c) = values_cache().lock() {
+    {
+        let mut c = values_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         if c.len() > 256 {
             c.retain(|_, v| v.at.elapsed().as_secs() < VALUES_TTL_SECS);
         }
@@ -1020,19 +1041,11 @@ impl DynTableResponse {
     }
 }
 
+/// Position label as in the rest of the app (`EP1` / `EP2` / `MP` ...); empty when unknown.
 fn position_name(p: Position) -> &'static str {
     match p {
-        Position::Sb => "SB",
-        Position::Bb => "BB",
-        Position::Btn => "BTN",
-        Position::Co => "CO",
-        Position::Hj => "HJ",
-        Position::Lj => "LJ",
-        Position::Ep => "EP",
-        Position::Utg => "UTG",
-        Position::Utg1 => "UTG1",
-        Position::Utg2 => "UTG2",
         Position::Unknown => "",
+        p => p.as_str(),
     }
 }
 
@@ -1152,7 +1165,7 @@ pub async fn hud_dynamic(
         Err(reason) => return Ok(Json(DynTableResponse::inactive(reason))),
     };
 
-    let seats = evaluate_seats(&state, &p, min_hands, hide_folded, None).await;
+    let seats = evaluate_seats(&state, &p, min_hands, hide_folded, p.db_path.as_ref()).await;
     Ok(Json(DynTableResponse {
         active: true,
         reason: None,
@@ -1176,12 +1189,24 @@ async fn evaluate_seats(
     if hide_folded && p.hero_folded {
         return seats;
     }
-    for s in &p.seats {
+    // Every seat's values at once (each is a popup evaluation on a cache miss), not one by one.
+    let mut tasks = tokio::task::JoinSet::new();
+    for (i, s) in p.seats.iter().enumerate() {
         if hide_folded && s.folded {
             continue;
         }
         let Some(pid) = s.player_id else { continue };
-        let Some(values) = player_values(state, &p.model, pid, db_path).await else { continue };
+        let (st, model, dbp) = (state.clone(), p.model.clone(), db_path.cloned());
+        tasks.spawn(async move { (i, player_values(&st, &model, pid, dbp.as_ref()).await) });
+    }
+    let mut by_seat: HashMap<usize, Arc<PlayerValues>> = HashMap::new();
+    while let Some(done) = tasks.join_next().await {
+        if let Ok((i, Some(v))) = done {
+            by_seat.insert(i, v);
+        }
+    }
+    for (i, s) in p.seats.iter().enumerate() {
+        let Some(values) = by_seat.remove(&i) else { continue };
         if values.total_hands < min_hands {
             continue;
         }
@@ -1232,6 +1257,9 @@ struct Prepared {
     hero_folded: bool,
     seats: Vec<PreparedSeat>,
     line: Option<LineHintDto>,
+    /// Database the seats' player ids were resolved in (live table: the HUD database at the time
+    /// of the request); `None`: unknown, the caller names it.
+    db_path: Option<PathBuf>,
 }
 
 fn prepare(
@@ -1249,7 +1277,7 @@ fn prepare(
         // Escape: players change every hand; the seating comes from the protocol log.
         text
     } else {
-        let Some(path) = find_table_file(&dirs, table_name) else {
+        let Some(path) = find_table_file_cached(&dirs, table_name) else {
             return Ok(Err("hand history file not found".into()));
         };
         let Some(prev_text) = read_last_hand(&path).ok().flatten() else {
@@ -1291,8 +1319,11 @@ fn prepare(
     let hero_idx = hero_name
         .as_deref()
         .and_then(|h| ch.players.iter().position(|p| p.player_name == h));
-    let db_arc = crate::handlers_hud::hud_db(&state).ok().map(|(_, db)| db);
-    let db_guard = db_arc.as_ref().and_then(|d| d.read().ok());
+    // The database the live table HUD actually reads (pinned, else active): player ids are
+    // resolved in it, and the per-player values must be computed and cached under its path.
+    let hud = crate::handlers_hud::hud_db(state).ok();
+    let db_path = hud.as_ref().map(|(p, _)| p.clone());
+    let db_guard = hud.as_ref().and_then(|(_, d)| d.read().ok());
     let resolve = |_seat_no: u8, name: &str| -> Option<u64> {
         if is_anonymous_name(name) {
             return None;
@@ -1305,9 +1336,13 @@ fn prepare(
         db_guard
             .as_ref()
             .and_then(|db| db.get_player_summary(pid).ok().flatten())
-            .is_some_and(|s| HudSeatStats::from_summary(&s).archetype.is_some_and(is_fish_archetype))
+            .is_some_and(|s| {
+                HudSeatStats::from_summary(&s, db_path.as_deref())
+                    .archetype
+                    .is_some_and(is_fish_archetype)
+            })
     };
-    Ok(Ok(prepared_from_canonical(
+    let mut prepared = prepared_from_canonical(
         &ch,
         model,
         &hits,
@@ -1317,7 +1352,10 @@ fn prepare(
         hand.hand_id.clone(),
         street,
         hand.finished,
-    )))
+    );
+    drop(db_guard);
+    prepared.db_path = db_path;
+    Ok(Ok(prepared))
 }
 
 /// Seat context (positions, in-position flags, folds, situation hits) of a canonical hand.
@@ -1384,6 +1422,7 @@ fn prepared_from_canonical(
         hero_folded: hero_idx.is_some_and(|h| ch.players.get(h).is_some_and(|p| p.folded_street.is_some())),
         seats,
         line,
+        db_path: None,
     }
 }
 
@@ -1470,7 +1509,7 @@ pub async fn hud_dynamic_replay(
     let replay_db = Some(replay_db);
     let st = state.clone();
     let prepared = tokio::task::spawn_blocking(move || -> ApiResult<Result<Prepared, String>> {
-        let (_p, db_arc) = crate::handlers_hud::hud_db_for(&st, req.db_path.as_deref(), req.active_db)?;
+        let (db_key, db_arc) = crate::handlers_hud::hud_db_for(&st, req.db_path.as_deref(), req.active_db)?;
         let db = db_arc.read().map_err(|_| ApiError::internal("db lock poisoned"))?;
         let Some(stored) = db.get_hand_by_uid(req.hand_uid)? else {
             return Ok(Err("hand not found".into()));
@@ -1513,7 +1552,11 @@ pub async fn hud_dynamic_replay(
             db.get_player_summary(pid)
                 .ok()
                 .flatten()
-                .is_some_and(|s| HudSeatStats::from_summary(&s).archetype.is_some_and(is_fish_archetype))
+                .is_some_and(|s| {
+                    HudSeatStats::from_summary(&s, Some(&db_key))
+                        .archetype
+                        .is_some_and(is_fish_archetype)
+                })
         };
         let finished = req.decisions > 0
             && ch.players.iter().filter(|p| p.folded_street.is_none()).count() <= 1;
@@ -1615,6 +1658,61 @@ Seat 9: Incognito 9-N7Nf (7.29€)
         assert_eq!(Position::from_u8(p2.rec.position), Position::Co);
         let folded = ch.players.iter().filter(|p| p.folded_street.is_some()).count();
         assert_eq!(folded, 5);
+    }
+
+    #[test]
+    fn percent_decode_never_panics_on_multibyte_text() {
+        assert_eq!(percent_decode("Alcorc%C3%B3n%2005"), "Alcorcón 05");
+        // A non-ASCII character right after `%` used to panic (str sliced inside a char).
+        assert_eq!(percent_decode("a%ób"), "a%ób");
+        assert_eq!(percent_decode("%é"), "%é");
+        assert_eq!(percent_decode("x%4"), "x%4");
+        assert_eq!(percent_decode("%zz+1"), "%zz 1");
+        let line = "1 inf [router] Navigate: wam://table?tblrk=cg.t1&label=%éé";
+        assert_eq!(parse_router_label(line), Some(("cg.t1".into(), "%éé".into())));
+    }
+
+    #[test]
+    fn newcomer_next_to_a_seat_zero_does_not_underflow() {
+        let prev = PrevHand {
+            header: String::new(),
+            table_name: "T".into(),
+            table_max: 6,
+            seats: vec![
+                PrevSeat { seat_no: 0, name: "zero".into(), stack: 10.0 },
+                PrevSeat { seat_no: 3, name: "three".into(), stack: 10.0 },
+            ],
+            bb: 0.2,
+            currency: "€",
+        };
+        let ev = |login: &str| LiveEvent::Action { kind: "call".into(), login: login.into(), amount: Some(0.2) };
+        let hand = LiveHand {
+            hand_id: "1".into(),
+            events: vec![ev("zero"), ev("newbie"), ev("three")],
+            finished: false,
+        };
+        let seats = current_seating(&prev, &hand);
+        let newbie = seats.iter().find(|s| s.1 == "newbie").expect("newcomer seated");
+        assert_eq!(newbie.0, 1);
+    }
+
+    #[test]
+    fn reattaching_to_a_new_log_drops_old_views_and_heroes() {
+        let mut t = tail_from(LOG);
+        assert_eq!(t.views.get("9").map(String::as_str), Some("cg.tamgr.cg_4.t49603"));
+        assert!(!t.heroes.is_empty());
+        t.attach(PathBuf::from("2.log"), 100);
+        assert!(t.views.is_empty() && t.heroes.is_empty() && t.hands.is_empty());
+        // Table labels are kept (reopened tables are labelled again anyway).
+        assert!(!t.labels.is_empty());
+    }
+
+    #[test]
+    fn dynamic_hud_positions_use_the_app_labels() {
+        assert_eq!(position_name(Position::Utg), "EP1");
+        assert_eq!(position_name(Position::Utg2), "MP");
+        assert_eq!(position_name(Position::Ep), "EP");
+        assert_eq!(position_name(Position::Unknown), "");
     }
 
     #[test]

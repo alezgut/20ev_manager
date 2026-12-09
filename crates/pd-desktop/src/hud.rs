@@ -4,11 +4,14 @@
 //! Winamax (Electron) table windows: class `Chrome_WidgetWin_1`, title `Winamax <table name>`,
 //! frameless (client = window). The lobby is titled just `Winamax`.
 //!
-//! The overlay is an *owned* window of its table (`GWLP_HWNDPARENT`), so Windows keeps it right
-//! above that table in z-order, hides it when the table is minimized, and never lets it float
-//! above unrelated windows. It never activates (`WS_EX_NOACTIVATE`), stays out of the taskbar and
-//! Alt-Tab (`WS_EX_TOOLWINDOW`), and its window region is limited to the HUD panel rectangles so
-//! every other pixel passes mouse input straight to the table underneath.
+//! The overlay is a TOPMOST window placed over its table. Making it an owned window of the table
+//! (`GWLP_HWNDPARENT`, still attempted in `configure_overlay`) or inserting it next to the table in
+//! z-order is silently refused across processes on many PCs (UIPI), so z-order is not relied on:
+//! the overlay is hidden while its table is minimized, and the window region is cut down to the
+//! HUD panel rectangles minus every window stacked above the table (`occluders`), so panels never
+//! float over unrelated windows and every other pixel passes mouse input straight to the table.
+//! It never activates (`WS_EX_NOACTIVATE`) and stays out of the taskbar and Alt-Tab
+//! (`WS_EX_TOOLWINDOW`).
 
 /// One detected table window, in physical screen pixels.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -35,6 +38,11 @@ pub fn winamax_table_name_from_title(title: &str) -> Option<&str> {
     Some(name)
 }
 
+/// Most panel rectangles kept from one region message. A table holds up to 9 opponents, each with
+/// a capsule, several dynamic-HUD tables and a line badge, plus the hover card: well above 32.
+/// Rectangles past the limit would be cut out of the window (invisible and not clickable).
+pub const MAX_REGION_RECTS: usize = 256;
+
 /// Parses `{"type":"hud_region","rects":[[x,y,w,h,radius?],...]}` posted by the overlay page
 /// (CSS px). `radius` is the panel's corner radius; without it (or when negative) the corner is
 /// derived from the height, which fits pill-shaped capsules only.
@@ -44,7 +52,7 @@ pub fn parse_region_message(msg: &str) -> Option<Vec<[f64; 5]>> {
         return None;
     }
     let mut out = Vec::new();
-    for r in v.get("rects")?.as_array()?.iter().take(32) {
+    for r in v.get("rects")?.as_array()?.iter().take(MAX_REGION_RECTS) {
         let a = r.as_array()?;
         if a.len() != 4 && a.len() != 5 {
             return None;
@@ -429,5 +437,18 @@ mod tests {
         assert_eq!(parse_region_message(r#"{"type":"hud_region","rects":[]}"#), Some(vec![]));
         assert!(parse_region_message(r#"{"type":"other"}"#).is_none());
         assert!(parse_region_message("not json").is_none());
+    }
+
+    #[test]
+    fn region_messages_keep_many_rects() {
+        let rects: Vec<String> = (0..45).map(|i| format!("[{i},{i},10,10,2]")).collect();
+        let msg = format!(r#"{{"type":"hud_region","rects":[{}]}}"#, rects.join(","));
+        let r = parse_region_message(&msg).unwrap();
+        assert_eq!(r.len(), 45);
+        assert_eq!(r[44], [44.0, 44.0, 10.0, 10.0, 2.0]);
+        // Still bounded.
+        let rects: Vec<String> = (0..MAX_REGION_RECTS + 10).map(|i| format!("[{i},0,1,1]")).collect();
+        let msg = format!(r#"{{"type":"hud_region","rects":[{}]}}"#, rects.join(","));
+        assert_eq!(parse_region_message(&msg).unwrap().len(), MAX_REGION_RECTS);
     }
 }

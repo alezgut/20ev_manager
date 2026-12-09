@@ -97,14 +97,28 @@ interface SpotSel {
   key: string;
 }
 
-const POS_ORDER = ['UTG', 'EP', 'UTG1', 'LJ', 'MP', 'HJ', 'CO', 'BTN', 'SB', 'BB'];
+// Labels as in pd_model::Position (EP / EP1 / EP2 / MP …); the old UTG names are kept for older servers.
+const POS_ORDER = ['UTG', 'EP', 'EP1', 'UTG1', 'EP2', 'UTG2', 'MP', 'LJ', 'HJ', 'CO', 'BTN', 'SB', 'BB'];
 
 function spotKey(h: SessionHandDto, dim: SpotDim): string {
   if (dim === 'pos') return h.position || '?';
   if (dim === 'pot') return h.pot_type || '?';
-  if (!h.vpip) return h.position === 'BB' || h.position === 'SB' ? 'Блайнды без входа' : 'Фолд / без входа';
-  if (h.went_to_sd) return 'Вскрытие';
-  return 'Без вскрытия';
+  if (!h.vpip) return h.position === 'BB' || h.position === 'SB' ? 'blinds_no_entry' : 'fold';
+  if (h.went_to_sd) return 'showdown';
+  return 'no_showdown';
+}
+
+/** Names of the "how it went" rows (their keys stay the same whatever the language). */
+const LINE_LABEL: Record<string, [string, string]> = {
+  blinds_no_entry: ['Блайнды без входа', 'Blinds, no entry'],
+  fold: ['Фолд / без входа', 'Fold / no entry'],
+  showdown: ['Вскрытие', 'Showdown'],
+  no_showdown: ['Без вскрытия', 'No showdown'],
+};
+
+function spotLabel(key: string, tr: (ru: string, en: string) => string): string {
+  const l = LINE_LABEL[key];
+  return l ? tr(l[0], l[1]) : key;
 }
 
 interface SpotRow {
@@ -191,11 +205,11 @@ const SessionSpots: React.FC<{
                   >
                     <td>
                       {g.dim === 'pos' ? (
-                        <span className="pd-badge" style={{ fontSize: 10 }}>
+                        <span className="pd-badge pd-sess-badge">
                           {r.key}
                         </span>
                       ) : (
-                        <span style={{ fontSize: 11.5 }}>{r.key}</span>
+                        <span className="pd-sess-sm">{spotLabel(r.key, tr)}</span>
                       )}
                     </td>
                     <td className="num dim">{fmtInt(r.hands)}</td>
@@ -549,7 +563,7 @@ export const SessionsView: React.FC<SessionsViewProps> = ({
             <div className="pd-sess-hands-head">
               <b>
                 {spotSel
-                  ? tr(`Руки: ${spotSel.key}`, `Hands: ${spotSel.key}`)
+                  ? `${tr('Руки', 'Hands')}: ${spotLabel(spotSel.key, tr)}`
                   : onlyMarked
                     ? tr('Помеченные руки', 'Marked hands')
                     : tr('Все руки', 'All hands')}
@@ -609,14 +623,14 @@ export const SessionsView: React.FC<SessionsViewProps> = ({
                     const cards = h.hole_cards ? h.hole_cards.split(' ').filter(Boolean) : [];
                     return (
                       <tr key={h.hand_uid} className="pots-row-click" onClick={() => openFromSession(h.hand_uid)}>
-                        <td className="faint" style={{ fontSize: 11.5 }}>
+                        <td className="faint pd-sess-sm">
                           {hm(h.timestamp_utc)}
                         </td>
-                        <td className="dim" style={{ fontSize: 11.5 }}>
+                        <td className="dim pd-sess-sm">
                           NL{Math.round(h.bb_cash * 100)} · {h.table_max}-max
                         </td>
                         <td>
-                          <span className="pd-badge" style={{ fontSize: 10 }}>
+                          <span className="pd-badge pd-sess-badge">
                             {h.position}
                           </span>
                         </td>
@@ -640,15 +654,15 @@ export const SessionsView: React.FC<SessionsViewProps> = ({
                         </td>
                         <td className="num">{h.invested_bb != null ? h.invested_bb.toFixed(1) : '--'}</td>
                         <td className="num dim">{h.stack_bb != null ? h.stack_bb.toFixed(0) : '--'}</td>
-                        <td style={{ fontSize: 11.5, whiteSpace: 'nowrap' }}>
+                        <td className="pd-sess-sm pd-sess-nowrap">
                           <span>{h.pot_type ?? ''}</span>
                           {(h.players_on_flop ?? 0) >= 3 ? (
-                            <span className="pd-badge" style={{ marginLeft: 4, fontSize: 9.5 }}>
+                            <span className="pd-badge pd-sess-badge-tag">
                               {h.players_on_flop}w
                             </span>
                           ) : null}
                           {h.allin_preflop ? (
-                            <span className="pd-badge" style={{ marginLeft: 4, fontSize: 9.5 }}>
+                            <span className="pd-badge pd-sess-badge-tag">
                               AI PF
                             </span>
                           ) : null}

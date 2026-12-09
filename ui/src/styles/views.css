@@ -4496,3 +4496,135 @@
 .mtt-ev-db {
   width: 260px;
 }
+
+/* Settings: table HUD (Winamax) card */
+.sb-street-card.hud-set {
+  gap: 10px;
+}
+.hud-set-title {
+  font-size: 13.5px;
+}
+.hud-set-check {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+}
+.hud-set-field {
+  display: grid;
+  gap: 4px;
+}
+.hud-set-note {
+  font-size: 12px;
+  opacity: 0.75;
+}
+.hud-set-num {
+  width: 90px;
+}
+.hud-set-error {
+  color: var(--bad);
+  font-size: 12px;
+}
+
+/* Reference (etalon) builder modal */
+.etb-root {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+  font-size: 13px;
+}
+.etb-intro {
+  font-size: 12px;
+  line-height: 1.45;
+}
+.etb-section {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.etb-cap {
+  font-size: 11px;
+  font-weight: 650;
+}
+.etb-small {
+  font-size: 11px;
+}
+.etb-empty {
+  font-size: 12px;
+}
+.etb-profile {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 6px 10px;
+  border-radius: 8px;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+}
+.etb-profile.is-sel {
+  background: var(--accent-bg);
+}
+.etb-grow {
+  flex: 1;
+  min-width: 0;
+}
+.etb-name {
+  font-weight: 650;
+}
+.etb-grid3 {
+  display: grid;
+  grid-template-columns: 1fr 1fr 1fr;
+  gap: 10px;
+}
+.etb-field {
+  display: grid;
+  gap: 4px;
+}
+.etb-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+.etb-spacer {
+  flex: 1;
+}
+.pd-input.etb-search {
+  width: 180px;
+}
+.etb-aliases {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(190px, 1fr));
+  gap: 4px;
+  max-height: 260px;
+  overflow-y: auto;
+  padding: 8px;
+  border-radius: 8px;
+  background: var(--panel-2);
+  border: 1px solid var(--line);
+}
+.etb-alias {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  cursor: pointer;
+}
+.etb-ellipsis {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Sessions: small text in the spot and hand tables, compact badges */
+.pd-sess-sm,
+.pd-table td.pd-sess-sm {
+  font-size: 11.5px;
+}
+.pd-table td.pd-sess-nowrap {
+  white-space: nowrap;
+}
+.pd-badge.pd-sess-badge {
+  font-size: 10px;
+}
+.pd-badge.pd-sess-badge-tag {
+  margin-left: 4px;
+  font-size: 9.5px;
+}

@@ -38,7 +38,8 @@ export function refreshNotes(): void {
     .catch(() => {});
 }
 
-export async function savePlayerNote(name: string, color: PlayerNoteColor | null, text: string): Promise<void> {
+/** Saves the colour tag and, when `text` is given, the note text (omitted: the text is kept). */
+export async function savePlayerNote(name: string, color: PlayerNoteColor | null, text?: string): Promise<void> {
   const key = noteKey(name);
   if (!key) return;
   const r = await api.putPlayerNote(key, color, text);

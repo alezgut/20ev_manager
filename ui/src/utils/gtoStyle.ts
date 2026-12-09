@@ -5,18 +5,20 @@ import type { GtoGroup, GtoStyle } from '../api/client';
  * `color` is a design-system token so every theme gets its own shade; `badge` is the
  * matching `pd-badge` variant.
  */
-export const GTO_STYLE: Record<GtoStyle, { color: string; badge: string; ru: string; hint: string }> = {
-  nit: { color: 'var(--info)', badge: 'blue', ru: 'Нит', hint: 'Рейзит реже и/или фолдит чаще, чем GTO' },
+export const GTO_STYLE: Record<GtoStyle, { color: string; badge: string; ru: string; en: string; hint: string; hint_en: string }> = {
+  nit: { color: 'var(--info)', badge: 'blue', ru: 'Нит', en: 'Nit', hint: 'Рейзит реже и/или фолдит чаще, чем GTO', hint_en: 'Raises less and/or folds more than GTO' },
   passive: {
     color: 'var(--info)',
     badge: 'blue',
     ru: 'Пассив',
+    en: 'Passive',
     hint: 'Рейзит реже GTO, но и фолдит реже: коллирует вместо рейза',
+    hint_en: 'Raises less than GTO but also folds less: calls instead of raising',
   },
-  gto: { color: 'var(--accent)', badge: 'gold', ru: 'GTO', hint: 'Частоты близки к шаблону' },
-  aggro: { color: 'var(--bad)', badge: 'red', ru: 'Агро', hint: 'Рейзит чаще GTO' },
-  super_aggro: { color: 'var(--good)', badge: 'green', ru: 'Супер-агро', hint: 'Рейзит намного чаще GTO' },
-  low: { color: 'var(--faint)', badge: '', ru: 'Мало рук', hint: 'Меньше 15 решений — цвет не ставим' },
+  gto: { color: 'var(--accent)', badge: 'gold', ru: 'GTO', en: 'GTO', hint: 'Частоты близки к шаблону', hint_en: 'Frequencies close to the template' },
+  aggro: { color: 'var(--bad)', badge: 'red', ru: 'Агро', en: 'Aggro', hint: 'Рейзит чаще GTO', hint_en: 'Raises more than GTO' },
+  super_aggro: { color: 'var(--good)', badge: 'green', ru: 'Супер-агро', en: 'Super aggro', hint: 'Рейзит намного чаще GTO', hint_en: 'Raises much more than GTO' },
+  low: { color: 'var(--faint)', badge: '', ru: 'Мало рук', en: 'Few hands', hint: 'Меньше 15 решений — цвет не ставим', hint_en: 'Fewer than 15 decisions: no colour' },
 };
 
 export const GTO_GROUP_RU: Record<GtoGroup, string> = {
@@ -24,6 +26,13 @@ export const GTO_GROUP_RU: Record<GtoGroup, string> = {
   vs_open: 'Против опена',
   vs_3bet: 'Против 3-бета',
   other: 'Прочее',
+};
+
+export const GTO_GROUP_EN: Record<GtoGroup, string> = {
+  open: 'Open',
+  vs_open: 'Vs open',
+  vs_3bet: 'Vs 3-bet',
+  other: 'Other',
 };
 
 export const GTO_GROUP_SHORT: Record<GtoGroup, string> = {

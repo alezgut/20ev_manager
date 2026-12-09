@@ -2,6 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } fr
 import { api } from '../../api/client';
 import type { HTMLAttributes, MouseEvent as ReactMouseEvent, PointerEvent as ReactPointerEvent } from 'react';
 import type { HudConfig, HudDynPanel, HudDynResponse, HudLineHint, HudSeat, HudTableResponse } from '../../api/client';
+import { useI18n } from '../../i18n';
 import { HudStatPanelBody, LineHintBody, hudCardPlacement } from './HudStatPanel';
 
 /**
@@ -32,11 +33,10 @@ const SLOTS_6MAX: Slot[] = [
 /**
  * Default offset from the nickname centre to the panel centre: right under the stack, where
  * Winamax's own stat line sits when its built-in stats are enabled (users are expected to turn
- * those off). Measured on the user's 6-max client at 150% scaling.
- * Users can drag any panel; the dragged position is stored per table size and slot.
+ * those off). Measured on the user's 6-max client at 150% scaling. The hero gets no panel on
+ * live tables. Users can drag any panel; the dragged position is stored per table size and slot.
  */
-const PANEL_OFFSET_HERO: Slot = { x: 0, y: 0.078 };
-const PANEL_OFFSET_OTHER: Slot = { x: 0, y: 0.078 };
+const PANEL_OFFSET: Slot = { x: 0, y: 0.078 };
 
 const POS_KEY_PREFIX = 'hud.panelPos.v1.';
 const DYN_OFF_PREFIX = 'hud.dynOff.v1.';
@@ -131,6 +131,14 @@ function clamp01(v: number): number {
 const FRESH_SECS = 120;
 const STALE_SECS = 600;
 
+/** Dynamic HUD: consecutive failed polls after which the last hand's tables are dropped. */
+const DYN_MAX_FAILS = 3;
+/** A poll that hangs longer than this is aborted and counts as a failure. Generous on purpose:
+ *  the first poll for players not cached yet evaluates the whole HUD for every seat, and an
+ *  aborted request drops that work on the server, so a short limit would never let it finish. */
+const DYN_POLL_TIMEOUT_MS = 20_000;
+const TABLE_POLL_TIMEOUT_MS = 20_000;
+
 /** Generic clockwise ellipse layout (hero bottom-centre) for table sizes not measured yet. */
 function ellipseSlots(n: number): Slot[] {
   const cx = 0.495;
@@ -166,11 +174,16 @@ declare global {
 }
 
 export function HudOverlay() {
+  const { tr } = useI18n();
   const tableName = useMemo(
     () => new URLSearchParams(window.location.search).get('table') ?? '',
     []
   );
   const [data, setData] = useState<HudTableResponse | null>(null);
+  // When `data` arrived: its file_age_secs is counted from then, and keeps growing while the
+  // polls fail (a failed poll re-renders through `pollFails`).
+  const dataAt = useRef<number>(Date.now());
+  const [, setPollFails] = useState(0);
   const [dyn, setDyn] = useState<HudDynResponse | null>(null);
   const [cfg, setCfg] = useState<HudConfig | null>(null);
   const [hoverSeat, setHoverSeat] = useState<number | null>(null);
@@ -206,6 +219,15 @@ export function HudOverlay() {
     moved: boolean;
   } | null>(null);
   const dynEls = useRef(new Map<string, HTMLDivElement>());
+  /** Removes the window listeners of a dynamic-table drag in progress (also on unmount). */
+  const dynDragCleanup = useRef<(() => void) | null>(null);
+  useEffect(
+    () => () => {
+      dynDragCleanup.current?.();
+      window.clearTimeout(dynClickTimer.current);
+    },
+    []
+  );
 
   useEffect(() => {
     document.documentElement.style.background = 'transparent';
@@ -239,11 +261,20 @@ export function HudOverlay() {
       ctrl.current?.abort();
       const ac = new AbortController();
       ctrl.current = ac;
+      const hang = window.setTimeout(() => ac.abort(), TABLE_POLL_TIMEOUT_MS);
       try {
         const res = await api.hudTable(tableName, ac.signal);
-        if (alive) setData(res);
+        if (alive) {
+          dataAt.current = Date.now();
+          setData(res);
+          setPollFails(0);
+        }
       } catch {
-        /* keep the last good state; transient errors are expected while a DB opens */
+        /* keep the last good state (transient errors are expected while a DB opens), but
+           re-render so its age keeps growing and stale seating is dropped in time */
+        if (alive) setPollFails((n) => n + 1);
+      } finally {
+        window.clearTimeout(hang);
       }
       if (alive) timer = window.setTimeout(tick, 1500);
     };
@@ -264,12 +295,23 @@ export function HudOverlay() {
     }
     let alive = true;
     let timer: number | undefined;
+    let fails = 0;
+    let ac: AbortController | null = null;
     const tick = async () => {
+      ac = new AbortController();
+      const cur = ac;
+      const hang = window.setTimeout(() => cur.abort(), DYN_POLL_TIMEOUT_MS);
       try {
-        const res = await api.hudDynamic(tableName);
+        const res = await api.hudDynamic(tableName, cur.signal);
+        fails = 0;
         if (alive) setDyn(res.active ? res : null);
       } catch {
-        /* keep the last state */
+        // A single failure keeps the last state; after a few in a row the tables of a hand
+        // that may be long over are dropped.
+        fails += 1;
+        if (alive && fails >= DYN_MAX_FAILS) setDyn(null);
+      } finally {
+        window.clearTimeout(hang);
       }
       if (alive) timer = window.setTimeout(tick, 700);
     };
@@ -277,6 +319,7 @@ export function HudOverlay() {
     return () => {
       alive = false;
       if (timer !== undefined) window.clearTimeout(timer);
+      ac?.abort();
     };
   }, [tableName, dynEnabled]);
 
@@ -448,28 +491,28 @@ export function HudOverlay() {
   );
 
   const scale = cfg?.scale ?? 1;
-  const opacity = cfg?.opacity ?? 0.92;
   const tableMax = data ? Math.max(2, data.table_max || 6) : 6;
   const slots = data ? slotsFor(data.table_max) : [];
 
   const fresh = (() => {
     if (!data?.found) return false;
-    const age = data.file_age_secs;
-    if (age === null || age === undefined) return false;
+    const ageAtReply = data.file_age_secs;
+    if (ageAtReply === null || ageAtReply === undefined) return false;
+    // The reply's age plus the time since it arrived (grows while the polls fail).
+    const writtenAt = dataAt.current - ageAtReply * 1000;
+    const age = (Date.now() - writtenAt) / 1000;
     if (age > STALE_SECS) return false;
     if (age <= FRESH_SECS) return true;
-    const writtenAt = Date.now() - age * 1000;
     return writtenAt >= mountedAt.current - 5000;
   })();
 
-  const panelPos = (slot: number, isHero: boolean): Slot => {
+  const panelPos = (slot: number): Slot => {
     void posVersion;
     if (drag && drag.slot === slot) return { x: drag.x, y: drag.y };
     const saved = loadSavedPos(tableMax, slot);
     if (saved) return saved;
     const base = slots[slot];
-    const off = isHero ? PANEL_OFFSET_HERO : PANEL_OFFSET_OTHER;
-    return { x: clamp01(base.x + off.x), y: clamp01(base.y + off.y) };
+    return { x: clamp01(base.x + PANEL_OFFSET.x), y: clamp01(base.y + PANEL_OFFSET.y) };
   };
 
   const onPointerDown = (e: ReactPointerEvent<HTMLDivElement>, slot: number, pos: Slot) => {
@@ -536,7 +579,7 @@ export function HudOverlay() {
     <div
       ref={rootRef}
       className="hud-root"
-      style={{ ['--hud-scale' as string]: String(scale), ['--hud-opacity' as string]: String(opacity) }}
+      style={{ ['--hud-scale' as string]: String(scale) }}
     >
       {data?.found &&
         data.seats.map((seat) => {
@@ -546,7 +589,7 @@ export function HudOverlay() {
           if (!fresh) return null;
           const idx = slotIndex(seat, data);
           if (!slots[idx]) return null;
-          const pos = panelPos(idx, seat.is_hero);
+          const pos = panelPos(idx);
           const st = seat.stats;
           const dynSeat = dyn?.seats.find((d) => d.name === seat.name);
           const below = pos.y <= 0.55;
@@ -584,7 +627,10 @@ export function HudOverlay() {
                     else dynEls.current.delete(id);
                   },
                   'data-origin': origin,
-                  title: `${p.page} · клик — увеличить / уменьшить · ЛКМ — тащить · двойной клик — вернуть на место`,
+                  title: `${p.page} · ${tr(
+                    'клик — увеличить / уменьшить · ЛКМ — тащить · двойной клик — вернуть на место',
+                    'click — zoom in / out · left-drag — move · double click — put back'
+                  )}`,
                   onContextMenu: (e: ReactMouseEvent) => {
                     e.preventDefault();
                     togglePin();
@@ -646,8 +692,7 @@ export function HudOverlay() {
                       }
                       setDynDrag({ id, dx: d.dx0 + mx / w, dy: d.dy0 + my / h });
                     };
-                    const finish = (ev: PointerEvent) => {
-                      if (ev.pointerId !== pid) return;
+                    const detach = () => {
                       window.removeEventListener('pointermove', move);
                       window.removeEventListener('pointerup', finish);
                       window.removeEventListener('pointercancel', finish);
@@ -656,6 +701,11 @@ export function HudOverlay() {
                       } catch {
                         /* already released */
                       }
+                      if (dynDragCleanup.current === detach) dynDragCleanup.current = null;
+                    };
+                    const finish = (ev: PointerEvent) => {
+                      if (ev.pointerId !== pid) return;
+                      detach();
                       dynDragRef.current = null;
                       if (ev.type === 'pointerup' && !d.moved) {
                         // A click without moving toggles the zoom, unless it becomes a double
@@ -678,6 +728,8 @@ export function HudOverlay() {
                       }
                       setDynDrag(null);
                     };
+                    dynDragCleanup.current?.();
+                    dynDragCleanup.current = detach;
                     window.addEventListener('pointermove', move);
                     window.addEventListener('pointerup', finish);
                     window.addEventListener('pointercancel', finish);
@@ -735,12 +787,12 @@ export function HudOverlay() {
                 </>
               );
             })() : null}
-            {dyn?.line && dyn.line.name === seat.name && !seat.is_hero && hoverSeat !== seat.seat_no ? (
+            {dyn?.line && dyn.line.name === seat.name && hoverSeat !== seat.seat_no ? (
               <LineBadge line={dyn.line} pos={pos} above={below} />
             ) : null}
             <div
               data-hud-hit=""
-              className={`hud-panel${seat.is_hero ? ' is-hero' : ''}${seat.sitting_stats ? ' is-sitting' : ''}`}
+              className="hud-panel"
               style={{ left: `${pos.x * 100}%`, top: `${pos.y * 100}%` }}
               onMouseEnter={() => expandHover(seat.seat_no)}
               onMouseLeave={() => collapseHover(seat.seat_no)}
@@ -764,8 +816,8 @@ export function HudOverlay() {
                 name={seat.sitting_stats ? null : seat.name}
                 note={
                   seat.sitting_stats
-                    ? 'инкогнито: только эта сессия'
-                    : 'клик — попап · ПКМ — сброс места'
+                    ? tr('инкогнито: только эта сессия', 'incognito: this session only')
+                    : tr('клик — попап · ПКМ — сброс места', 'click — popup · RMB — reset spot')
                 }
               />
             </div>
@@ -806,6 +858,7 @@ export function DynPanel({
   hit?: boolean;
   elRef?: (el: HTMLDivElement | null) => void;
 } & HTMLAttributes<HTMLDivElement>) {
+  const { tr } = useI18n();
   return (
     <div
       ref={elRef}
@@ -831,7 +884,7 @@ export function DynPanel({
             fontWeight: c.bold ? 700 : 500,
             fontSize: c.font_size ? `${Math.max(0.7, Math.min(1.4, c.font_size / 12))}em` : undefined,
           }}
-          title={c.opps !== undefined ? `${c.opps} opp.` : undefined}
+          title={c.opps !== undefined ? `${c.opps} ${tr('возм.', 'opp.')}` : undefined}
         >
           {c.text}
         </span>

@@ -158,8 +158,8 @@ export const EtalonBuilderModal: React.FC<EtalonBuilderModalProps> = ({
         </>
       }
     >
-      <div style={{ display: 'flex', flexDirection: 'column', gap: 14, fontSize: 13 }}>
-        <div className="dim" style={{ fontSize: 12, lineHeight: 1.45 }}>
+      <div className="etb-root">
+        <div className="dim etb-intro">
           {tr(
             'Эталон — снимок попапа по группе эталонных игроков (один алиас на игрока). По каждой ячейке считается коридор по игрокам: каждый игрок учитывается один раз, игроки с выборкой ниже минимума ячейки не учитываются. В окне попапа эталон включается в меню ⋯ → «Цели: эталон».',
             'A reference is a snapshot of a popup over a group of reference players (one alias per player). Each cell gets a corridor across players: every player counts once, players below the cell minimum sample are left out. Turn it on in the popup window: ⋯ → "Targets: reference".'
@@ -167,26 +167,15 @@ export const EtalonBuilderModal: React.FC<EtalonBuilderModalProps> = ({
         </div>
 
         {profiles.length > 0 ? (
-          <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-            <span className="faint" style={{ fontSize: 11, fontWeight: 650 }}>
+          <div className="etb-section">
+            <span className="faint etb-cap">
               {tr('Собранные эталоны', 'Built references')}
             </span>
             {profiles.map((p) => (
-              <div
-                key={p.id}
-                style={{
-                  display: 'flex',
-                  alignItems: 'center',
-                  gap: 10,
-                  padding: '6px 10px',
-                  borderRadius: 8,
-                  background: replaceId === p.id ? 'var(--accent-bg)' : 'var(--panel-2)',
-                  border: '1px solid var(--line)',
-                }}
-              >
-                <div style={{ flex: 1, minWidth: 0 }}>
-                  <div style={{ fontWeight: 650 }}>{p.name}</div>
-                  <div className="faint" style={{ fontSize: 11 }}>
+              <div key={p.id} className={`etb-profile${replaceId === p.id ? ' is-sel' : ''}`}>
+                <div className="etb-grow">
+                  <div className="etb-name">{p.name}</div>
+                  <div className="faint etb-small">
                     {popupName(p.popup_id)} · {dbName(p.db_path)} · {p.members} {tr('игроков', 'players')} ·{' '}
                     {fmtInt(p.total_hands)} {tr('рук', 'hands')} · {new Date(p.created_at * 1000).toLocaleDateString()}
                   </div>
@@ -204,9 +193,9 @@ export const EtalonBuilderModal: React.FC<EtalonBuilderModalProps> = ({
           </div>
         ) : null}
 
-        <div style={{ display: 'grid', gridTemplateColumns: '1fr 1fr 1fr', gap: 10 }}>
-          <label style={{ display: 'grid', gap: 4 }}>
-            <span className="faint" style={{ fontSize: 11 }}>{tr('Название', 'Name')}</span>
+        <div className="etb-grid3">
+          <label className="etb-field">
+            <span className="faint etb-small">{tr('Название', 'Name')}</span>
             <input
               className="pd-input"
               value={name}
@@ -215,8 +204,8 @@ export const EtalonBuilderModal: React.FC<EtalonBuilderModalProps> = ({
               onChange={(e) => setName(e.target.value)}
             />
           </label>
-          <label style={{ display: 'grid', gap: 4 }}>
-            <span className="faint" style={{ fontSize: 11 }}>{tr('Попап', 'Popup')}</span>
+          <label className="etb-field">
+            <span className="faint etb-small">{tr('Попап', 'Popup')}</span>
             <select value={popupId ?? ''} onChange={(e) => setPopupId(e.target.value ? Number(e.target.value) : null)}>
               {popupId == null ? <option value="">—</option> : null}
               {popups.map((p) => (
@@ -226,8 +215,8 @@ export const EtalonBuilderModal: React.FC<EtalonBuilderModalProps> = ({
               ))}
             </select>
           </label>
-          <label style={{ display: 'grid', gap: 4 }}>
-            <span className="faint" style={{ fontSize: 11 }}>{tr('База с руками эталона', 'Database with the reference hands')}</span>
+          <label className="etb-field">
+            <span className="faint etb-small">{tr('База с руками эталона', 'Database with the reference hands')}</span>
             <select value={dbPath} onChange={(e) => setDbPath(e.target.value)}>
               {dbPath && !dbs.some((d) => d.path === dbPath) ? <option value={dbPath}>{dbPath}</option> : null}
               {dbs.map((d) => (
@@ -239,15 +228,14 @@ export const EtalonBuilderModal: React.FC<EtalonBuilderModalProps> = ({
           </label>
         </div>
 
-        <div style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <span className="faint" style={{ fontSize: 11, fontWeight: 650 }}>
+        <div className="etb-section">
+          <div className="etb-row">
+            <span className="faint etb-cap">
               {tr(`Игроки эталона — алиасы (выбрано ${selected.size})`, `Reference players — aliases (${selected.size} selected)`)}
             </span>
-            <span style={{ flex: 1 }} />
+            <span className="etb-spacer" />
             <input
-              className="pd-input sm"
-              style={{ width: 180 }}
+              className="pd-input sm etb-search"
               value={query}
               placeholder={tr('Фильтр по имени', 'Filter by name')}
               onChange={(e) => setQuery(e.target.value)}
@@ -269,31 +257,19 @@ export const EtalonBuilderModal: React.FC<EtalonBuilderModalProps> = ({
               {tr('Снять все', 'Clear')}
             </button>
           </div>
-          <div
-            style={{
-              display: 'grid',
-              gridTemplateColumns: 'repeat(auto-fill, minmax(190px, 1fr))',
-              gap: 4,
-              maxHeight: 260,
-              overflowY: 'auto',
-              padding: 8,
-              borderRadius: 8,
-              background: 'var(--panel-2)',
-              border: '1px solid var(--line)',
-            }}
-          >
+          <div className="etb-aliases">
             {shown.length === 0 ? (
-              <span className="faint" style={{ fontSize: 12 }}>
+              <span className="faint etb-empty">
                 {tr('Нет алиасов. Создайте их во вкладке «Базы» → алиасы.', 'No aliases. Create them in Databases → aliases.')}
               </span>
             ) : (
               shown.map((a) => (
-                <label key={a.alias_id} style={{ display: 'flex', alignItems: 'center', gap: 6, cursor: 'pointer' }}>
+                <label key={a.alias_id} className="etb-alias">
                   <input type="checkbox" checked={selected.has(a.alias_id)} onChange={() => toggle(a.alias_id)} />
-                  <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }} title={a.name}>
+                  <span className="etb-ellipsis" title={a.name}>
                     {a.name}
                   </span>
-                  <span className="faint" style={{ fontSize: 11 }}>
+                  <span className="faint etb-small">
                     {a.members.length}
                   </span>
                 </label>
@@ -301,7 +277,7 @@ export const EtalonBuilderModal: React.FC<EtalonBuilderModalProps> = ({
             )}
           </div>
           {replaceId ? (
-            <div className="faint" style={{ fontSize: 11 }}>
+            <div className="faint etb-small">
               {tr(
                 'Пересборка заменит выбранный эталон; попапы, где он включён, продолжат его показывать.',
                 'Rebuilding replaces the selected reference; popups that use it keep showing it.'

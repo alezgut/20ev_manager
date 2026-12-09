@@ -22,7 +22,8 @@ import {
 import { api } from '../../api/client';
 import type { SubjectSpec } from '../../api/types';
 import type { GtoGroupSummary, HudArchetype, HudDetailStat, HudLineHint, HudPlayerDetail, HudSeatStats, PlayerNote } from '../../api/client';
-import { GTO_GROUP_RU, GTO_STYLE } from '../../utils/gtoStyle';
+import { GTO_GROUP_EN, GTO_GROUP_RU, GTO_STYLE } from '../../utils/gtoStyle';
+import { useI18n } from '../../i18n';
 import { NOTE_COLORS, noteColorCss, noteKey, savePlayerNote, usePlayerNotes } from './playerNotes';
 
 /**
@@ -178,14 +179,6 @@ export const FISH_PREFLOP = [
   'Лучшие флопы — A-high сухие, худшие — низкие связанные',
 ];
 
-/** `"
-Маньяк / Maniac"` for panel tooltips, or `""` without an archetype. */
-export function archetypeTitle(stats: HudSeatStats | null | undefined): string {
-  const a = stats?.archetype ? ARCHETYPES[stats.archetype] : undefined;
-  return a ? `
-${a.ru} / ${a.en}` : '';
-}
-
 export function fmtHudPct(v: number | null | undefined): string {
   return v === null || v === undefined || !Number.isFinite(v) ? '--' : String(Math.round(v));
 }
@@ -208,22 +201,39 @@ export function hudCardPlacement(x: number, y: number): HudCardPlacement {
 
 /**
  * Hover-card stats: fetched once per player and kept for 30 s (the server caches as long), so
- * moving the mouse over panels again does not rescan the database.
+ * moving the mouse over panels again does not rescan the database. An entry remembers the hand
+ * count of the summary stats the panel showed: after the active (or HUD) database changes, a
+ * player with the same id there is a different player with quite another count, so the card
+ * does not show the old database's figures. A count that only crept up (hands imported while
+ * playing) is the same player: the entry is kept, so the card does not blink on every import.
  */
-const detailCache = new Map<string, { at: number; data: HudPlayerDetail }>();
+const detailCache = new Map<string, { at: number; hands: number | null; data: HudPlayerDetail }>();
 const DETAIL_TTL_MS = 30_000;
+/** Largest change of a player's hand count between two looks that still means "same database". */
+const DETAIL_SAME_PLAYER_HANDS = 25;
+
+function detailEntry(key: string, hands: number | null) {
+  const c = detailCache.get(key);
+  if (!c) return undefined;
+  if (c.hands !== null && hands !== null && Math.abs(hands - c.hands) > DETAIL_SAME_PLAYER_HANDS) {
+    detailCache.delete(key);
+    return undefined;
+  }
+  return c;
+}
 
 function useHudDetail(
   playerId: number | null | undefined,
   active: boolean,
-  activeDb = false
+  activeDb = false,
+  hands: number | null = null
 ): HudPlayerDetail | null {
   const cacheKey = `${activeDb ? 'a' : 'h'}:${playerId}`;
-  const cached = playerId != null ? detailCache.get(cacheKey) : undefined;
+  const cached = playerId != null ? detailEntry(cacheKey, hands) : undefined;
   const [data, setData] = useState<HudPlayerDetail | null>(cached?.data ?? null);
   useEffect(() => {
     if (!active || playerId == null) return undefined;
-    const c = detailCache.get(cacheKey);
+    const c = detailEntry(cacheKey, hands);
     if (c) setData(c.data);
     else setData(null);
     if (c && Date.now() - c.at < DETAIL_TTL_MS) return undefined;
@@ -231,12 +241,12 @@ function useHudDetail(
     api
       .hudPlayerDetail(playerId, ac.signal, activeDb)
       .then((d) => {
-        detailCache.set(cacheKey, { at: Date.now(), data: d });
+        detailCache.set(cacheKey, { at: Date.now(), hands, data: d });
         setData(d);
       })
       .catch(() => undefined);
     return () => ac.abort();
-  }, [playerId, active, activeDb, cacheKey]);
+  }, [playerId, active, activeDb, cacheKey, hands]);
   return playerId != null && data?.player_id === playerId ? data : null;
 }
 
@@ -251,9 +261,13 @@ function CardCell({
   value: number | null | undefined;
   opps?: number;
 }) {
+  const { tr } = useI18n();
   const thin = opps !== undefined && opps < MIN_OPPS;
   return (
-    <span className={`hud-card-cell${thin ? ' is-thin' : ''}`} title={opps !== undefined ? `${label}: ${opps} opp.` : label}>
+    <span
+      className={`hud-card-cell${thin ? ' is-thin' : ''}`}
+      title={opps !== undefined ? `${label}: ${opps} ${tr('возм.', 'opp.')}` : label}
+    >
       <span className={`hud-card-val ${hudTone(stat, value)}`}>
         {fmtHudPct(value)}
         {value !== null && value !== undefined && Number.isFinite(value) ? <small>%</small> : null}
@@ -269,6 +283,7 @@ function pctOf(s: HudDetailStat | undefined): number | null {
 
 /** WTSD (orange) and W$SD (blue) on one track, values sitting above the end of each fill. */
 function ShowdownBar({ wtsd, wsd }: { wtsd: number | null; wsd: number | null }) {
+  const { tr } = useI18n();
   const w = (v: number | null) => (v === null || !Number.isFinite(v) ? 0 : Math.max(0, Math.min(100, v)));
   const a = w(wtsd);
   const b = w(wsd);
@@ -284,7 +299,13 @@ function ShowdownBar({ wtsd, wsd }: { wtsd: number | null; wsd: number | null })
     transform: close ? (v < other || (v === other && first) ? 'translateX(-100%)' : 'translateX(0)') : undefined,
   });
   return (
-    <span className="hud-sd" title="WTSD: went to showdown after seeing the flop · W$SD: won at showdown">
+    <span
+      className="hud-sd"
+      title={tr(
+        'WTSD: доходит до вскрытия, увидев флоп · W$SD: выигрывает на вскрытии',
+        'WTSD: went to showdown after seeing the flop · W$SD: won at showdown'
+      )}
+    >
       <span className="hud-sd-lbl is-wtsd">WTSD</span>
       <span className="hud-sd-track-wrap">
         <span className="hud-sd-val is-wtsd" style={tag(a, b, true)}>
@@ -306,11 +327,15 @@ function ShowdownBar({ wtsd, wsd }: { wtsd: number | null; wsd: number | null })
 
 /** Content of Pasha's line badge: our line so far, the bet to make, its size and street. */
 export function LineHintBody({ line }: { line: HudLineHint }) {
+  const { tr } = useI18n();
   const hero = line.hero_line.split('.');
   const last = hero.pop();
   return (
-    <span className="hud-line-body" title={`Фиш: ${line.villain_line} · ${line.note}${line.three_bet_pot ? ' · 3-бет банк' : ''}`}>
-      <span className="hud-line-tag">{line.no ? `Паша ${line.no}` : 'Паша'}</span>
+    <span
+      className="hud-line-body"
+      title={`${tr('Фиш', 'Fish')}: ${line.villain_line} · ${line.note}${line.three_bet_pot ? ` · ${tr('3-бет банк', '3-bet pot')}` : ''}`}
+    >
+      <span className="hud-line-tag">{line.no ? `${tr('Паша', 'Pasha')} ${line.no}` : tr('Паша', 'Pasha')}</span>
       <span className="hud-line-seq">
         {hero.length ? <span className="was">{hero.join('.')}.</span> : null}
         <b>{last}</b>
@@ -325,14 +350,15 @@ export function LineHintBody({ line }: { line: HudLineHint }) {
 
 /** Cheat sheet against a fish (line sizes + preflop), opened from the card's bottom icons. */
 function FishLines({ afq }: { afq?: number | null }) {
+  const { tr } = useI18n();
   return (
     <span className="hud-fish">
-      <span className="hud-fish-sub">{afq != null ? `AFQ ${Math.round(afq)}%` : 'подтип по PFR'}</span>
+      <span className="hud-fish-sub">{afq != null ? `AFQ ${Math.round(afq)}%` : tr('подтип по PFR', 'subtype by PFR')}</span>
       <span className="hud-fish-grid">
-        <span className="h">Спот</span>
-        <span className="h">Флоп</span>
-        <span className="h">Тёрн</span>
-        <span className="h">Ривер</span>
+        <span className="h">{tr('Спот', 'Spot')}</span>
+        <span className="h">{tr('Флоп', 'Flop')}</span>
+        <span className="h">{tr('Тёрн', 'Turn')}</span>
+        <span className="h">{tr('Ривер', 'River')}</span>
         {FISH_LINES.map((r) => (
           <React.Fragment key={r[0]}>
             <span>{r[0]}</span>
@@ -354,25 +380,34 @@ function FishLines({ afq }: { afq?: number | null }) {
 /** Note text and colour swatches in the hover card. Swatches work with the mouse only, so they
  * also work on the live overlay, which never takes keyboard focus; text is typed in the popup window. */
 function CardNote({ name, pnote }: { name: string; pnote: PlayerNote | undefined }) {
+  const { tr } = useI18n();
   const stop = (e: React.SyntheticEvent) => e.stopPropagation();
   return (
     <span className="hud-card-note" onPointerDown={stop} onMouseDown={stop} onClick={stop}>
       {pnote?.text ? <span className="hud-card-note-text">{pnote.text}</span> : null}
-      <span className="hud-card-swatches">
-        {NOTE_COLORS.map((c) => (
-          <button
-            key={c.id}
-            type="button"
-            className={`hud-swatch${pnote?.color === c.id ? ' is-on' : ''}`}
-            style={{ background: c.css }}
-            title={pnote?.color === c.id ? 'снять метку' : `метка: ${c.ru}`}
-            onClick={(e) => {
-              e.stopPropagation();
-              void savePlayerNote(name, pnote?.color === c.id ? null : c.id, pnote?.text ?? '').catch(() => {});
-            }}
-          />
-        ))}
-        <span className="hud-card-note-hint">{pnote?.text ? '' : 'текст — в попапе'}</span>
+      <span className="hud-card-swatches" role="group" aria-label={tr('Метка игрока', 'Player tag')}>
+        {NOTE_COLORS.map((c) => {
+          const on = pnote?.color === c.id;
+          const label = on ? tr('Снять метку', 'Remove tag') : `${tr('Метка', 'Tag')}: ${tr(c.ru, c.id)}`;
+          return (
+            <button
+              key={c.id}
+              type="button"
+              className={`hud-swatch${on ? ' is-on' : ''}`}
+              style={{ background: c.css }}
+              title={label}
+              aria-label={label}
+              aria-pressed={on}
+              onClick={(e) => {
+                e.stopPropagation();
+                // Colour only: the server keeps the current text (it may have just been edited
+                // in a popup window, newer than this card's copy).
+                void savePlayerNote(name, on ? null : c.id).catch(() => {});
+              }}
+            />
+          );
+        })}
+        <span className="hud-card-note-hint">{pnote?.text ? '' : tr('текст — в попапе', 'text — in the popup')}</span>
       </span>
     </span>
   );
@@ -396,6 +431,7 @@ function HudCard({
   /** Laid out in place (a popup cell), not floating next to a table panel. */
   embedded?: boolean;
 }) {
+  const { tr } = useI18n();
   const arch = stats.archetype ? ARCHETYPES[stats.archetype] : undefined;
   const ArchIcon = arch?.icon;
   const WwsfIcon = ArchIcon ?? Crosshair;
@@ -420,11 +456,11 @@ function HudCard({
       <span className="hud-card-head">
         {ArchIcon ? <ArchIcon className="hud-arch" strokeWidth={2.4} /> : null}
         <span className="hud-card-arch" style={arch?.fish ? { color: arch.fish } : undefined}>
-          {arch ? arch.ru : 'Без типа'}
+          {arch ? tr(arch.ru, arch.en) : tr('Без типа', 'No type')}
         </span>
         <span
           className={`hud-wwsf ${hudTone('wwsf', stats.wwsf)}`}
-          title="WWSF: выигрывает банк, увидев флоп (норма 6-max ~46%)"
+          title={tr('WWSF: выигрывает банк, увидев флоп (норма 6-max ~46%)', 'WWSF: wins the pot after seeing the flop (6-max norm ~46%)')}
         >
           <WwsfIcon className="hud-wwsf-ic" strokeWidth={2.4} />
           <small>WWSF</small>
@@ -475,7 +511,9 @@ function HudCard({
           <button
             type="button"
             className={`hud-card-ib${open === 'hints' ? ' is-on' : ''}`}
-            title="Подсказки против типа"
+            title={tr('Подсказки против типа', 'Hints against this type')}
+            aria-label={tr('Подсказки против типа', 'Hints against this type')}
+            aria-expanded={open === 'hints'}
             onClick={toggle('hints')}
           >
             <Lightbulb strokeWidth={2.2} />
@@ -486,7 +524,9 @@ function HudCard({
           <button
             type="button"
             className={`hud-card-ib${open === 'lines' ? ' is-on' : ''}`}
-            title="Линии и префлоп против фиша"
+            title={tr('Линии и префлоп против фиша', 'Lines and preflop against a fish')}
+            aria-label={tr('Линии и префлоп против фиша', 'Lines and preflop against a fish')}
+            aria-expanded={open === 'lines'}
             onClick={toggle('lines')}
           >
             <Route strokeWidth={2.2} />
@@ -494,9 +534,9 @@ function HudCard({
           </button>
         ) : null}
         <span className="hud-card-hands">
-          {fmtHudHands(stats.hands)} <small>рук</small>
+          {fmtHudHands(stats.hands)} <small>{tr('рук', 'hands')}</small>
         </span>
-        <span className="hud-card-hint">{note ?? 'клик — попап'}</span>
+        <span className="hud-card-hint">{note ?? tr('клик — попап', 'click — popup')}</span>
       </span>
       {open === 'hints' && hints ? (
         <span className={`hud-card-hints${arch?.fish ? ' is-fish' : ''}`}>
@@ -518,6 +558,7 @@ const GTO_CHIP: Record<string, string> = { open: 'RFI', vs_open: '3B', vs_3bet: 
 
 /** Preflop against the GTO template: opens, 3-bets vs an open, play vs a 3-bet; colour = style. */
 function GtoCardRow({ groups }: { groups: GtoGroupSummary[] }) {
+  const { tr } = useI18n();
   return (
     <span className="hud-card-gto">
       <span className="hud-card-gto-label">GTO</span>
@@ -528,7 +569,7 @@ function GtoCardRow({ groups }: { groups: GtoGroupSummary[] }) {
             key={g.group}
             className="hud-card-gto-chip"
             style={{ borderColor: st.color, color: st.color }}
-            title={`${GTO_GROUP_RU[g.group]}: рейз ${g.raise_pct.toFixed(0)}% (GTO ${g.gto_raise_pct.toFixed(0)}%), фолд ${g.fold_pct.toFixed(0)}% (GTO ${g.gto_fold_pct.toFixed(0)}%), ${g.n} решений — ${st.ru}`}
+            title={`${tr(GTO_GROUP_RU[g.group], GTO_GROUP_EN[g.group])}: ${tr('рейз', 'raise')} ${g.raise_pct.toFixed(0)}% (GTO ${g.gto_raise_pct.toFixed(0)}%), ${tr('фолд', 'fold')} ${g.fold_pct.toFixed(0)}% (GTO ${g.gto_fold_pct.toFixed(0)}%), ${g.n} ${tr('решений', 'decisions')} — ${tr(st.ru, st.en)}`}
           >
             <small>{GTO_CHIP[g.group]}</small>
             {g.raise_pct.toFixed(0)}
@@ -550,6 +591,7 @@ export function HudSubjectCard({
   dbPath: string | null;
   refreshKey?: string | number;
 }) {
+  const { tr } = useI18n();
   const [data, setData] = useState<{ stats: HudSeatStats | null; detail: HudPlayerDetail | null } | null>(null);
   const [failed, setFailed] = useState(false);
   const subjectKey = JSON.stringify(subject);
@@ -570,7 +612,7 @@ export function HudSubjectCard({
   if (!data?.stats) {
     return (
       <span className="hud-card is-embedded is-empty">
-        {failed ? 'HUD: ошибка загрузки' : data ? 'HUD: нет рук' : 'HUD…'}
+        {failed ? tr('HUD: ошибка загрузки', 'HUD: failed to load') : data ? tr('HUD: нет рук', 'HUD: no hands') : 'HUD…'}
       </span>
     );
   }
@@ -606,7 +648,8 @@ export function HudStatPanelBody({
   /** Replayer: stats from the active database instead of the HUD-pinned one. */
   activeDb?: boolean;
 }) {
-  const detail = useHudDetail(playerId, expanded && !!stats, activeDb);
+  const { tr } = useI18n();
+  const detail = useHudDetail(playerId, expanded && !!stats, activeDb, stats?.hands ?? null);
   const notes = usePlayerNotes();
   const key = playerId != null ? noteKey(name) : '';
   const pnote = key ? notes[key] : undefined;
@@ -614,12 +657,12 @@ export function HudStatPanelBody({
   if (!stats) {
     return (
       <span className="hud-row">
-        <span className="t-na">-</span>
+        <span className="t-na">--</span>
         <span className="hud-sep">/</span>
-        <span className="t-na">-</span>
+        <span className="t-na">--</span>
         <span className="hud-sep">/</span>
-        <span className="t-na">-</span>
-        <span className="hud-n">0</span>
+        <span className="t-na">--</span>
+        <span className="hud-n">--</span>
       </span>
     );
   }
@@ -630,8 +673,8 @@ export function HudStatPanelBody({
     <>
       <span className="hud-row">
         {tag ? <span className="hud-tag" style={{ background: tag }} /> : null}
-        {pnote?.text ? <StickyNote className="hud-note-ic" strokeWidth={2.4} aria-label="note" /> : null}
-        {ArchIcon ? <ArchIcon className="hud-arch" aria-label={arch?.en} strokeWidth={2.4} /> : null}
+        {pnote?.text ? <StickyNote className="hud-note-ic" strokeWidth={2.4} aria-label={tr('заметка', 'note')} /> : null}
+        {ArchIcon ? <ArchIcon className="hud-arch" aria-label={arch ? tr(arch.ru, arch.en) : undefined} strokeWidth={2.4} /> : null}
         <span className={hudTone('vpip', st.vpip)}>{fmtHudPct(st.vpip)}</span>
         <span className="hud-sep">/</span>
         <span className={hudTone('pfr', st.pfr)}>{fmtHudPct(st.pfr)}</span>

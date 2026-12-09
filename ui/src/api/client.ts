@@ -959,10 +959,11 @@ export const api = {
 
   /* Live table HUD (Winamax) */
   playerNotes: (signal?: AbortSignal) => requestJson<{ notes: Record<string, PlayerNote> }>('/api/notes', { signal }),
-  putPlayerNote: (name: string, color: PlayerNoteColor | null, text: string) =>
+  /** Sets the colour tag; the text only when given (left out, the server keeps the current one). */
+  putPlayerNote: (name: string, color: PlayerNoteColor | null, text?: string) =>
     requestJson<{ notes: Record<string, PlayerNote> }>('/api/notes', {
       method: 'PUT',
-      body: JSON.stringify({ name, color, text }),
+      body: JSON.stringify(text === undefined ? { name, color } : { name, color, text }),
     }),
 
   hudConfig: () => requestJson<HudConfig>('/api/hud/config'),

@@ -4,6 +4,7 @@ import {
   Download,
   Filter,
   FlaskConical,
+  Grid3x3,
   History,
   Target,
   LayoutGrid,
@@ -59,6 +60,7 @@ import { PopupsView } from './views/PopupsView';
 import { ResearchView } from './views/ResearchView';
 import { SessionsView } from './views/SessionsView';
 import { GtoView } from './views/GtoView';
+import { MdaView } from './views/MdaView';
 import {
   BUYIN_QUICK_PRESETS,
   FORMAT_OPTIONS,
@@ -86,7 +88,7 @@ import {
   subscribeUiPrefs,
 } from './utils/uiPrefs';
 
-type NavTab = 'popups' | 'research' | 'sessions' | 'gto' | 'database';
+type NavTab = 'popups' | 'research' | 'sessions' | 'gto' | 'mda' | 'database';
 
 const H2N_CONFIG_KEY = 'h2n5:config-path';
 const LAST_SUBJECT_BY_DB_KEY = 'h2n5:last-subject-by-db';
@@ -2277,6 +2279,16 @@ export const App: React.FC = () => {
           <button
             type="button"
             className="pd-nav-tab"
+            aria-current={nav === 'mda' ? 'page' : undefined}
+            onClick={() => setNav('mda')}
+            title={tr('MDA-ренжи FreeBetRange: как играет поле', 'FreeBetRange MDA ranges: how the field plays')}
+          >
+            <Grid3x3 size={15} />
+            MDA
+          </button>
+          <button
+            type="button"
+            className="pd-nav-tab"
             aria-current={nav === 'database' ? 'page' : undefined}
             onClick={() => setNav('database')}
             title={
@@ -2980,6 +2992,22 @@ export const App: React.FC = () => {
               subjectLabel={subjectInfo.spec.kind === 'all' ? tr('Вся база', 'All Hands') : subjectInfo.label}
               filter={activeFilter}
             />
+          </ErrorBoundary>
+        </div>
+
+        <div
+          className="pd-view-slot"
+          style={{
+            display: nav === 'mda' ? 'flex' : 'none',
+            flex: 1,
+            minWidth: 0,
+            minHeight: 0,
+            width: '100%',
+            height: '100%',
+          }}
+        >
+          <ErrorBoundary scopeLabel="MDA" resetKey="mda">
+            <MdaView visible={nav === 'mda'} />
           </ErrorBoundary>
         </div>
 

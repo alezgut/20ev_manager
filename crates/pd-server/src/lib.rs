@@ -14,6 +14,7 @@ pub mod handlers_notes;
 pub mod chart_preflop;
 pub mod fish_lines;
 pub mod gto_preflop;
+pub mod mda_ranges;
 pub mod winamax_ipc;
 pub mod hud_live;
 pub mod handlers_players;
@@ -915,6 +916,8 @@ pub fn build_router(state: Arc<AppState>) -> Router {
         )
         .route("/updates/open-folder", post(updater::open_updates_folder))
         .route("/updates/preferences", post(updater::set_preferences))
+        // MDA ranges of FreeBetRange (how the field plays), see `mda_ranges`
+        .merge(mda_ranges::routes())
         .fallback(api_not_found);
 
     let mut router = Router::new().nest("/api", api).with_state(state.clone());

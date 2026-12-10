@@ -160,7 +160,7 @@ function playGradient(
 }
 
 /** Cell palette of the popup range matrix (RangeMatrix13x13), per theme. */
-function cellPalette(theme: string, filled: boolean, h: number) {
+export function cellPalette(theme: string, filled: boolean, h: number) {
   if (theme === 'light') {
     if (!filled) return { bg: '#eceae3', fg: '#989da6', sub: '#a6abb3', shadow: undefined };
     return h >= 0.6

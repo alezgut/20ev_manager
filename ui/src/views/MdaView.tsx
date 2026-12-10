@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { ArrowUpLeft, Check, ChevronDown, ChevronRight, Columns2, Copy, Database, Search, Trash2, Upload, X } from 'lucide-react';
+import { ArrowUpLeft, Check, ChevronDown, ChevronRight, Columns2, Copy, Database, PenLine, Search, Trash2, Upload, X } from 'lucide-react';
 import { api, type GtoTemplateMeta } from '../api/client';
 import {
   mdaApi,
@@ -10,6 +10,9 @@ import {
   type MdaGtoSide,
   type MdaIssue,
   type MdaKind,
+  type MdaManualBroken,
+  type MdaManualMeta,
+  type MdaManualNode,
   type MdaSetMeta,
   type MdaSpot,
   type MdaSpotHead,
@@ -22,7 +25,8 @@ import { useTheme } from '../theme';
 import { getUiPref, setUiPref } from '../utils/uiPrefs';
 import { gtoHandCards } from '../utils/gtoStyle';
 import { actionWeights, formatRange, handCombos, mdaHandAt, PLAIN_MIN_WEIGHT, type RangeFormat } from '../utils/mdaRange';
-import { DIFF_MIN_REACH, DIFF_NOTABLE_PP, handDiff, ppText, spotDiffs, type DiffMeasure, type HandDiff } from '../utils/mdaGto';
+import { DIFF_MIN_REACH, DIFF_NOTABLE_PP, handDiff, num1, ppText, ppText1, spotDiffs, type DiffMeasure, type HandDiff } from '../utils/mdaGto';
+import { buildManualNode, classCombos, type ManualField, type ManualTexts } from '../utils/mdaRangeText';
 import { cellPalette } from './GtoView';
 import '../styles/mda.css';
 
@@ -40,6 +44,8 @@ const PREF_FORMAT = 'mda_copy_format';
 const PREF_GTO_TEMPLATE = 'mda_gto_template';
 const PREF_GTO_ONLY = 'mda_gto_only';
 const PREF_GTO_DIFF = 'mda_gto_diff';
+/** The last source note of a manual GTO node (offered for the next one). */
+const PREF_MANUAL_NOTE = 'mda_manual_note';
 /** `mda_compare` value of "compare with GTO" (otherwise a set id). */
 const COMPARE_GTO = '@gto';
 /** A summary difference below this (p.p.) reads "as in GTO". */
@@ -231,6 +237,7 @@ function SpotTree({
   revealKey,
   query,
   gtoPaths,
+  manualPaths,
   gtoOnly,
   onSelect,
   onToggle,
@@ -245,6 +252,8 @@ function SpotTree({
   query: string;
   /** Compare with GTO: the spots that have a node of the template (`null` when off or loading). */
   gtoPaths: Set<string> | null;
+  /** Of `gtoPaths`, the spots whose GTO is entered by hand. */
+  manualPaths: Set<string> | null;
   gtoOnly: boolean;
   onSelect: (path: string) => void;
   onToggle: (path: string, open?: boolean) => void;
@@ -334,8 +343,8 @@ function SpotTree({
             aria-pressed={gtoOnly}
             onClick={() => onGtoOnly(!gtoOnly)}
             title={tr(
-              `Только споты, для которых в GTO-шаблоне есть узел (${gtoPaths.size})`,
-              `Only spots that have a node in the GTO template (${gtoPaths.size})`
+              `Только споты, для которых есть GTO (${gtoPaths.size}): точка — узел шаблона, ромб — задан вручную${manualPaths?.size ? ` (${manualPaths.size})` : ''}`,
+              `Only spots that have GTO (${gtoPaths.size}): a dot is a template node, a diamond is entered by hand${manualPaths?.size ? ` (${manualPaths.size})` : ''}`
             )}
           >
             <span className="mda-gto-dot" aria-hidden="true" />
@@ -357,6 +366,7 @@ function SpotTree({
           const s = n.spot;
           const low = s ? s.sample < MDA_LOW_SAMPLE : false;
           const hasGto = !!s && !!gtoPaths?.has(n.path);
+          const manual = hasGto && !!manualPaths?.has(n.path);
           return (
             <div
               key={n.path}
@@ -372,7 +382,7 @@ function SpotTree({
               }}
               title={
                 s
-                  ? `${n.path}\n${tr('Рук в выборке', 'Hands in the sample')}: ${s.sample.toLocaleString()}${hasGto ? `\n${tr('Есть узел в GTO-шаблоне', 'Has a node in the GTO template')}` : ''}`
+                  ? `${n.path}\n${tr('Рук в выборке', 'Hands in the sample')}: ${s.sample.toLocaleString()}${hasGto ? `\n${manual ? tr('GTO задан вручную', 'GTO entered by hand') : tr('Есть узел в GTO-шаблоне', 'Has a node in the GTO template')}` : ''}`
                   : n.path
               }
             >
@@ -387,7 +397,12 @@ function SpotTree({
                 {n.children.length ? open ? <ChevronDown size={13} /> : <ChevronRight size={13} /> : null}
               </span>
               <span className="mda-row-name">{n.name}</span>
-              {hasGto ? <span className="mda-gto-dot" aria-label={tr('есть GTO', 'has GTO')} /> : null}
+              {hasGto ? (
+                <span
+                  className={`mda-gto-dot${manual ? ' is-manual' : ''}`}
+                  aria-label={manual ? tr('GTO вручную', 'GTO by hand') : tr('есть GTO', 'has GTO')}
+                />
+              ) : null}
               {s ? <span className={`mda-row-n${low ? ' is-low' : ''}`}>{compact(s.sample)}</span> : null}
             </div>
           );
@@ -551,6 +566,7 @@ function useCopied(): [string | null, (key: string) => void] {
 
 function actionTitle(a: MdaAction, spot: ChartSpot, tr: Tr, source: ChartSource): string | undefined {
   if (source === 'gto') {
+    if (a.kind === 'A' && a.size == null) return undefined;
     if (a.kind === 'A') return tr(`Рейз на весь стек (${fmtBb(a.size)} bb) — олл-ин`, `A raise of the whole stack (${fmtBb(a.size)} bb): all-in`);
     return a.kind === 'R' ? tr('Размер рейза в шаблоне, bb', 'Raise size in the template, bb') : undefined;
   }
@@ -853,10 +869,15 @@ function GtoHandPanel({ gto, field, hand }: { gto: MdaGtoSide; field: MdaSpot | 
   if (!hand) {
     return (
       <div className="mda-hand faint">
-        {tr(
-          'Наведите на руку — частоты и EV по GTO рядом с тем, как её играет поле. Клик закрепляет руку.',
-          'Hover a hand: GTO frequencies and EV next to how the field plays it. A click pins it.'
-        )}
+        {gto.manual
+          ? tr(
+              'Наведите на руку — частоты по GTO (заданному вручную) рядом с тем, как её играет поле. Клик закрепляет руку.',
+              'Hover a hand: GTO frequencies (entered by hand) next to how the field plays it. A click pins it.'
+            )
+          : tr(
+              'Наведите на руку — частоты и EV по GTO рядом с тем, как её играет поле. Клик закрепляет руку.',
+              'Hover a hand: GTO frequencies and EV next to how the field plays it. A click pins it.'
+            )}
       </div>
     );
   }
@@ -885,6 +906,8 @@ function GtoHandPanel({ gto, field, hand }: { gto: MdaGtoSide; field: MdaSpot | 
   ];
   const gk = gto.actions.map((a) => a.kind);
   const fk = field?.actions.map((a) => a.kind) ?? [];
+  // A node entered by hand has no EV: no column of zeros.
+  const hasEv = !gto.manual;
   return (
     <div className="mda-hand">
       <div className="mda-hand-head">
@@ -902,9 +925,11 @@ function GtoHandPanel({ gto, field, hand }: { gto: MdaGtoSide; field: MdaSpot | 
             <th className="num" title={tr('Частота по GTO среди рук, дошедших до спота', 'GTO frequency among the hands reaching the spot')}>
               GTO
             </th>
-            <th className="num" title={tr('EV действия по солверу, bb', 'EV of the action by the solver, bb')}>
-              EV, bb
-            </th>
+            {hasEv ? (
+              <th className="num" title={tr('EV действия по солверу, bb', 'EV of the action by the solver, bb')}>
+                EV, bb
+              </th>
+            ) : null}
             <th className="num" title={tr('Частота этого типа действия у поля (MDA)', 'Frequency of this action type in the field (MDA)')}>
               {tr('Поле', 'Field')}
             </th>
@@ -916,7 +941,7 @@ function GtoHandPanel({ gto, field, hand }: { gto: MdaGtoSide; field: MdaSpot | 
         <tbody>
           {rows.map((r, i) => {
             const gf = r.gi != null && gw > 0 ? (g!.f[r.gi] ?? 0) : null;
-            const ev = r.gi != null && gw > 0 ? g!.ev[r.gi] : null;
+            const ev = hasEv && r.gi != null && gw > 0 ? (g!.ev?.[r.gi] ?? null) : null;
             const ff = r.first && fw > 0 && field ? kindFreq(field.actions, f, r.kind) : null;
             const gk2 = r.first && gw > 0 ? kindFreq(gto.actions, g, r.kind) : null;
             const d = r.first && compared && ff != null && gk2 != null ? (ff - gk2) * 100 : null;
@@ -928,7 +953,7 @@ function GtoHandPanel({ gto, field, hand }: { gto: MdaGtoSide; field: MdaSpot | 
                   {r.label}
                 </td>
                 <td className="num">{gf != null ? `${Math.round(gf * 100)}%` : '--'}</td>
-                <td className={`num${ev != null && ev < -0.005 ? ' mda-ev-neg' : ''}`}>{ev != null ? fmtEv(ev) : '--'}</td>
+                {hasEv ? <td className={`num${ev != null && ev < -0.005 ? ' mda-ev-neg' : ''}`}>{ev != null ? fmtEv(ev) : '--'}</td> : null}
                 <td className="num">{ff != null ? `${Math.round(ff * 100)}%` : r.first ? '--' : ''}</td>
                 <td className={`num${big ? ((d ?? 0) > 0 ? ' mda-pp-more' : ' mda-pp-less') : ''}`}>{d != null ? ppText(d) : r.first ? '--' : ''}</td>
               </tr>
@@ -968,11 +993,82 @@ function GtoHandPanel({ gto, field, hand }: { gto: MdaGtoSide; field: MdaSpot | 
   );
 }
 
+function fmtDate(sec: number, isEn: boolean): string {
+  return new Date(sec * 1000).toLocaleDateString(isEn ? 'en-US' : 'ru-RU', { day: 'numeric', month: 'short', year: 'numeric' });
+}
+
+/** Where a manual node comes from and what can be done with it (the GTO side's header line). */
+function ManualHead({
+  m,
+  spotPath,
+  setId,
+  templateNode,
+  templateName,
+  onEdit,
+  onDelete,
+}: {
+  m: MdaManualMeta;
+  spotPath: string;
+  setId: string;
+  templateNode: boolean;
+  templateName: string;
+  onEdit: () => void;
+  onDelete: () => void;
+}) {
+  const { tr, isEn } = useI18n();
+  const [confirm, setConfirm] = useState(false);
+  const elsewhere = m.origin_set_id !== setId || m.origin_path !== spotPath;
+  return (
+    <div className="mda-manual-head">
+      <div className="mda-sample">
+        <span className="pd-badge mda-manual-badge">{tr('вручную', 'manual')}</span>
+        {m.note ? (
+          <b className="mda-gto-tname" title={m.note}>
+            {m.note}
+          </b>
+        ) : (
+          <span className="faint">{tr('источник не указан', 'no source given')}</span>
+        )}
+        <span className="faint" title={tr(`Создан ${fmtDate(m.created_at, isEn)}`, `Created ${fmtDate(m.created_at, isEn)}`)}>
+          {fmtDate(m.updated_at, isEn)}
+        </span>
+        <span className="mda-manual-btns">
+          <button type="button" className="pd-btn xs" onClick={onEdit} title={tr('Изменить ренжи этого узла', 'Edit the ranges of this node')}>
+            <PenLine size={12} /> {tr('Изменить', 'Edit')}
+          </button>
+          <button
+            type="button"
+            className={`pd-btn xs ${confirm ? 'danger' : 'ghost-danger'}`}
+            onClick={() => (confirm ? onDelete() : setConfirm(true))}
+            onMouseLeave={() => setConfirm(false)}
+            title={tr('Удалить узел, заданный вручную', 'Delete the node entered by hand')}
+          >
+            <Trash2 size={12} /> {confirm ? tr('Точно удалить?', 'Delete it?') : tr('Удалить', 'Delete')}
+          </button>
+        </span>
+      </div>
+      {elsewhere || templateNode ? (
+        <div className="faint mda-manual-sub">
+          {elsewhere ? tr(`Задан для ${m.origin_set}: ${m.origin_path}. `, `Entered for ${m.origin_set}: ${m.origin_path}. `) : null}
+          {templateNode
+            ? tr(`Показан вместо узла шаблона «${templateName}» — удалите, чтобы вернуть шаблонный.`, `Shown instead of the node of “${templateName}”; delete it to get the template's back.`)
+            : null}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
 /** The GTO node of the spot, drawn as the second chart of a compare. */
 function GtoPanel({
   gto,
   field,
+  setId,
   templateName,
+  templateNode,
+  onManualNew,
+  onManualEdit,
+  onManualDelete,
   format,
   onFormat,
   hover,
@@ -983,7 +1079,13 @@ function GtoPanel({
 }: {
   gto: MdaGtoSide;
   field: MdaSpot | undefined;
+  setId: string;
   templateName: string;
+  /** The template has a node for the spot (hidden under a manual one). */
+  templateNode: boolean;
+  onManualNew: () => void;
+  onManualEdit: (id: string) => void;
+  onManualDelete: (id: string) => void;
   format: RangeFormat;
   onFormat: (f: RangeFormat) => void;
   hover: string | null;
@@ -1000,14 +1102,40 @@ function GtoPanel({
           <span className="pd-badge mda-gto-badge">GTO</span>
           <span className="pd-badge mda-hero">{gto.hero}</span>
           <span className="mda-spot-what">{spotTitle(gto.line, tr)}</span>
-          <span className="faint mda-spot-path" title={`${templateName}\n${gto.path}`}>
+          <span
+            className="faint mda-spot-path"
+            title={gto.manual ? `${tr('Задан вручную для', 'Entered by hand for')} ${gto.manual.origin_set}: ${gto.path}` : `${templateName}\n${gto.path}`}
+          >
             {gto.path}
           </span>
         </div>
         <LineChain line={gto.line} hero={gto.hero} />
-        <div className="mda-sample">
-          {tr('Шаблон', 'Template')}: <b className="mda-gto-tname" title={templateName}>{templateName}</b>
-        </div>
+        {gto.manual ? (
+          <ManualHead
+            m={gto.manual}
+            spotPath={field?.path ?? ''}
+            setId={setId}
+            templateNode={templateNode}
+            templateName={templateName}
+            onEdit={() => onManualEdit(gto.manual!.id)}
+            onDelete={() => onManualDelete(gto.manual!.id)}
+          />
+        ) : (
+          <div className="mda-sample">
+            {tr('Шаблон', 'Template')}: <b className="mda-gto-tname" title={templateName}>{templateName}</b>
+            <button
+              type="button"
+              className="pd-btn xs ghost mda-manual-new"
+              onClick={onManualNew}
+              title={tr(
+                'Вставить ренжи этого спота из другого солвера текстом — они встанут вместо узла шаблона',
+                'Paste the ranges of this spot from another solver as text; they replace the template node'
+              )}
+            >
+              <PenLine size={12} /> {tr('Задать вручную', 'Enter by hand')}
+            </button>
+          </div>
+        )}
       </div>
       <div className="mda-body">
         <div className="mda-mgrid" onMouseLeave={() => onHover(null)}>
@@ -1029,12 +1157,15 @@ function GtoMissPanel({
   templateName,
   nearest,
   onGo,
+  onManual,
 }: {
   miss?: MdaGtoMiss;
   error?: string;
   templateName: string;
   nearest: string | null;
   onGo: (path: string) => void;
+  /** Opens the form to enter the GTO of the spot by hand. */
+  onManual: () => void;
 }) {
   const { tr } = useI18n();
   let title = tr('Загрузка…', 'Loading…');
@@ -1074,6 +1205,19 @@ function GtoMissPanel({
     <div className="mda-spot mda-gto-miss" role={miss || error ? 'status' : undefined}>
       <b>{title}</b>
       {text ? <p>{text}</p> : null}
+      {miss ? (
+        <div className="mda-manual-offer">
+          <button type="button" className="pd-btn sm gold" onClick={onManual}>
+            <PenLine size={13} /> {tr('Задать GTO вручную', 'Enter GTO by hand')}
+          </button>
+          <span className="faint">
+            {tr(
+              'Вставьте ренжи действий этого спота из другого солвера (GTO Wizard и т. п.) текстом — сравнение заработает и для других типов игроков.',
+              'Paste the action ranges of this spot from another solver (GTO Wizard etc.) as text; the compare then works for the other player types too.'
+            )}
+          </span>
+        </div>
+      ) : null}
       {go ? (
         <button type="button" className="pd-btn sm mda-gto-go" onClick={() => onGo(go!.path)} title={go.path}>
           <ArrowUpLeft size={13} /> {go.label}
@@ -1084,8 +1228,8 @@ function GtoMissPanel({
   );
 }
 
-function diffCaption(kind: 'F' | 'C' | 'R', d: number, tr: Tr): string {
-  const n = Math.abs(d).toFixed(1).replace(/\.0$/, '');
+function diffCaption(kind: 'F' | 'C' | 'R', d: number, tr: Tr, lang: 'ru' | 'en'): string {
+  const n = num1(Math.abs(d), lang, true);
   if (Math.abs(d) < SAME_PP) return tr('как в GTO', 'as in GTO');
   const more = d > 0;
   if (kind === 'F') return more ? tr(`поле фолдит на ${n} п.п. чаще GTO`, `the field folds ${n} p.p. more often than GTO`) : tr(`поле фолдит на ${n} п.п. реже GTO`, `the field folds ${n} p.p. less often than GTO`);
@@ -1095,9 +1239,10 @@ function diffCaption(kind: 'F' | 'C' | 'R', d: number, tr: Tr): string {
 
 /** Where the field leaves GTO in the spot: fold / call / raise as shares of the spot, and the
  *  switch of the difference map. */
-function DiffBar({ diff, mode, onMode }: { diff: MdaGtoDiff; mode: DiffMode; onMode: (m: DiffMode) => void }) {
+function DiffBar({ diff, manual, mode, onMode }: { diff: MdaGtoDiff; manual?: boolean; mode: DiffMode; onMode: (m: DiffMode) => void }) {
   const { tr, isEn } = useI18n();
   const loc = isEn ? 'en-US' : 'ru-RU';
+  const lang = isEn ? 'en' : 'ru';
   const fmtP = (v: number) => `${v.toLocaleString(loc, { maximumFractionDigits: 1, minimumFractionDigits: 1 })}%`;
   const fmtC = (v: number) => v.toLocaleString(loc, { maximumFractionDigits: 1 });
   const name = { F: tr('Фолд', 'Fold'), C: tr('Колл', 'Call'), R: tr('Рейз + олл-ин', 'Raise + all-in') };
@@ -1106,6 +1251,11 @@ function DiffBar({ diff, mode, onMode }: { diff: MdaGtoDiff; mode: DiffMode; onM
     <div className="pd-panel mda-diffbar">
       <div className="mda-diffbar-head">
         <b>{tr('Поле против GTO', 'Field vs GTO')}</b>
+        {manual ? (
+          <span className="pd-badge mda-manual-badge" title={tr('GTO этого спота задан вручную', 'The GTO of this spot is entered by hand')}>
+            {tr('вручную', 'manual')}
+          </span>
+        ) : null}
         <span className="faint" title={tr('Доли считаются от рук, дошедших до спота у каждой стороны', 'Shares are of the hands reaching the spot on each side')}>
           {tr('доли от спота · до спота доходит: поле', 'shares of the spot · reaching it: field')} <span className="num">{fmtC(diff.field_reach)}</span> ·
           GTO <span className="num">{fmtC(diff.gto_reach)}</span> {tr('комбо', 'combos')}
@@ -1148,9 +1298,9 @@ function DiffBar({ diff, mode, onMode }: { diff: MdaGtoDiff; mode: DiffMode; onM
                 {tr('поле', 'field')} <b>{fmtP(r.field)}</b> · GTO <b>{fmtP(r.gto)}</b>
               </span>
               <span className={`mda-diffrow-pp num${big ? (r.diff > 0 ? ' mda-pp-more' : ' mda-pp-less') : ''}`}>
-                {big ? `${r.diff > 0 ? '+' : '−'}${Math.abs(r.diff).toFixed(1)} ${tr('п.п.', 'p.p.')}` : '≈ 0'}
+                {big ? `${ppText1(r.diff, lang)} ${tr('п.п.', 'p.p.')}` : '≈ 0'}
               </span>
-              <span className="mda-diffrow-cap dim">{diffCaption(r.kind, r.diff, tr)}</span>
+              <span className="mda-diffrow-cap dim">{diffCaption(r.kind, r.diff, tr, lang)}</span>
             </div>
           );
         })}
@@ -1171,6 +1321,374 @@ function DiffBar({ diff, mode, onMode }: { diff: MdaGtoDiff; mode: DiffMode; onM
           </span>
         </div>
       ) : null}
+    </div>
+  );
+}
+
+// ---------------------------------------------------------------------------------------------
+// GTO entered by hand
+// ---------------------------------------------------------------------------------------------
+
+const EMPTY_TEXTS: ManualTexts = { fold: '', pass: '', raise: '', allin: '', range: '' };
+
+function kindLabel(k: MdaKind, size: number | null): string {
+  if (k === 'C') return 'Call';
+  if (k === 'X') return 'Check';
+  if (k === 'R') return size != null ? `Raise ${fmtBb(size)}` : 'Raise';
+  if (k === 'A') return 'All-in';
+  return 'Fold';
+}
+
+/**
+ * The form of a GTO node entered by hand: one text per action (the copy format of the tab: the
+ * weight of a hand is the share of it that reaches the spot and takes the action), a live preview,
+ * save only without errors.
+ */
+function ManualForm({
+  spot,
+  setId,
+  setName,
+  existing,
+  templateRaise,
+  onClose,
+  onSaved,
+}: {
+  spot: MdaSpot;
+  setId: string;
+  setName: string;
+  existing: MdaManualNode | null;
+  /** The raise size of the template's node of the spot, offered for a new node. */
+  templateRaise?: number;
+  onClose: () => void;
+  onSaved: (m: MdaManualMeta) => void;
+}) {
+  const { tr, isEn } = useI18n();
+  const lang = isEn ? 'en' : 'ru';
+  const loc = isEn ? 'en-US' : 'ru-RU';
+  const passKind: 'C' | 'X' = spot.actions.some((a) => a.kind === 'X') && !spot.actions.some((a) => a.kind === 'C') ? 'X' : 'C';
+  /** The hero has not acted yet: every hand reaches the spot. */
+  const firstDecision = !spot.line.some((s) => s.hero);
+  const [texts, setTexts] = useState<ManualTexts>(() => ({ ...EMPTY_TEXTS, ...(existing?.texts ?? {}) }));
+  const [size, setSize] = useState<string>(() => {
+    const r = existing ? existing.actions.find((a) => a.kind === 'R')?.size : templateRaise;
+    return r != null ? String(r) : '';
+  });
+  const [note, setNote] = useState<string>(() => existing?.note ?? getUiPref<string>(PREF_MANUAL_NOTE, ''));
+  const [allReach, setAllReach] = useState<boolean>(existing?.all_reach ?? false);
+  const [saving, setSaving] = useState(false);
+  const [saveError, setSaveError] = useState<string | null>(null);
+  const [hover, setHover] = useState<string | null>(null);
+  const [confirmClose, setConfirmClose] = useState(false);
+  const useAll = allReach && !texts.range.trim();
+  const built = useMemo(() => buildManualNode(texts, { passKind, allReach: useAll, lang }), [texts, passKind, useAll, lang]);
+  const sizeText = size.trim().replace(',', '.');
+  const sizeNum = sizeText ? Number(sizeText) : null;
+  const sizeBad = sizeNum != null && !(Number.isFinite(sizeNum) && sizeNum > 0 && sizeNum <= 1000);
+  const dirty = Object.values(texts).some((v) => v.trim()) && JSON.stringify(texts) !== JSON.stringify({ ...EMPTY_TEXTS, ...(existing?.texts ?? {}) });
+  const canSave = built.ok && !sizeBad && !saving;
+  const fmtC = (v: number) => v.toLocaleString(loc, { maximumFractionDigits: 1 });
+  const fmtP = (v: number) => `${num1(v, lang)}%`;
+
+  const chart: ChartSpot = useMemo(() => {
+    const actions: MdaAction[] = built.actions.map((a) => ({
+      label: kindLabel(a.kind, a.kind === 'R' && !sizeBad ? sizeNum : null),
+      kind: a.kind,
+      combos: a.combos,
+      pct: (100 * a.combos) / 1326,
+      share: a.share,
+    }));
+    const hands: ChartSpot['hands'] = {};
+    for (const [h, ws] of Object.entries(built.hands)) {
+      const w = ws.reduce((a, x) => a + x, 0);
+      hands[h] = { w, f: ws.map((x) => (w > 0 ? x / w : 0)) };
+    }
+    return { actions, reach: built.reach, hands };
+  }, [built, sizeNum, sizeBad]);
+
+  const close = () => {
+    if (dirty && !confirmClose) {
+      setConfirmClose(true);
+      return;
+    }
+    onClose();
+  };
+
+  const save = async () => {
+    if (!canSave) return;
+    setSaving(true);
+    setSaveError(null);
+    try {
+      const actions = built.actions.map((a) => (a.kind === 'R' && sizeNum != null ? { kind: a.kind, size: sizeNum } : { kind: a.kind }));
+      const hands = Object.fromEntries(Object.entries(built.hands).map(([h, ws]) => [h, ws.map((x) => Math.round(x * 1e6) / 1e6)]));
+      const meta = await mdaApi.manualSave({
+        id: existing?.id,
+        set: setId,
+        path: spot.path,
+        note: note.trim(),
+        actions,
+        hands,
+        texts,
+        all_reach: useAll,
+      });
+      if (note.trim()) setUiPref(PREF_MANUAL_NOTE, note.trim());
+      onSaved(meta);
+    } catch (e) {
+      setSaveError(errText(e));
+    } finally {
+      setSaving(false);
+    }
+  };
+
+  const fields: { f: ManualField; label: string; kind: MdaKind | null; hint: string }[] = [
+    { f: 'fold', label: 'Fold', kind: 'F', hint: tr('можно не вставлять, если задан весь диапазон', 'may be left out if the whole range is given') },
+    { f: 'pass', label: passKind === 'X' ? 'Check' : 'Call', kind: passKind, hint: '' },
+    { f: 'raise', label: 'Raise', kind: 'R', hint: '' },
+    { f: 'allin', label: 'All-in', kind: 'A', hint: '' },
+    {
+      f: 'range',
+      label: tr('Весь диапазон, дошедший до спота', 'Whole range reaching the spot'),
+      kind: null,
+      hint: tr('необязательно; без Fold фолд = диапазон − остальные действия', 'optional; without Fold, fold = range − the other actions'),
+    },
+  ];
+  const unparsed = fields.flatMap(({ f, label }) => (built.parsed[f]?.unparsed ?? []).map((u) => ({ label, ...u })));
+  const noFold = !texts.fold.trim() && !texts.range.trim() && !useAll;
+  const hovered = hover ? built.hands[hover] : undefined;
+
+  return (
+    <div className="pd-modal-backdrop" onKeyDown={(e) => e.key === 'Escape' && close()}>
+      <div className="pd-modal wide mda-mf" role="dialog" aria-modal="true" aria-label={tr('GTO вручную', 'GTO by hand')}>
+        <div className="pd-modal-head">
+          <h3>
+            {existing ? tr('Изменить GTO, заданный вручную', 'Edit the GTO entered by hand') : tr('Задать GTO вручную', 'Enter GTO by hand')}
+          </h3>
+          <span className="mda-mf-spot">
+            <span className="pd-badge gold mda-set-badge">{setName}</span>
+            <span className="pd-badge mda-hero">{spot.hero}</span>
+            <span className="mda-spot-what">{spotTitle(spot.line, tr)}</span>
+            <span className="faint mda-spot-path">{spot.path}</span>
+          </span>
+          <button type="button" className="pd-btn icon-only xs ghost" onClick={close} title={tr('Закрыть', 'Close')}>
+            <X size={13} />
+          </button>
+        </div>
+        <div className="pd-modal-body mda-mf-body">
+          <div className="mda-mf-left">
+            <LineChain line={spot.line} hero={spot.hero} />
+            <p className="dim mda-mf-intro">
+              {tr(
+                'Вставьте ренж каждого действия текстом — как его даёт солвер или кнопка «Копировать»: AA,KK,AKs:0.75,A5s:25%. Вес руки — доля руки, которая доходит до спота и делает это действие. Пустое поле — действия нет. Один узел работает для всех типов игроков.',
+                'Paste the range of each action as text, as a solver or the “Copy” button gives it: AA,KK,AKs:0.75,A5s:25%. The weight of a hand is the share of it that reaches the spot and takes the action. An empty field means no such action. One node serves every player type.'
+              )}
+            </p>
+            {existing && (existing.origin_set_id !== setId || existing.origin_path !== spot.path) ? (
+              <div className="mda-note">
+                {tr(
+                  `Узел задан для ${existing.origin_set}: ${existing.origin_path} — правка меняет его для всех типов игроков.`,
+                  `The node was entered for ${existing.origin_set}: ${existing.origin_path}; editing changes it for every player type.`
+                )}
+              </div>
+            ) : null}
+            {fields.map(({ f, label, kind, hint }) => {
+              const p = built.parsed[f];
+              const act = built.actions.find((a) => a.field === f);
+              const bad = (p?.unparsed.length ?? 0) + (p?.errors.length ?? 0);
+              const hands = p ? Object.values(p.weights).filter((w) => w > 0).length : 0;
+              const combos = p ? Object.entries(p.weights).reduce((a, [h, w]) => a + classCombos(h) * w, 0) : 0;
+              const rangeOff = f === 'range' && useAll;
+              return (
+                <div key={f} className={`mda-mf-field${bad ? ' is-bad' : ''}`}>
+                  <div className="mda-mf-label">
+                    {kind ? <span className="mda-swatch sm" style={{ background: KIND_COLOR[kind] }} /> : null}
+                    <b>{label}</b>
+                    {f === 'raise' ? (
+                      <label className="mda-mf-size">
+                        {tr('размер', 'size')}
+                        <input
+                          className={`pd-input xs${sizeBad ? ' is-bad' : ''}`}
+                          value={size}
+                          inputMode="decimal"
+                          placeholder="bb"
+                          onChange={(e) => setSize(e.target.value)}
+                          aria-label={tr('Размер рейза, bb', 'Raise size, bb')}
+                        />
+                        bb
+                      </label>
+                    ) : null}
+                    <span className="mda-mf-stat">
+                      {bad ? (
+                        <span className="mda-mf-bad">{tr(`ошибок: ${bad}`, `${bad} issues`)}</span>
+                      ) : p ? (
+                        <>
+                          {tr(`${hands} рук · ${fmtC(combos)} комбо`, `${hands} hands · ${fmtC(combos)} combos`)}
+                          {act && act.field !== 'range' ? ` · ${fmtP(act.share)} ${tr('от спота', 'of spot')}` : ''}
+                          {p.decimalComma ? <span className="faint"> · {tr('запятые прочитаны как десятичные', 'commas read as decimal')}</span> : null}
+                        </>
+                      ) : f === 'fold' && built.foldFrom && built.foldFrom !== 'text' ? (
+                        (() => {
+                          const fa = built.actions.find((a) => a.kind === 'F');
+                          return (
+                            <span className="faint">
+                              {built.foldFrom === 'all' ? tr('= все руки − действия', '= all hands − the actions') : tr('= диапазон − действия', '= range − the actions')}
+                              {fa ? ` · ${fmtP(fa.share)} ${tr('от спота', 'of spot')}` : ''}
+                            </span>
+                          );
+                        })()
+                      ) : rangeOff ? (
+                        <span className="faint">{tr('все руки на 100%', 'all hands at 100%')}</span>
+                      ) : hint ? (
+                        <span className="faint">{hint}</span>
+                      ) : null}
+                    </span>
+                  </div>
+                  <textarea
+                    className="pd-input mda-mf-text"
+                    rows={f === 'range' ? 2 : 3}
+                    spellCheck={false}
+                    value={texts[f]}
+                    disabled={rangeOff}
+                    placeholder={rangeOff ? tr('все руки доходят на 100%', 'every hand reaches fully') : f === 'raise' ? 'AA,KK,AKs:0.75,A5s:0.25' : ''}
+                    onChange={(e) => {
+                      const v = e.target.value;
+                      setConfirmClose(false);
+                      setTexts((t) => ({ ...t, [f]: v }));
+                    }}
+                  />
+                </div>
+              );
+            })}
+            {firstDecision ? (
+              <label className="mda-mf-check" title={tr('Герой ещё не действовал: до спота доходят все руки', 'The hero has not acted yet: every hand reaches the spot')}>
+                <input type="checkbox" checked={allReach} disabled={!!texts.range.trim()} onChange={(e) => setAllReach(e.target.checked)} />
+                {tr(
+                  'Первое решение героя: все руки доходят до спота на 100% (фолд = всё, что не в других действиях)',
+                  'The hero’s first decision: every hand reaches the spot fully (fold = all not in the other actions)'
+                )}
+              </label>
+            ) : null}
+          </div>
+          <div className="mda-mf-right">
+            <div className="mda-mf-matrix" onMouseLeave={() => setHover(null)}>
+              <MdaMatrix spot={chart} hover={hover} pinned={null} onHover={setHover} onPin={() => undefined} />
+            </div>
+            <div className="mda-mf-hand dim">
+              {hover ? (
+                <>
+                  <b>{hover}</b>{' '}
+                  {hovered
+                    ? `${chart.actions.map((a, i) => `${a.label} ${(Math.round(hovered[i] * 100) / 100).toFixed(2)}`).join(' · ')} · ${tr('до спота', 'reaches')} ${(Math.round(hovered.reduce((a, x) => a + x, 0) * 100) / 100).toFixed(2)}`
+                    : tr('не доходит до спота', 'does not reach the spot')}
+                </>
+              ) : (
+                tr('Наведите на руку — её веса по действиям.', 'Hover a hand: its weights per action.')
+              )}
+            </div>
+            <div className="mda-mf-acts">
+              {chart.actions.map((a, i) => (
+                <div key={i} className="mda-mf-act">
+                  <span className="mda-swatch sm" style={{ background: KIND_COLOR[a.kind] }} />
+                  <span className="mda-mf-act-name">{a.label}</span>
+                  <span className="num">
+                    {fmtC(a.combos)} {tr('комбо', 'combos')}
+                  </span>
+                  <b className="num">{fmtP(a.share)}</b>
+                </div>
+              ))}
+              <div className="mda-mf-act faint">
+                <span />
+                <span className="mda-mf-act-name">{tr('До спота доходит', 'Reaching the spot')}</span>
+                <span className="num">
+                  {fmtC(built.reach)} {tr('комбо', 'combos')}
+                </span>
+                <span className="num">{fmtP((100 * built.reach) / 1326)}</span>
+              </div>
+            </div>
+            {built.errors.length ? (
+              <ul className="mda-mf-errors" role="alert">
+                {built.errors.slice(0, 8).map((e, i) => (
+                  <li key={i}>{e}</li>
+                ))}
+                {built.errors.length > 8 ? <li>{tr(`… и ещё ${built.errors.length - 8}`, `… and ${built.errors.length - 8} more`)}</li> : null}
+              </ul>
+            ) : null}
+            {noFold && firstDecision ? (
+              <button type="button" className="pd-btn sm mda-mf-allin" onClick={() => setAllReach(true)}>
+                {tr('Это первое решение героя — все руки доходят на 100%', 'It is the hero’s first decision: every hand reaches fully')}
+              </button>
+            ) : null}
+            {unparsed.length ? (
+              <div className="mda-mf-unparsed">
+                <b>{tr('Не разобрано', 'Not understood')}</b>
+                <ul>
+                  {unparsed.slice(0, 12).map((u, i) => (
+                    <li key={i}>
+                      <span className="dim">{u.label}:</span> <code>{u.text}</code> — {u.reason}
+                    </li>
+                  ))}
+                  {unparsed.length > 12 ? <li>{tr(`… и ещё ${unparsed.length - 12}`, `… and ${unparsed.length - 12} more`)}</li> : null}
+                </ul>
+              </div>
+            ) : null}
+            {built.notes.length ? (
+              <ul className="mda-mf-notes dim">
+                {built.notes.map((n, i) => (
+                  <li key={i}>{n}</li>
+                ))}
+              </ul>
+            ) : null}
+            {sizeBad ? <div className="mda-mf-errors">{tr('Размер рейза — число bb больше 0.', 'The raise size is a number of bb above 0.')}</div> : null}
+          </div>
+        </div>
+        <div className="pd-modal-foot mda-mf-foot">
+          <label className="mda-mf-note">
+            {tr('Источник', 'Source')}
+            <input
+              className="pd-input xs"
+              value={note}
+              maxLength={200}
+              placeholder={tr('например: GTO Wizard, NL50 100bb', 'e.g. GTO Wizard, NL50 100bb')}
+              onChange={(e) => setNote(e.target.value)}
+            />
+          </label>
+          {saveError ? <span className="mda-mf-bad">{saveError}</span> : null}
+          {confirmClose ? <span className="mda-mf-bad">{tr('Текст не сохранён — закрыть всё равно?', 'The text is not saved: close anyway?')}</span> : null}
+          <button type="button" className={`pd-btn${confirmClose ? ' danger' : ' ghost'}`} onClick={close}>
+            {confirmClose ? tr('Закрыть без сохранения', 'Close without saving') : tr('Отмена', 'Cancel')}
+          </button>
+          <button
+            type="button"
+            className="pd-btn gold"
+            disabled={!canSave}
+            onClick={() => void save()}
+            title={canSave ? undefined : tr('Сохранить можно, когда нет ошибок', 'It can be saved once there are no errors')}
+          >
+            <Check size={14} /> {saving ? tr('Сохранение…', 'Saving…') : tr('Сохранить', 'Save')}
+          </button>
+        </div>
+      </div>
+    </div>
+  );
+}
+
+/** A manual node record that cannot be read: why, and a delete with a confirmation. */
+function BrokenManual({ b, onDelete }: { b: MdaManualBroken; onDelete: () => void }) {
+  const { tr } = useI18n();
+  const [confirm, setConfirm] = useState(false);
+  const where = b.origin_path ? `${b.origin_set ? `${b.origin_set}: ` : ''}${b.origin_path}` : b.id;
+  return (
+    <div className="mda-manual-broken-row">
+      <span>
+        <b>{tr('Узел GTO, заданный вручную, не читается', 'A GTO node entered by hand cannot be read')}</b> — {where}: {b.message}.{' '}
+        {tr('Удалите его и задайте заново.', 'Delete it and enter it again.')}
+      </span>
+      <button
+        type="button"
+        className={`pd-btn xs ${confirm ? 'danger' : 'ghost-danger'}`}
+        onClick={() => (confirm ? onDelete() : setConfirm(true))}
+        onMouseLeave={() => setConfirm(false)}
+      >
+        <Trash2 size={12} /> {confirm ? tr('Точно удалить?', 'Delete it?') : tr('Удалить', 'Delete')}
+      </button>
     </div>
   );
 }
@@ -1334,8 +1852,13 @@ export function MdaView({ visible }: { visible: boolean }) {
   const [gtoTemplateId, setGtoTemplateId] = useState<string>(() => getUiPref<string>(PREF_GTO_TEMPLATE, ''));
   const [gtoOnly, setGtoOnlyState] = useState<boolean>(() => getUiPref<boolean>(PREF_GTO_ONLY, false) === true);
   const [diffMode, setDiffModeState] = useState<DiffMode>(() => readDiffMode());
-  /** Spots with a node, per `set|template@imported_at`. */
-  const [coverage, setCoverage] = useState<Record<string, Set<string>>>({});
+  /** Spots with a node (all, and those entered by hand), per `set|template@imported_at|m<rev>`. */
+  const [coverage, setCoverage] = useState<Record<string, { all: Set<string>; manual: Set<string> }>>({});
+  /** Bumped when a manual node is saved or deleted: coverage and answers are read again. */
+  const [manualRev, setManualRev] = useState(0);
+  const [manualBroken, setManualBroken] = useState<MdaManualBroken[]>([]);
+  /** The form of a manual node: a new one, or the node edited. */
+  const [manualForm, setManualForm] = useState<{ existing: MdaManualNode | null } | null>(null);
   /** The template's answer per `set|template@imported_at|path`. */
   const [gtoAnswers, setGtoAnswers] = useState<Record<string, MdaGtoAnswer | { error: string }>>({});
   const gtoLoading = useRef(new Set<string>());
@@ -1511,16 +2034,16 @@ export function MdaView({ visible }: { visible: boolean }) {
   }, [cmpKey, compareSet, activeId, spotPath, compareMatch, fetchSpot]);
 
   // Compare with GTO: which spots of the set have a node, and the node of the spot shown.
-  const covKey = gtoMode ? `${activeId}|${gtoTag}` : null;
+  const covKey = gtoMode ? `${activeId}|${gtoTag}|m${manualRev}` : null;
   useEffect(() => {
     if (!covKey || !gtoTemplate || coverage[covKey] || gtoLoading.current.has(covKey)) return;
     gtoLoading.current.add(covKey);
     mdaApi
       .gtoCoverage(activeId, gtoTemplate.id)
-      .then((c) => setCoverage((m) => ({ ...m, [covKey]: new Set(c.paths) })))
+      .then((c) => setCoverage((m) => ({ ...m, [covKey]: { all: new Set(c.paths), manual: new Set(c.manual_paths ?? []) } })))
       .catch((e) => setError(errText(e)));
   }, [covKey, gtoTemplate, coverage, activeId]);
-  const ansKey = gtoMode && spotPath ? `${activeId}|${gtoTag}|${spotPath}` : null;
+  const ansKey = gtoMode && spotPath ? `${activeId}|${gtoTag}|m${manualRev}|${spotPath}` : null;
   useEffect(() => {
     if (!ansKey || !gtoTemplate || !spotPath || gtoAnswers[ansKey] || gtoLoading.current.has(ansKey)) return;
     gtoLoading.current.add(ansKey);
@@ -1530,7 +2053,22 @@ export function MdaView({ visible }: { visible: boolean }) {
       .catch((e) => setGtoAnswers((m) => ({ ...m, [ansKey]: { error: errText(e) } })))
       .finally(() => gtoLoading.current.delete(ansKey));
   }, [ansKey, gtoTemplate, spotPath, gtoAnswers, activeId]);
-  const gtoPaths = covKey ? (coverage[covKey] ?? null) : null;
+  const gtoPaths = covKey ? (coverage[covKey]?.all ?? null) : null;
+  const manualPaths = covKey ? (coverage[covKey]?.manual ?? null) : null;
+  // Manual node records that cannot be read: listed in the compare with GTO, with a way to delete.
+  useEffect(() => {
+    if (!gtoMode) return;
+    let gone = false;
+    mdaApi
+      .manualList()
+      .then((r) => {
+        if (!gone) setManualBroken(r.broken);
+      })
+      .catch(() => undefined);
+    return () => {
+      gone = true;
+    };
+  }, [gtoMode, manualRev]);
   const gtoAnswer = ansKey ? gtoAnswers[ansKey] : undefined;
   const gtoOk = gtoAnswer && !('error' in gtoAnswer) ? gtoAnswer : undefined;
   const gtoErr = gtoAnswer && 'error' in gtoAnswer ? gtoAnswer.error : undefined;
@@ -1646,6 +2184,28 @@ export function MdaView({ visible }: { visible: boolean }) {
   const setDiffMode = (m: DiffMode) => {
     setDiffModeState(m);
     setUiPref(PREF_GTO_DIFF, m);
+  };
+  const onManualNew = () => setManualForm({ existing: null });
+  const onManualEdit = (id: string) => {
+    mdaApi
+      .manualGet(id)
+      .then((n) => setManualForm({ existing: n }))
+      .catch((e) => setError(errText(e)));
+  };
+  const onManualDelete = (id: string) => {
+    mdaApi
+      .manualDelete(id)
+      .then((r) => {
+        setManualBroken(r.broken);
+        setManualRev((v) => v + 1);
+        flash(tr('Узел GTO, заданный вручную, удалён', 'The GTO node entered by hand is deleted'));
+      })
+      .catch((e) => setError(errText(e)));
+  };
+  const onManualSaved = (m: MdaManualMeta) => {
+    setManualForm(null);
+    setManualRev((v) => v + 1);
+    flash(tr(`GTO сохранён вручную: ${m.origin_path}`, `GTO saved by hand: ${m.origin_path}`));
   };
   /** Opens another spot of the tree (from the GTO side's buttons). */
   const goTo = (path: string) => {
@@ -1836,6 +2396,25 @@ export function MdaView({ visible }: { visible: boolean }) {
         </div>
       ) : null}
       {notice ? <div className="mda-notice">{notice}</div> : null}
+      {gtoMode && manualBroken.length ? (
+        <div className="pd-panel mda-manual-broken" role="alert">
+          {manualBroken.map((b) => (
+            <BrokenManual key={b.id} b={b} onDelete={() => onManualDelete(b.id)} />
+          ))}
+        </div>
+      ) : null}
+      {manualForm && spot && activeSet ? (
+        <ManualForm
+          key={`${manualForm.existing?.id ?? 'new'}|${spot.path}`}
+          spot={spot}
+          setId={activeId}
+          setName={activeSet.name}
+          existing={manualForm.existing}
+          templateRaise={gtoSide && !gtoSide.manual ? gtoSide.actions.find((a) => a.kind === 'R')?.size : undefined}
+          onClose={() => setManualForm(null)}
+          onSaved={onManualSaved}
+        />
+      ) : null}
 
       {treeError ? (
         <div className="pd-panel mda-broken" role="alert">
@@ -1874,6 +2453,7 @@ export function MdaView({ visible }: { visible: boolean }) {
             revealKey={revealKey}
             query={query}
             gtoPaths={gtoPaths}
+            manualPaths={manualPaths}
             gtoOnly={gtoOnly}
             onSelect={onSelect}
             onToggle={onToggle}
@@ -1886,7 +2466,7 @@ export function MdaView({ visible }: { visible: boolean }) {
         <div className="mda-right">
           {spot ? (
             <>
-            {gtoMode && gtoOk?.diff ? <DiffBar diff={gtoOk.diff} mode={diffMode} onMode={setDiffMode} /> : null}
+            {gtoMode && gtoOk?.diff ? <DiffBar diff={gtoOk.diff} manual={!!gtoSide?.manual} mode={diffMode} onMode={setDiffMode} /> : null}
             <div className="mda-spots">
               <SpotPanel
                 spot={spot}
@@ -1936,7 +2516,12 @@ export function MdaView({ visible }: { visible: boolean }) {
                   <GtoPanel
                     gto={gtoSide}
                     field={spot}
+                    setId={activeId}
                     templateName={gtoOk?.template_name ?? gtoTemplate?.name ?? ''}
+                    templateNode={!!gtoOk?.template_node}
+                    onManualNew={onManualNew}
+                    onManualEdit={onManualEdit}
+                    onManualDelete={onManualDelete}
                     format={format}
                     onFormat={setFormat}
                     hover={hover}
@@ -1952,6 +2537,7 @@ export function MdaView({ visible }: { visible: boolean }) {
                     templateName={gtoOk?.template_name ?? gtoTemplate?.name ?? ''}
                     nearest={nearestGto}
                     onGo={goTo}
+                    onManual={onManualNew}
                   />
                 )
               ) : null}

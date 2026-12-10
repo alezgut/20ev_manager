@@ -111,3 +111,19 @@ export function kindGroup(k: Kind | string): 'F' | 'C' | 'R' {
   if (k === 'C' || k === 'X') return 'C';
   return 'R';
 }
+
+/** A number with one decimal in the interface's style: `17,5` in Russian, `17.5` in English
+ *  (`trim`: `18` rather than `18,0`). */
+export function num1(v: number, lang: 'ru' | 'en', trim = false): string {
+  return v.toLocaleString(lang === 'en' ? 'en-US' : 'ru-RU', {
+    minimumFractionDigits: trim ? 0 : 1,
+    maximumFractionDigits: 1,
+    useGrouping: false,
+  });
+}
+
+/** Signed p.p. of the spot summary with one decimal: `+17,5` / `−3,0` (`+17.5` in English). */
+export function ppText1(d: number, lang: 'ru' | 'en'): string {
+  const a = num1(Math.abs(d), lang);
+  return `${d > 0 ? '+' : '−'}${a}`;
+}

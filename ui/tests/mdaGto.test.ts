@@ -9,7 +9,9 @@ import {
   handDiff,
   kindGroup,
   measureFreq,
+  num1,
   ppText,
+  ppText1,
   spotDiffs,
 } from '../src/utils/mdaGto.ts';
 
@@ -81,4 +83,15 @@ test('texts and groups', () => {
   assert.equal(ppText(-12.2), '−12');
   assert.equal(ppText(0.3), '0');
   assert.deepEqual(['F', 'X', 'C', 'R', 'A'].map(kindGroup), ['F', 'C', 'C', 'R', 'R']);
+});
+
+test('summary numbers follow the interface language: comma in Russian, dot in English', () => {
+  assert.equal(num1(17.54, 'ru'), '17,5');
+  assert.equal(num1(17.54, 'en'), '17.5');
+  assert.equal(num1(18, 'ru'), '18,0');
+  assert.equal(num1(18, 'ru', true), '18');
+  assert.equal(num1(17.46, 'ru', true), '17,5');
+  assert.equal(num1(1234.5, 'ru'), '1234,5');
+  assert.equal(ppText1(-17.46, 'ru'), '−17,5');
+  assert.equal(ppText1(3, 'en'), '+3.0');
 });

@@ -1172,7 +1172,8 @@ pub fn gto_matches<'a>(set: &MdaSet, t: &'a GtoTemplate) -> Vec<Result<&'a GtoNo
 pub struct GtoSideHand {
     pub w: f32,
     pub f: Vec<f32>,
-    /// EV of each action, bb (fold 0).
+    /// EV of each action, bb (fold 0); empty for a node entered by hand (no EV there).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
     pub ev: Vec<f32>,
 }
 
@@ -1190,6 +1191,9 @@ pub struct GtoSide {
     pub actions: Vec<MdaAction>,
     pub reach: f64,
     pub hands: BTreeMap<String, GtoSideHand>,
+    /// A node entered by hand (see [`ManualNode`]), shown instead of the template's.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub manual: Option<ManualMeta>,
 }
 
 fn round2(v: f64) -> f64 {
@@ -1280,6 +1284,7 @@ pub fn gto_side(node: &GtoNode, stack: Option<f64>) -> GtoSide {
         actions,
         reach: round2(reach),
         hands,
+        manual: None,
     }
 }
 
@@ -1333,6 +1338,384 @@ pub fn gto_diff(spot: &MdaSpot, gto: &GtoSide) -> GtoDiff {
         })
         .collect();
     GtoDiff { field_reach: spot.reach, gto_reach: gto.reach, rows }
+}
+
+// ---------------------------------------------------------------------------------------------
+// GTO nodes entered by hand
+// ---------------------------------------------------------------------------------------------
+//
+// Where the solver template has no node (5-bet all-ins, cold calls...), the user pastes the ranges
+// of a spot's actions from another solver as text (the tab's parser, `ui/src/utils/mdaRangeText.ts`,
+// turns them into weights). A manual node is stored apart from the sets in the global config
+// (index `mda_manuals_v1`, records `mda_manual_{id}` via [`encode_manual`] / [`decode_manual`]) and
+// is bound to spots by `mkey` (hero and line, all-ins apart), so one node serves every player type.
+// Spots of a set that share an `mkey` (other raise sizes) are told apart by the sizes of the line:
+// a node goes to the spot of the set nearest to the line it was entered for, and a spot takes the
+// nearest of the nodes that chose it; the others have none there. A manual node is shown instead
+// of the template's.
+
+pub const MANUAL_INDEX: &str = "mda_manuals_v1";
+/// Version of a manual node record (`mda_manual_{id}`, see [`encode_manual`]).
+pub const MANUAL_FORMAT: u32 = 1;
+/// Sum of the weights of a hand allowed over 1 (float noise; the form scales rounding to 1 itself).
+const MANUAL_SUM_TOL: f64 = 1e-3;
+/// Texts kept for editing (each field), bytes.
+const MANUAL_TEXT_LIMIT: usize = 200_000;
+
+fn manual_setting(id: &str) -> String {
+    format!("mda_manual_{id}")
+}
+
+/// The texts the node was made from, kept for editing (`pass` is Call or Check).
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct ManualTexts {
+    #[serde(default)]
+    pub fold: String,
+    #[serde(default)]
+    pub pass: String,
+    #[serde(default)]
+    pub raise: String,
+    #[serde(default)]
+    pub allin: String,
+    #[serde(default)]
+    pub range: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ManualAction {
+    /// `C`, `X`, `R`, `A` or `F` (fold last).
+    pub kind: String,
+    /// Raise size, bb (a raise only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<f64>,
+}
+
+/// A GTO node entered by hand for a spot of the MDA tree.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ManualNode {
+    pub id: String,
+    /// What spots it is bound to (see the section comment).
+    pub mkey: String,
+    pub key: String,
+    pub hero: String,
+    /// The line of the spot it was entered for (sizes tell apart spots of one `mkey`).
+    pub line: Vec<MdaStep>,
+    pub line_key: String,
+    /// Where it was entered: the set's name and id, the spot's path.
+    pub origin_set: String,
+    pub origin_set_id: String,
+    pub origin_path: String,
+    /// Where the ranges come from (`GTO Wizard, NL50 100bb`).
+    #[serde(default)]
+    pub note: String,
+    /// Actions in the MDA order (check/call, raise, all-in), fold last.
+    pub actions: Vec<ManualAction>,
+    /// Hand -> absolute weight of each action (the share of the hand that reaches the spot and
+    /// takes it); their sum is the share reaching the spot.
+    pub hands: BTreeMap<String, Vec<f32>>,
+    #[serde(default)]
+    pub texts: ManualTexts,
+    /// Fold was taken as "every hand reaches the spot" minus the actions.
+    #[serde(default)]
+    pub all_reach: bool,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+/// A manual node without its hands: what the tab lists and marks.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ManualMeta {
+    pub id: String,
+    pub mkey: String,
+    pub line_key: String,
+    pub hero: String,
+    pub origin_set: String,
+    pub origin_set_id: String,
+    pub origin_path: String,
+    pub note: String,
+    pub created_at: i64,
+    pub updated_at: i64,
+}
+
+impl ManualNode {
+    pub fn meta(&self) -> ManualMeta {
+        ManualMeta {
+            id: self.id.clone(),
+            mkey: self.mkey.clone(),
+            line_key: self.line_key.clone(),
+            hero: self.hero.clone(),
+            origin_set: self.origin_set.clone(),
+            origin_set_id: self.origin_set_id.clone(),
+            origin_path: self.origin_path.clone(),
+            note: self.note.clone(),
+            created_at: self.created_at,
+            updated_at: self.updated_at,
+        }
+    }
+}
+
+/// A manual node record that cannot be read: what the tab shows, with a way to delete it.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct ManualBroken {
+    pub id: String,
+    pub message: String,
+    /// The spot it was entered for, when that much can still be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin_path: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub origin_set: Option<String>,
+}
+
+fn manual_label(a: &ManualAction) -> String {
+    match a.kind.as_str() {
+        "C" => "Call".into(),
+        "X" => "Check".into(),
+        "R" => a.size.map(|s| format!("Raise {}", fmt_bb(s))).unwrap_or_else(|| "Raise".into()),
+        "A" => "All-in".into(),
+        _ => "Fold".into(),
+    }
+}
+
+/// Checks a node before it is stored: actions, hands, weights (the error names the hand).
+pub fn check_manual(n: &ManualNode) -> Result<(), String> {
+    if n.actions.last().map(|a| a.kind.as_str()) != Some("F") {
+        return Err("последним действием должен быть Fold".into());
+    }
+    let mut kinds = HashSet::new();
+    for a in &n.actions {
+        if !["C", "X", "R", "A", "F"].contains(&a.kind.as_str()) {
+            return Err(format!("неизвестное действие «{}»", a.kind));
+        }
+        if !kinds.insert(a.kind.as_str()) {
+            return Err(format!("действие «{}» задано дважды", a.kind));
+        }
+        if let Some(s) = a.size {
+            if a.kind != "R" || !(s.is_finite() && s > 0.0 && s <= 1000.0) {
+                return Err(format!("размер {s} bb у действия «{}» не годится", a.kind));
+            }
+        }
+    }
+    if n.actions.len() < 2 {
+        return Err("нужно хотя бы одно действие, кроме фолда".into());
+    }
+    if !POS.contains(&n.hero.as_str()) || n.mkey.is_empty() {
+        return Err("у узла нет спота (героя и линии)".into());
+    }
+    let classes: HashSet<String> = (0..13u8).flat_map(|r| (0..13u8).map(move |c| hand_label(r, c, c < r))).collect();
+    let mut reach = 0.0;
+    for (h, ws) in &n.hands {
+        if !classes.contains(h) {
+            return Err(format!("«{h}» — не рука"));
+        }
+        if ws.len() != n.actions.len() {
+            return Err(format!("{h}: {} весов на {} действий", ws.len(), n.actions.len()));
+        }
+        let mut sum = 0.0f64;
+        for w in ws {
+            if !(w.is_finite() && (0.0..=1.0).contains(w)) {
+                return Err(format!("{h}: вес {w} вне 0–1"));
+            }
+            sum += *w as f64;
+        }
+        if sum > 1.0 + MANUAL_SUM_TOL {
+            return Err(format!("{h}: сумма весов {:.3} больше 1", sum));
+        }
+        reach += combos(h) * sum;
+    }
+    if reach <= 0.0 {
+        return Err("до спота не доходит ни одной руки".into());
+    }
+    let t = &n.texts;
+    if [&t.fold, &t.pass, &t.raise, &t.allin, &t.range, &n.note].iter().any(|x| x.len() > MANUAL_TEXT_LIMIT) {
+        return Err("текст слишком длинный".into());
+    }
+    Ok(())
+}
+
+/// Log distance between the raise sizes of two lines of one `mkey` (all-ins left out).
+fn line_distance(a: &[MdaStep], b: &[MdaStep]) -> f64 {
+    let sizes = |l: &[MdaStep]| l.iter().filter(|s| s.act == "R").map(|s| s.bb.unwrap_or(1.0).max(0.1)).collect::<Vec<_>>();
+    let (x, y) = (sizes(a), sizes(b));
+    if x.len() != y.len() {
+        return 1e6;
+    }
+    x.iter().zip(&y).map(|(p, q)| (p / q).ln().abs()).sum()
+}
+
+/// The manual node of every spot of `set` (index into `nodes`), see the section comment.
+pub fn manual_matches(set: &MdaSet, nodes: &[ManualNode]) -> Vec<Option<usize>> {
+    // Distance of a node to a spot; the spot it was entered for comes first on a tie.
+    let dist = |n: &ManualNode, s: &MdaSpot| {
+        line_distance(&n.line, &s.line) + if n.origin_set_id == set.meta.id && n.origin_path == s.path { 0.0 } else { 1e-6 }
+    };
+    let mut by_mkey: HashMap<&str, Vec<usize>> = HashMap::new();
+    for (i, s) in set.spots.iter().enumerate() {
+        by_mkey.entry(s.mkey.as_str()).or_default().push(i);
+    }
+    let mut out: Vec<Option<(usize, f64)>> = vec![None; set.spots.len()];
+    for (j, n) in nodes.iter().enumerate() {
+        let Some(cands) = by_mkey.get(n.mkey.as_str()) else { continue };
+        let Some((i, d)) = cands
+            .iter()
+            .map(|&i| (i, dist(n, &set.spots[i])))
+            .min_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal))
+        else {
+            continue;
+        };
+        // The spot takes the nearest node; on a tie the one changed last.
+        let better = match out[i] {
+            None => true,
+            Some((k, dk)) => d < dk - 1e-9 || ((d - dk).abs() <= 1e-9 && n.updated_at > nodes[k].updated_at),
+        };
+        if better {
+            out[i] = Some((j, d));
+        }
+    }
+    out.into_iter().map(|x| x.map(|(j, _)| j)).collect()
+}
+
+/// A manual node in the shape of a GTO side (no EV).
+pub fn manual_side(n: &ManualNode) -> GtoSide {
+    let na = n.actions.len();
+    let mut tot = vec![0.0f64; na];
+    let mut reach = 0.0f64;
+    let mut hands = BTreeMap::new();
+    for (label, ws) in &n.hands {
+        let w: f64 = ws.iter().map(|x| *x as f64).sum();
+        if w <= 0.0 {
+            continue;
+        }
+        let c = combos(label);
+        reach += c * w;
+        for (i, x) in ws.iter().enumerate().take(na) {
+            tot[i] += c * *x as f64;
+        }
+        let f = (0..na).map(|i| (ws.get(i).copied().unwrap_or(0.0) as f64 / w) as f32).collect();
+        hands.insert(label.clone(), GtoSideHand { w: w.min(1.0) as f32, f, ev: Vec::new() });
+    }
+    let actions = n
+        .actions
+        .iter()
+        .enumerate()
+        .map(|(i, a)| MdaAction {
+            label: manual_label(a),
+            kind: a.kind.clone(),
+            size: if a.kind == "R" { a.size } else { None },
+            combos: round2(tot[i]),
+            pct: round2(100.0 * tot[i] / ALL_COMBOS),
+            share: if reach > 0.0 { round2(100.0 * tot[i] / reach) } else { 0.0 },
+        })
+        .collect();
+    GtoSide {
+        path: n.origin_path.clone(),
+        hero: n.hero.clone(),
+        key: n.key.clone(),
+        line_key: n.line_key.clone(),
+        line: n.line.clone(),
+        actions,
+        reach: round2(reach),
+        hands,
+        manual: Some(n.meta()),
+    }
+}
+
+#[derive(Serialize)]
+struct StoredManualOut<'a> {
+    format: u32,
+    node: &'a ManualNode,
+}
+
+#[derive(Deserialize)]
+struct StoredManualIn {
+    format: u32,
+    node: ManualNode,
+}
+
+/// The config record of a manual node: `{"format": 1, "node": {..}}`.
+pub fn encode_manual(n: &ManualNode) -> Result<String, String> {
+    serde_json::to_string(&StoredManualOut { format: MANUAL_FORMAT, node: n }).map_err(|e| e.to_string())
+}
+
+/// Reads a record written by [`encode_manual`]; the error says why it cannot be read.
+pub fn decode_manual(raw: &str) -> Result<ManualNode, String> {
+    #[derive(Deserialize)]
+    struct Head {
+        #[serde(default)]
+        format: Option<u32>,
+    }
+    match serde_json::from_str::<StoredManualIn>(raw) {
+        Ok(s) if s.format == MANUAL_FORMAT => match check_manual(&s.node) {
+            Ok(()) => Ok(s.node),
+            Err(e) => Err(format!("в записи ошибка: {e}")),
+        },
+        Ok(s) => Err(format!("запись в формате {}, а эта версия читает формат {MANUAL_FORMAT}", s.format)),
+        Err(e) => Err(match serde_json::from_str::<Head>(raw) {
+            Ok(Head { format: Some(f) }) if f != MANUAL_FORMAT => {
+                format!("запись в формате {f}, а эта версия читает формат {MANUAL_FORMAT}")
+            }
+            _ => format!("запись повреждена ({e})"),
+        }),
+    }
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+struct ManualIndex {
+    #[serde(default)]
+    ids: Vec<String>,
+}
+
+fn manual_ids(state: &AppState) -> Vec<String> {
+    let raw = state.global_config.lock().ok().and_then(|cfg| cfg.get_setting(MANUAL_INDEX).ok().flatten());
+    let Some(raw) = raw else { return Vec::new() };
+    match serde_json::from_str::<ManualIndex>(&raw) {
+        Ok(idx) => idx.ids,
+        Err(e) => {
+            // Never lose the nodes to a broken index: they are listed again from their records.
+            tracing::warn!("MDA manual index {MANUAL_INDEX} unreadable ({e}), rebuilt from the records");
+            let all = state.global_config.lock().ok().and_then(|cfg| cfg.list_settings().ok()).unwrap_or_default();
+            all.into_iter().filter_map(|(k, _)| k.strip_prefix("mda_manual_").map(String::from)).collect()
+        }
+    }
+}
+
+fn save_manual_ids(state: &AppState, ids: Vec<String>) -> ApiResult<()> {
+    let raw = serde_json::to_string(&ManualIndex { ids }).map_err(|e| ApiError::internal(e.to_string()))?;
+    state
+        .global_config
+        .lock()
+        .map_err(|_| ApiError::internal("config lock poisoned"))?
+        .set_setting(MANUAL_INDEX, &raw)?;
+    Ok(())
+}
+
+fn read_manual(state: &AppState, id: &str) -> ApiResult<Result<ManualNode, ManualBroken>> {
+    let raw = state
+        .global_config
+        .lock()
+        .map_err(|_| ApiError::internal("config lock poisoned"))?
+        .get_setting(&manual_setting(id))?;
+    let Some(raw) = raw else {
+        return Ok(Err(ManualBroken { id: id.into(), message: "записи нет в конфиге".into(), origin_path: None, origin_set: None }));
+    };
+    Ok(decode_manual(&raw).map_err(|message| {
+        // What can still be read of a broken record names the spot.
+        let v: Option<Value> = serde_json::from_str(&raw).ok();
+        let field = |k: &str| v.as_ref().and_then(|v| v.get("node")).and_then(|n| n.get(k)).and_then(|x| x.as_str()).map(String::from);
+        ManualBroken { id: id.into(), message, origin_path: field("origin_path"), origin_set: field("origin_set") }
+    }))
+}
+
+/// Every manual node (never cached: they are few and small), and the records that cannot be read.
+pub fn load_manuals(state: &AppState) -> ApiResult<(Vec<ManualNode>, Vec<ManualBroken>)> {
+    let mut ok = Vec::new();
+    let mut bad = Vec::new();
+    for id in manual_ids(state) {
+        match read_manual(state, &id)? {
+            Ok(n) => ok.push(n),
+            Err(b) => bad.push(b),
+        }
+    }
+    Ok((ok, bad))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1484,6 +1867,8 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/mda/match", get(match_handler))
         .route("/mda/gto/coverage", get(gto_coverage_handler))
         .route("/mda/gto/spot", get(gto_spot_handler))
+        .route("/mda/manual", get(list_manual).post(save_manual))
+        .route("/mda/manual/{id}", get(get_manual).delete(delete_manual))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1676,8 +2061,10 @@ pub struct GtoQuery {
 pub struct GtoCoverage {
     pub template_id: String,
     pub template_name: String,
-    /// Spots of the set that have a node of the template.
+    /// Spots of the set that have a GTO node: of the template or entered by hand.
     pub paths: Vec<String>,
+    /// Of `paths`, the spots whose node is entered by hand (it is shown instead of the template's).
+    pub manual_paths: Vec<String>,
 }
 
 pub async fn gto_coverage_handler(
@@ -1686,14 +2073,19 @@ pub async fn gto_coverage_handler(
 ) -> ApiResult<Json<GtoCoverage>> {
     let set = load_set(&state, &q.set)?;
     let t = solver_template(&state, &q.template)?;
-    let paths = set
-        .spots
-        .iter()
-        .zip(gto_matches(&set, &t))
-        .filter(|(_, m)| m.is_ok())
-        .map(|(s, _)| s.path.clone())
-        .collect();
-    Ok(Json(GtoCoverage { template_id: t.id.clone(), template_name: t.name.clone(), paths }))
+    let (manual, _) = load_manuals(&state)?;
+    let mm = manual_matches(&set, &manual);
+    let mut paths = Vec::new();
+    let mut manual_paths = Vec::new();
+    for ((s, m), man) in set.spots.iter().zip(gto_matches(&set, &t)).zip(mm) {
+        if man.is_some() {
+            manual_paths.push(s.path.clone());
+        }
+        if man.is_some() || m.is_ok() {
+            paths.push(s.path.clone());
+        }
+    }
+    Ok(Json(GtoCoverage { template_id: t.id.clone(), template_name: t.name.clone(), paths, manual_paths }))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1705,24 +2097,40 @@ pub struct GtoSpotAnswer {
     pub gto: Option<GtoSide>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub diff: Option<GtoDiff>,
+    /// Why the template has no node for the spot (also when a manual node is shown instead).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub miss: Option<GtoMiss>,
+    /// The template has a node for the spot (hidden when `gto` is a manual node).
+    pub template_node: bool,
 }
 
 /// The node of the template for a spot of a set (with where the field leaves it), or why there is none.
 pub fn gto_spot_answer(set: &MdaSet, path: &str, t: &GtoTemplate) -> Option<GtoSpotAnswer> {
+    gto_spot_answer_with(set, path, t, &[])
+}
+
+/// [`gto_spot_answer`] where a manual node of the spot is shown instead of the template's.
+pub fn gto_spot_answer_with(set: &MdaSet, path: &str, t: &GtoTemplate, manual: &[ManualNode]) -> Option<GtoSpotAnswer> {
     let i = set.spots.iter().position(|s| s.path == path)?;
     let m = gto_matches(set, t).swap_remove(i);
+    let man = manual_matches(set, manual)[i];
     let spot = &set.spots[i];
-    let (gto, diff, miss) = match m {
-        Ok(n) => {
-            let side = gto_side(n, template_stack(t));
-            let diff = gto_diff(spot, &side);
-            (Some(side), Some(diff), None)
-        }
-        Err(miss) => (None, None, Some(miss)),
+    let template_node = m.is_ok();
+    let gto = match (man, &m) {
+        (Some(j), _) => Some(manual_side(&manual[j])),
+        (None, Ok(n)) => Some(gto_side(n, template_stack(t))),
+        (None, Err(_)) => None,
     };
-    Some(GtoSpotAnswer { template_id: t.id.clone(), template_name: t.name.clone(), path: path.to_string(), gto, diff, miss })
+    let diff = gto.as_ref().map(|g| gto_diff(spot, g));
+    Some(GtoSpotAnswer {
+        template_id: t.id.clone(),
+        template_name: t.name.clone(),
+        path: path.to_string(),
+        gto,
+        diff,
+        miss: m.err(),
+        template_node,
+    })
 }
 
 pub async fn gto_spot_handler(
@@ -1731,10 +2139,146 @@ pub async fn gto_spot_handler(
 ) -> ApiResult<Json<GtoSpotAnswer>> {
     let set = load_set(&state, &q.set)?;
     let t = solver_template(&state, &q.template)?;
+    let (manual, _) = load_manuals(&state)?;
     let path = q.path.unwrap_or_default();
-    gto_spot_answer(&set, &path, &t)
+    gto_spot_answer_with(&set, &path, &t, &manual)
         .map(Json)
         .ok_or_else(|| ApiError::not_found(format!("spot «{path}» not found")))
+}
+
+/// Error code of a manual node record that cannot be read: the tab offers to delete it.
+pub const MANUAL_UNREADABLE_CODE: &str = "MDA_MANUAL_UNREADABLE";
+
+#[derive(Debug, Clone, Serialize)]
+pub struct ManualList {
+    pub nodes: Vec<ManualMeta>,
+    pub broken: Vec<ManualBroken>,
+}
+
+fn manual_list(state: &AppState) -> ApiResult<ManualList> {
+    let (ok, broken) = load_manuals(state)?;
+    Ok(ManualList { nodes: ok.iter().map(|n| n.meta()).collect(), broken })
+}
+
+pub async fn list_manual(State(state): State<Arc<AppState>>) -> ApiResult<Json<ManualList>> {
+    Ok(Json(manual_list(&state)?))
+}
+
+fn check_manual_id(id: &str) -> ApiResult<()> {
+    if id.is_empty() || id.len() > 64 || !id.chars().all(|c| c.is_ascii_alphanumeric()) {
+        return Err(ApiError::bad_request(format!("непонятный id ручного узла «{id}»")));
+    }
+    Ok(())
+}
+
+/// A manual node with its texts (for editing); a record that cannot be read is 422.
+pub async fn get_manual(State(state): State<Arc<AppState>>, AxPath(id): AxPath<String>) -> ApiResult<Json<ManualNode>> {
+    check_manual_id(&id)?;
+    match read_manual(&state, &id)? {
+        Ok(n) => Ok(Json(n)),
+        Err(b) if manual_ids(&state).contains(&id) => Err(ApiError::with_status(
+            axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+            MANUAL_UNREADABLE_CODE,
+            format!("Ручной узел GTO не читается: {}. Удалите его и задайте заново.", b.message),
+        )),
+        Err(_) => Err(ApiError::not_found(format!("manual node {id} not found"))),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+pub struct ManualSave {
+    /// The node edited; a new one gets an id from the spot's line.
+    #[serde(default)]
+    pub id: Option<String>,
+    /// The set and the spot it is entered for.
+    pub set: String,
+    pub path: String,
+    #[serde(default)]
+    pub note: String,
+    pub actions: Vec<ManualAction>,
+    pub hands: BTreeMap<String, Vec<f32>>,
+    #[serde(default)]
+    pub texts: ManualTexts,
+    #[serde(default)]
+    pub all_reach: bool,
+}
+
+/// Saves a manual node. An edited node keeps the spot it was entered for; a new one for a spot that
+/// already has a node of its own line replaces it.
+pub async fn save_manual(State(state): State<Arc<AppState>>, Json(req): Json<ManualSave>) -> ApiResult<Json<ManualMeta>> {
+    let set = load_set(&state, &req.set)?;
+    let spot = set
+        .spots
+        .iter()
+        .find(|s| s.path == req.path)
+        .ok_or_else(|| ApiError::not_found(format!("spot «{}» not found", req.path)))?;
+    let id = match &req.id {
+        Some(id) => {
+            check_manual_id(id)?;
+            id.clone()
+        }
+        None => format!("{:x}", seahash(format!("{}|{}", spot.mkey, spot.line_key).as_bytes())),
+    };
+    let now = now_secs();
+    let mut node = ManualNode {
+        id: id.clone(),
+        mkey: spot.mkey.clone(),
+        key: spot.key.clone(),
+        hero: spot.hero.clone(),
+        line: spot.line.clone(),
+        line_key: spot.line_key.clone(),
+        origin_set: set.meta.name.clone(),
+        origin_set_id: set.meta.id.clone(),
+        origin_path: spot.path.clone(),
+        note: req.note.trim().to_string(),
+        actions: req.actions,
+        hands: req.hands.into_iter().filter(|(_, ws)| ws.iter().any(|w| *w > 0.0)).collect(),
+        texts: req.texts,
+        all_reach: req.all_reach,
+        created_at: now,
+        updated_at: now,
+    };
+    if let Ok(old) = read_manual(&state, &id)? {
+        if old.mkey != node.mkey {
+            return Err(ApiError::bad_request(format!(
+                "ручной узел {id} задан для другой линии ({}), а спот «{}» — {}",
+                old.origin_path, spot.path, spot.mkey
+            )));
+        }
+        // An edit keeps where the node was entered (it may be edited from another player type).
+        node.line = old.line;
+        node.line_key = old.line_key;
+        node.key = old.key;
+        node.origin_set = old.origin_set;
+        node.origin_set_id = old.origin_set_id;
+        node.origin_path = old.origin_path;
+        node.created_at = old.created_at;
+    }
+    check_manual(&node).map_err(ApiError::bad_request)?;
+    let raw = encode_manual(&node).map_err(ApiError::internal)?;
+    state
+        .global_config
+        .lock()
+        .map_err(|_| ApiError::internal("config lock poisoned"))?
+        .set_setting(&manual_setting(&id), &raw)?;
+    let mut ids = manual_ids(&state);
+    if !ids.contains(&id) {
+        ids.push(id);
+        save_manual_ids(&state, ids)?;
+    }
+    Ok(Json(node.meta()))
+}
+
+pub async fn delete_manual(State(state): State<Arc<AppState>>, AxPath(id): AxPath<String>) -> ApiResult<Json<ManualList>> {
+    check_manual_id(&id)?;
+    state
+        .global_config
+        .lock()
+        .map_err(|_| ApiError::internal("config lock poisoned"))?
+        .delete_setting(&manual_setting(&id))?;
+    let ids: Vec<String> = manual_ids(&state).into_iter().filter(|x| *x != id).collect();
+    save_manual_ids(&state, ids)?;
+    Ok(Json(manual_list(&state)?))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -2354,6 +2898,264 @@ mod tests {
         assert_eq!(gto_coverage_handler(State(state.clone()), q(&chart.id, None)).await.unwrap_err().status.as_u16(), 400);
         assert_eq!(gto_coverage_handler(State(state.clone()), q("none", None)).await.unwrap_err().status.as_u16(), 404);
         set_cache().lock().unwrap().remove(&set_id);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A manual node for a spot of `set`: actions `(kind, size)` (fold last), hands with an absolute
+    /// weight per action.
+    fn manual_for(set: &MdaSet, path: &str, acts: &[(&str, Option<f64>)], hands: &[(&str, &[f32])]) -> ManualNode {
+        let s = set.spots.iter().find(|s| s.path == path).unwrap();
+        ManualNode {
+            id: format!("{:x}", seahash(format!("{}|{}", s.mkey, s.line_key).as_bytes())),
+            mkey: s.mkey.clone(),
+            key: s.key.clone(),
+            hero: s.hero.clone(),
+            line: s.line.clone(),
+            line_key: s.line_key.clone(),
+            origin_set: set.meta.name.clone(),
+            origin_set_id: set.meta.id.clone(),
+            origin_path: path.into(),
+            note: "test solver".into(),
+            actions: acts.iter().map(|(k, size)| ManualAction { kind: k.to_string(), size: *size }).collect(),
+            hands: hands.iter().map(|(h, w)| (h.to_string(), w.to_vec())).collect(),
+            texts: ManualTexts { fold: "AKs:0.5".into(), ..Default::default() },
+            all_reach: false,
+            created_at: 1,
+            updated_at: 1,
+        }
+    }
+
+    const CRF: &[(&str, Option<f64>)] = &[("C", None), ("R", Some(21.5)), ("F", None)];
+
+    #[test]
+    fn manual_node_reads_back_and_is_checked() {
+        let set = parse_mda(&fixture("reg", 8.0), "reg.json").unwrap();
+        let n = manual_for(&set, "LJ / Open / vs HJ 8", CRF, &[("AA", &[0.0, 1.0, 0.0]), ("AKs", &[0.5, 0.25, 0.25])]);
+        check_manual(&n).unwrap();
+        let raw = encode_manual(&n).unwrap();
+        let v: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["format"], json!(MANUAL_FORMAT));
+        assert_eq!(decode_manual(&raw).unwrap(), n);
+        assert!(decode_manual("{\"format\":7}").unwrap_err().contains("формате 7"));
+        assert!(decode_manual("not json").unwrap_err().contains("повреждена"));
+        // A sum over 1, a weight out of 0..1, a class that is no hand: the error names the hand.
+        let bad = |hands: &[(&str, &[f32])]| check_manual(&manual_for(&set, "LJ / Open / vs HJ 8", CRF, hands)).unwrap_err();
+        assert!(bad(&[("AKs", &[0.5, 0.75, 0.0])]).contains("AKs: сумма весов 1.250"));
+        assert!(bad(&[("KK", &[-0.1, 0.5, 0.0])]).contains("KK: вес -0.1"));
+        assert!(bad(&[("AKx", &[0.0, 1.0, 0.0])]).contains("AKx"));
+        assert!(bad(&[("AA", &[0.0, 1.0])]).contains("2 весов на 3"));
+        assert!(bad(&[("AA", &[0.0, 0.0, 0.0])]).contains("ни одной руки"));
+        let mut no_fold = n.clone();
+        no_fold.actions.pop();
+        assert!(check_manual(&no_fold).unwrap_err().contains("Fold"));
+        let mut only_fold = n.clone();
+        only_fold.actions = vec![ManualAction { kind: "F".into(), size: None }];
+        only_fold.hands = [("AA".to_string(), vec![1.0])].into();
+        assert!(check_manual(&only_fold).unwrap_err().contains("кроме фолда"));
+        // A stored record that does not pass the checks is not read.
+        let mut over = n.clone();
+        over.hands.insert("QQ".into(), vec![0.6, 0.6, 0.0]);
+        let raw = serde_json::to_string(&json!({"format": MANUAL_FORMAT, "node": over})).unwrap();
+        assert!(decode_manual(&raw).unwrap_err().contains("QQ"));
+    }
+
+    #[test]
+    fn manual_nodes_bind_by_mkey_and_line_sizes() {
+        let base = parse_mda(&fixture("reg", 8.0), "reg.json").unwrap();
+        // Two spots of one mkey: HJ 3-bets to 8 or to 12.
+        let set = with_vs_hj(&base, "vs HJ 12", "R", 12.0);
+        let at = |set: &MdaSet, nodes: &[ManualNode], path: &str| {
+            let i = set.spots.iter().position(|s| s.path == path).unwrap();
+            manual_matches(set, nodes)[i].map(|j| nodes[j].origin_path.clone())
+        };
+        let a = manual_for(&set, "LJ / Open / vs HJ 8", CRF, &[("AA", &[0.0, 1.0, 0.0])]);
+        let nodes = vec![a.clone()];
+        assert_eq!(at(&set, &nodes, "LJ / Open / vs HJ 8").as_deref(), Some("LJ / Open / vs HJ 8"));
+        // The other size has none: the node is not stuck onto a spot it was not entered for.
+        assert_eq!(at(&set, &nodes, "LJ / Open / vs HJ 12"), None);
+        assert_eq!(at(&set, &nodes, "LJ / Open"), None);
+        let mut b = manual_for(&set, "LJ / Open / vs HJ 12", CRF, &[("KK", &[1.0, 0.0, 0.0])]);
+        b.updated_at = 2;
+        let nodes = vec![a.clone(), b.clone()];
+        assert_eq!(at(&set, &nodes, "LJ / Open / vs HJ 8").as_deref(), Some("LJ / Open / vs HJ 8"));
+        assert_eq!(at(&set, &nodes, "LJ / Open / vs HJ 12").as_deref(), Some("LJ / Open / vs HJ 12"));
+        // Another player type with one such spot (HJ 9): the nearest node.
+        let fish = parse_mda(&fixture("fish50", 9.0), "fish.json").unwrap();
+        assert_eq!(at(&fish, &nodes, "LJ / Open / vs HJ 9").as_deref(), Some("LJ / Open / vs HJ 8"));
+        let fish14 = parse_mda(&fixture("fish50", 14.0), "fish.json").unwrap();
+        assert_eq!(at(&fish14, &nodes, "LJ / Open / vs HJ 14").as_deref(), Some("LJ / Open / vs HJ 12"));
+        // Deeper spots follow the line, whatever the names.
+        let deep = manual_for(&base, "LJ / Open / vs HJ 8 / vs HJ 40", &[("C", None), ("F", None)], &[("AA", &[1.0, 0.0])]);
+        assert_eq!(at(&fish, &[deep], "LJ / Open / vs HJ 9 / vs HJ 40").as_deref(), Some("LJ / Open / vs HJ 8 / vs HJ 40"));
+
+        // The node as a GTO side: labels, shares, no EV; the summary against the field.
+        let side = manual_side(&manual_for(&set, "LJ / Open / vs HJ 8", CRF, &[("AA", &[0.0, 0.75, 0.25]), ("AKs", &[0.5, 0.0, 0.0])]));
+        assert_eq!(side.actions.iter().map(|a| a.label.as_str()).collect::<Vec<_>>(), ["Call", "Raise 21.5", "Fold"]);
+        assert_eq!(side.actions[1].size, Some(21.5));
+        // AA 6 reach (4.5 raise, 1.5 fold), AKs 2 reach (call).
+        assert_eq!(side.reach, 8.0);
+        assert_eq!(side.actions.iter().map(|a| a.combos).collect::<Vec<_>>(), [2.0, 4.5, 1.5]);
+        assert_eq!(side.actions[1].share, 56.25);
+        assert_eq!(side.hands["AKs"].w, 0.5);
+        assert_eq!(side.hands["AKs"].f, vec![1.0, 0.0, 0.0]);
+        assert!(side.hands["AA"].ev.is_empty());
+        let v = serde_json::to_value(&side).unwrap();
+        assert!(v["hands"]["AA"].get("ev").is_none());
+        assert_eq!(v["manual"]["note"], json!("test solver"));
+        let field = set.spots.iter().find(|s| s.path == "LJ / Open / vs HJ 8").unwrap();
+        // Field: reach 9, call 6, all-in 3.
+        let d = gto_diff(field, &side);
+        assert_eq!(
+            d.rows,
+            vec![
+                GtoDiffRow { kind: "F", field: 0.0, gto: 18.75, diff: -18.75 },
+                GtoDiffRow { kind: "C", field: 66.67, gto: 25.0, diff: 41.67 },
+                GtoDiffRow { kind: "R", field: 33.33, gto: 56.25, diff: -22.92 },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn manual_nodes_survive_a_restart_and_win_over_the_template() {
+        use crate::state::ServerConfig;
+        use base64::Engine as _;
+
+        let dir = std::env::temp_dir().join(format!("pd_mda_manual_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.sqlite");
+        let open = || {
+            let cfg = ServerConfig { host: "127.0.0.1".into(), port: 0, initial_db: None, ui_dist_dir: None, ..Default::default() };
+            AppState::new_with_config_path(cfg, cfg_path.clone()).unwrap()
+        };
+        let state = open();
+        let mut ids = Vec::new();
+        for (player, size) in [("reg", 8.0), ("fish35-50", 9.0)] {
+            let bytes = fixture(player, size);
+            let req = ImportRequest { file_name: format!("{player}.json"), data_b64: base64::engine::general_purpose::STANDARD.encode(&bytes) };
+            ids.push(import_set(State(state.clone()), Json(req)).await.unwrap().0.imported.unwrap().id);
+        }
+        let (reg, fish) = (ids[0].clone(), ids[1].clone());
+        let mut t = gto_template("8");
+        t.id = format!("mdamantest{}", std::process::id());
+        state.global_config.lock().unwrap().set_setting(&format!("gto_template_{}", t.id), &serde_json::to_string(&t).unwrap()).unwrap();
+        let forget = || {
+            set_cache().lock().unwrap().remove(&reg);
+            set_cache().lock().unwrap().remove(&fish);
+        };
+        let q = |set: &str, path: Option<&str>| Query(GtoQuery { set: set.into(), template: t.id.clone(), path: path.map(String::from) });
+        let save = |set: &str, path: &str, id: Option<String>, acts: &[(&str, Option<f64>)], hands: &[(&str, &[f32])]| ManualSave {
+            id,
+            set: set.into(),
+            path: path.into(),
+            note: " GTO Wizard, NL50 100bb ".into(),
+            actions: acts.iter().map(|(k, size)| ManualAction { kind: k.to_string(), size: *size }).collect(),
+            hands: hands.iter().map(|(h, w)| (h.to_string(), w.to_vec())).collect(),
+            texts: ManualTexts { pass: "KK:0.5".into(), allin: "AA,KK:0.5".into(), ..Default::default() },
+            all_reach: false,
+        };
+        let deep = "LJ / Open / vs HJ 8 / vs HJ 40";
+        let fish_deep = "LJ / Open / vs HJ 9 / vs HJ 40";
+
+        // A spot the template has no node for.
+        let a = gto_spot_handler(State(state.clone()), q(&reg, Some(deep))).await.unwrap().0;
+        assert!(a.gto.is_none() && !a.template_node);
+        let ca = &[("C", None), ("A", None), ("F", None)];
+        let meta = save_manual(State(state.clone()), Json(save(&reg, deep, None, ca, &[("AA", &[0.0, 1.0, 0.0]), ("KK", &[0.5, 0.5, 0.0]), ("72o", &[0.0, 0.0, 0.0])])))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!((meta.origin_set.as_str(), meta.origin_path.as_str(), meta.note.as_str()), ("Reg", deep, "GTO Wizard, NL50 100bb"));
+        let id = meta.id.clone();
+        drop(state);
+
+        // A restart: a new state on the same config, nothing in memory.
+        forget();
+        let state = open();
+        let list = list_manual(State(state.clone())).await.unwrap().0;
+        assert_eq!(list.nodes.len(), 1);
+        assert!(list.broken.is_empty());
+        let full = get_manual(State(state.clone()), AxPath(id.clone())).await.unwrap().0;
+        assert_eq!(full.texts.allin, "AA,KK:0.5");
+        assert!(!full.hands.contains_key("72o"), "hands that do not reach the spot are not stored");
+        for (set, path) in [(&reg, deep), (&fish, fish_deep)] {
+            let a = gto_spot_handler(State(state.clone()), q(set, Some(path))).await.unwrap().0;
+            let g = a.gto.expect("manual node shown");
+            assert_eq!(g.manual.as_ref().map(|m| m.id.as_str()), Some(id.as_str()));
+            assert_eq!(g.actions.iter().map(|x| x.label.as_str()).collect::<Vec<_>>(), ["Call", "All-in", "Fold"]);
+            // AA 6 + KK 6 reach: KK 3 call, AA 6 + KK 3 all-in.
+            assert_eq!(g.reach, 12.0);
+            assert_eq!(g.actions.iter().map(|x| x.combos).collect::<Vec<_>>(), [3.0, 9.0, 0.0]);
+            assert!(!a.template_node);
+            assert_eq!(a.miss.as_ref().map(|m| m.code), Some("no_node"));
+            let d = a.diff.unwrap();
+            assert_eq!(d.gto_reach, 12.0);
+            assert_eq!(d.rows.iter().find(|r| r.kind == "R").unwrap().gto, 75.0);
+            let cov = gto_coverage_handler(State(state.clone()), q(set, None)).await.unwrap().0;
+            assert!(cov.paths.iter().any(|p| p == path) && cov.manual_paths == [path]);
+        }
+
+        // A spot the template has: the manual node wins, and the template comes back on delete.
+        let spot = "LJ / Open / vs HJ 8";
+        let m2 = save_manual(State(state.clone()), Json(save(&reg, spot, None, CRF, &[("AA", &[0.0, 1.0, 0.0])]))).await.unwrap().0;
+        let a = gto_spot_handler(State(state.clone()), q(&reg, Some(spot))).await.unwrap().0;
+        assert!(a.template_node);
+        assert_eq!(a.gto.as_ref().unwrap().manual.as_ref().unwrap().id, m2.id);
+        assert_eq!(a.diff.as_ref().unwrap().gto_reach, 6.0);
+        let cov = gto_coverage_handler(State(state.clone()), q(&reg, None)).await.unwrap().0;
+        assert_eq!(cov.paths, ["LJ / Open", spot, deep, "LJ / Open / vs BB AI (LJ 2.5)"]);
+        assert_eq!(cov.manual_paths, [spot, deep]);
+        // An edit from the other player type keeps where it was entered.
+        let edited = save_manual(State(state.clone()), Json(save(&fish, "LJ / Open / vs HJ 9", Some(m2.id.clone()), CRF, &[("AA", &[0.5, 0.5, 0.0])])))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!((edited.id.as_str(), edited.origin_set.as_str(), edited.origin_path.as_str()), (m2.id.as_str(), "Reg", spot));
+        assert_eq!(list_manual(State(state.clone())).await.unwrap().0.nodes.len(), 2);
+        let left = delete_manual(State(state.clone()), AxPath(m2.id.clone())).await.unwrap().0;
+        assert_eq!(left.nodes.len(), 1);
+        let a = gto_spot_handler(State(state.clone()), q(&reg, Some(spot))).await.unwrap().0;
+        let g = a.gto.unwrap();
+        assert!(g.manual.is_none());
+        assert_eq!(g.line_key, "0:R2.5/1:R8/2:F/3:F/4:F/5:F");
+        assert_eq!(g.hands["AA"].ev, vec![0.0, 2.5, 7.5, 0.0]);
+
+        // Saving what cannot be: a clear error, nothing stored.
+        let e = save_manual(State(state.clone()), Json(save(&reg, spot, None, CRF, &[("AKs", &[0.5, 0.75, 0.0])]))).await.unwrap_err();
+        assert_eq!(e.status.as_u16(), 400);
+        assert!(e.message.contains("AKs"), "{}", e.message);
+        assert_eq!(save_manual(State(state.clone()), Json(save(&reg, "LJ / nope", None, CRF, &[]))).await.unwrap_err().status.as_u16(), 404);
+        assert_eq!(save_manual(State(state.clone()), Json(save(&reg, spot, Some(id.clone()), CRF, &[("AA", &[0.0, 1.0, 0.0])]))).await.unwrap_err().status.as_u16(), 400);
+        assert_eq!(get_manual(State(state.clone()), AxPath("../x".into())).await.unwrap_err().status.as_u16(), 400);
+        assert_eq!(list_manual(State(state.clone())).await.unwrap().0.nodes.len(), 1);
+
+        // A broken record: the tab still works, the record is listed with the spot, and it can be deleted.
+        let rec = state.global_config.lock().unwrap().get_setting(&manual_setting(&id)).unwrap().unwrap();
+        let broken = rec.replacen("\"hands\":{", "\"hands\":{\"QQ\":[0.9,0.9,0.0],", 1);
+        state.global_config.lock().unwrap().set_setting(&manual_setting(&id), &broken).unwrap();
+        let list = list_manual(State(state.clone())).await.unwrap().0;
+        assert!(list.nodes.is_empty());
+        assert_eq!(list.broken.len(), 1);
+        assert_eq!(list.broken[0].origin_path.as_deref(), Some(deep));
+        assert!(list.broken[0].message.contains("QQ"), "{}", list.broken[0].message);
+        let a = gto_spot_handler(State(state.clone()), q(&reg, Some(deep))).await.unwrap().0;
+        assert!(a.gto.is_none());
+        let e = get_manual(State(state.clone()), AxPath(id.clone())).await.unwrap_err();
+        assert_eq!((e.status.as_u16(), e.code), (422, MANUAL_UNREADABLE_CODE));
+        state.global_config.lock().unwrap().set_setting(&manual_setting(&id), "{oops").unwrap();
+        assert!(list_manual(State(state.clone())).await.unwrap().0.broken[0].message.contains("повреждена"));
+        let left = delete_manual(State(state.clone()), AxPath(id.clone())).await.unwrap().0;
+        assert!(left.nodes.is_empty() && left.broken.is_empty());
+        assert_eq!(get_manual(State(state.clone()), AxPath(id.clone())).await.unwrap_err().status.as_u16(), 404);
+
+        // A broken index is rebuilt from the records.
+        let m3 = save_manual(State(state.clone()), Json(save(&reg, deep, None, ca, &[("AA", &[0.0, 1.0, 0.0])]))).await.unwrap().0;
+        state.global_config.lock().unwrap().set_setting(MANUAL_INDEX, "{broken").unwrap();
+        let list = list_manual(State(state.clone())).await.unwrap().0;
+        assert_eq!(list.nodes.iter().map(|n| n.id.as_str()).collect::<Vec<_>>(), [m3.id.as_str()]);
+
+        forget();
         drop(state);
         let _ = std::fs::remove_dir_all(&dir);
     }

@@ -111,8 +111,8 @@ export interface MdaMatch {
 export interface MdaGtoHand {
   w: number;
   f: number[];
-  /** EV of each action, bb (fold 0). */
-  ev: number[];
+  /** EV of each action, bb (fold 0); missing for a node entered by hand. */
+  ev?: number[];
 }
 
 /** A solver template node in the shape of an MDA spot (a raise to the stack is `All-in`). */
@@ -127,6 +127,8 @@ export interface MdaGtoSide {
   actions: MdaAction[];
   reach: number;
   hands: Record<string, MdaGtoHand>;
+  /** A node entered by hand, shown instead of the template's. */
+  manual?: MdaManualMeta;
 }
 
 /** Why a spot has no node: `no_node` (no such line), `allin` (a step is an all-in on one side and a
@@ -162,14 +164,83 @@ export interface MdaGtoAnswer {
   path: string;
   gto?: MdaGtoSide;
   diff?: MdaGtoDiff;
+  /** Why the template has no node (also when a manual node is shown instead). */
   miss?: MdaGtoMiss;
+  /** The template has a node for the spot (hidden when `gto` is a manual node). */
+  template_node: boolean;
 }
 
 export interface MdaGtoCoverage {
   template_id: string;
   template_name: string;
-  /** Spots of the set that have a node of the template. */
+  /** Spots of the set that have a GTO node: of the template or entered by hand. */
   paths: string[];
+  /** Of `paths`, the spots whose node is entered by hand. */
+  manual_paths: string[];
+}
+
+/** A GTO node entered by hand (bound to spots by `mkey` and the sizes of its line). */
+export interface MdaManualMeta {
+  id: string;
+  mkey: string;
+  line_key: string;
+  hero: string;
+  /** Where it was entered: the set's name and id, the spot's path. */
+  origin_set: string;
+  origin_set_id: string;
+  origin_path: string;
+  /** Where the ranges come from. */
+  note: string;
+  created_at: number;
+  updated_at: number;
+}
+
+/** The texts a manual node was made from (`pass` is Call or Check). */
+export interface MdaManualTexts {
+  fold: string;
+  pass: string;
+  raise: string;
+  allin: string;
+  range: string;
+}
+
+export interface MdaManualAction {
+  kind: MdaKind;
+  size?: number;
+}
+
+export interface MdaManualNode extends MdaManualMeta {
+  key: string;
+  line: MdaStep[];
+  /** Fold last. */
+  actions: MdaManualAction[];
+  /** Hand -> absolute weight of each action. */
+  hands: Record<string, number[]>;
+  texts: MdaManualTexts;
+  all_reach: boolean;
+}
+
+export interface MdaManualBroken {
+  id: string;
+  message: string;
+  origin_path?: string;
+  origin_set?: string;
+}
+
+export interface MdaManualList {
+  nodes: MdaManualMeta[];
+  broken: MdaManualBroken[];
+}
+
+export interface MdaManualSave {
+  id?: string;
+  set: string;
+  path: string;
+  note: string;
+  actions: MdaManualAction[];
+  hands: Record<string, number[]>;
+  texts: MdaManualTexts;
+  all_reach: boolean;
 }
 
 function authHeaders(): Record<string, string> {
@@ -215,4 +286,8 @@ export const mdaApi = {
     req<MdaGtoAnswer>(
       `/api/mda/gto/spot?set=${encodeURIComponent(set)}&template=${encodeURIComponent(template)}&path=${encodeURIComponent(path)}`
     ),
+  manualList: () => req<MdaManualList>('/api/mda/manual'),
+  manualGet: (id: string) => req<MdaManualNode>(`/api/mda/manual/${encodeURIComponent(id)}`),
+  manualSave: (body: MdaManualSave) => req<MdaManualMeta>('/api/mda/manual', { method: 'POST', body: JSON.stringify(body) }),
+  manualDelete: (id: string) => req<MdaManualList>(`/api/mda/manual/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 };

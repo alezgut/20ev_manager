@@ -37,6 +37,13 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex, OnceLock};
 
 pub const SETTING_INDEX: &str = "mda_sets_v1";
+/// Version of a stored set record (`mda_set_{id}`, see [`encode_set`]). The first build wrote the
+/// meta flattened next to the spots, and its `spots` count clashed with the spot list: those
+/// records cannot be read back and have no `format`.
+pub const SET_FORMAT: u32 = 2;
+/// Error code of a set the index lists but whose record cannot be read: the tab offers to import
+/// its file again or to delete it.
+pub const UNREADABLE_CODE: &str = "MDA_SET_UNREADABLE";
 const POS: [&str; 6] = ["LJ", "HJ", "CO", "BU", "SB", "BB"];
 /// A size above the bet to call by more than this factor is a raise, otherwise a call: the site's
 /// sizes are buckets (`vs BB 13 + HJ 9`: HJ calls the 13 bb squeeze).
@@ -72,7 +79,7 @@ pub struct MdaStep {
     pub hero: bool,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MdaAction {
     /// The site's label: `Check`, `Call`, `Raise 10`, `All-in`, `Fold`.
     pub label: String,
@@ -127,7 +134,7 @@ pub struct MdaHand {
     pub n: Option<[u64; 6]>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct MdaSpot {
     /// The site's range id (`r_...`).
     #[serde(default)]
@@ -166,7 +173,7 @@ pub struct MdaIssue {
     pub reason: String,
 }
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct MdaSetMeta {
     pub id: String,
     /// `Reg`, `Fish 35-50`, `Fish 50+`.
@@ -186,12 +193,11 @@ pub struct MdaSetMeta {
     pub unrecognized: usize,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// A parsed set. It is stored with [`encode_set`] / [`decode_set`], never serialized directly.
+#[derive(Debug, Clone, PartialEq)]
 pub struct MdaSet {
-    #[serde(flatten)]
     pub meta: MdaSetMeta,
     pub spots: Vec<MdaSpot>,
-    #[serde(default)]
     pub issues: Vec<MdaIssue>,
 }
 
@@ -1013,14 +1019,81 @@ fn set_cache() -> &'static Mutex<HashMap<String, Arc<MdaSet>>> {
     C.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+#[derive(Serialize)]
+struct StoredSetOut<'a> {
+    format: u32,
+    meta: &'a MdaSetMeta,
+    spots: &'a [MdaSpot],
+    issues: &'a [MdaIssue],
+}
+
+#[derive(Deserialize)]
+struct StoredSetIn {
+    format: u32,
+    meta: MdaSetMeta,
+    spots: Vec<MdaSpot>,
+    #[serde(default)]
+    issues: Vec<MdaIssue>,
+}
+
+/// The config record of a set: `{"format": 2, "meta": {..}, "spots": [..], "issues": [..]}`.
+pub fn encode_set(s: &MdaSet) -> Result<String, String> {
+    serde_json::to_string(&StoredSetOut { format: SET_FORMAT, meta: &s.meta, spots: &s.spots, issues: &s.issues })
+        .map_err(|e| e.to_string())
+}
+
+/// Reads a record written by [`encode_set`]; the error says why it cannot be read.
+pub fn decode_set(raw: &str) -> Result<MdaSet, String> {
+    #[derive(Deserialize)]
+    struct Head {
+        #[serde(default)]
+        format: Option<u32>,
+    }
+    match serde_json::from_str::<StoredSetIn>(raw) {
+        Ok(s) if s.format == SET_FORMAT => Ok(MdaSet { meta: s.meta, spots: s.spots, issues: s.issues }),
+        Ok(s) => Err(format!("запись в формате {}, а эта версия читает формат {SET_FORMAT}", s.format)),
+        Err(e) => Err(match serde_json::from_str::<Head>(raw) {
+            Ok(Head { format: None }) => "набор сохранён первой сборкой вкладки, которая записывала наборы в нечитаемом виде".into(),
+            Ok(Head { format: Some(f) }) if f != SET_FORMAT => {
+                format!("запись в формате {f}, а эта версия читает формат {SET_FORMAT}")
+            }
+            _ => format!("запись повреждена ({e})"),
+        }),
+    }
+}
+
+fn unreadable(state: &AppState, id: &str, why: &str) -> ApiError {
+    let name = load_index(state).sets.into_iter().find(|m| m.id == id).map(|m| m.name);
+    let name = name.map(|n| format!("«{n}» ")).unwrap_or_default();
+    ApiError::with_status(
+        axum::http::StatusCode::UNPROCESSABLE_ENTITY,
+        UNREADABLE_CODE,
+        format!("Набор MDA {name}не читается: {why}. Импортируйте его файл заново или удалите набор."),
+    )
+}
+
 fn load_index(state: &AppState) -> MdaIndex {
-    state
-        .global_config
-        .lock()
-        .ok()
-        .and_then(|cfg| cfg.get_setting(SETTING_INDEX).ok().flatten())
-        .and_then(|raw| serde_json::from_str(&raw).ok())
-        .unwrap_or_default()
+    let raw = state.global_config.lock().ok().and_then(|cfg| cfg.get_setting(SETTING_INDEX).ok().flatten());
+    let Some(raw) = raw else { return MdaIndex::default() };
+    match serde_json::from_str(&raw) {
+        Ok(idx) => idx,
+        Err(e) => {
+            // Never lose the sets to a broken index: they are listed again from their records.
+            tracing::warn!("MDA index {SETTING_INDEX} unreadable ({e}), rebuilt from the set records");
+            rebuild_index(state)
+        }
+    }
+}
+
+/// The index from the set records themselves (only those that can be read).
+fn rebuild_index(state: &AppState) -> MdaIndex {
+    let all = state.global_config.lock().ok().and_then(|cfg| cfg.list_settings().ok()).unwrap_or_default();
+    let sets = all
+        .iter()
+        .filter(|(k, _)| k.starts_with("mda_set_"))
+        .filter_map(|(_, v)| decode_set(v).ok().map(|s| s.meta))
+        .collect();
+    MdaIndex { sets }
 }
 
 fn save_index(state: &AppState, idx: &MdaIndex) -> ApiResult<()> {
@@ -1033,7 +1106,8 @@ fn save_index(state: &AppState, idx: &MdaIndex) -> ApiResult<()> {
     Ok(())
 }
 
-/// An MDA set by id (the parsed copy is kept in memory).
+/// An MDA set by id (the parsed copy is kept in memory). A set the index lists but whose record is
+/// missing or cannot be read is an [`UNREADABLE_CODE`] error (422), an unknown id is 404.
 pub fn load_set(state: &AppState, id: &str) -> ApiResult<Arc<MdaSet>> {
     if let Some(s) = set_cache().lock().ok().and_then(|c| c.get(id).cloned()) {
         return Ok(s);
@@ -1042,9 +1116,14 @@ pub fn load_set(state: &AppState, id: &str) -> ApiResult<Arc<MdaSet>> {
         .global_config
         .lock()
         .map_err(|_| ApiError::internal("config lock poisoned"))?
-        .get_setting(&set_setting(id))?
-        .ok_or_else(|| ApiError::not_found(format!("MDA set {id} not found")))?;
-    let s: MdaSet = serde_json::from_str(&raw).map_err(|e| ApiError::internal(format!("MDA set json: {e}")))?;
+        .get_setting(&set_setting(id))?;
+    let Some(raw) = raw else {
+        if load_index(state).sets.iter().any(|m| m.id == id) {
+            return Err(unreadable(state, id, "его записи нет в конфиге"));
+        }
+        return Err(ApiError::not_found(format!("MDA set {id} not found")));
+    };
+    let s = decode_set(&raw).map_err(|why| unreadable(state, id, &why))?;
     let s = Arc::new(s);
     if let Ok(mut c) = set_cache().lock() {
         c.insert(id.to_string(), s.clone());
@@ -1118,7 +1197,7 @@ pub async fn import_set(
             .decode(req.data_b64.trim())
             .map_err(|e| ApiError::bad_request(format!("base64: {e}")))?;
         let s = parse_mda(&bytes, &req.file_name).map_err(ApiError::bad_request)?;
-        let raw = serde_json::to_string(&s).map_err(|e| ApiError::internal(e.to_string()))?;
+        let raw = encode_set(&s).map_err(ApiError::internal)?;
         Ok((s, raw))
     })
     .await
@@ -1543,6 +1622,111 @@ mod tests {
     }
 
     #[test]
+    fn stored_set_reads_back() {
+        let set = parse_mda(&fixture("reg", 8.0), "reg.json").unwrap();
+        let raw = encode_set(&set).unwrap();
+        let v: Value = serde_json::from_str(&raw).unwrap();
+        assert_eq!(v["format"], json!(SET_FORMAT));
+        assert_eq!(v["meta"]["spots"], json!(set.spots.len()));
+        assert_eq!(v["spots"].as_array().map(|a| a.len()), Some(set.spots.len()));
+        let back = decode_set(&raw).unwrap();
+        assert_eq!(back.meta, set.meta);
+        assert_eq!(back.spots, set.spots);
+        assert_eq!(back.issues, set.issues);
+        assert!(!back.issues.is_empty());
+
+        // The first build's record: the meta flattened next to the spots, two `spots` keys.
+        let meta = serde_json::to_string(&set.meta).unwrap();
+        let old = format!("{},\"spots\":[],\"issues\":[]}}", meta.trim_end_matches('}'));
+        assert!(decode_set(&old).unwrap_err().contains("первой сборкой"), "{}", decode_set(&old).unwrap_err());
+        assert!(decode_set("{\"format\":7}").unwrap_err().contains("формате 7"));
+        assert!(decode_set("{\"format\":2,\"meta\":1}").unwrap_err().contains("повреждена"));
+        assert!(decode_set("not json").unwrap_err().contains("повреждена"));
+    }
+
+    #[tokio::test]
+    async fn imported_sets_survive_a_restart() {
+        use crate::state::ServerConfig;
+        use base64::Engine as _;
+
+        let dir = std::env::temp_dir().join(format!("pd_mda_store_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("config.sqlite");
+        let open = || {
+            let cfg = ServerConfig { host: "127.0.0.1".into(), port: 0, initial_db: None, ui_dist_dir: None, ..Default::default() };
+            AppState::new_with_config_path(cfg, cfg_path.clone()).unwrap()
+        };
+        let forget = |id: &str| {
+            set_cache().lock().unwrap().remove(id);
+        };
+        let bytes = fixture("reg", 8.0);
+        let expected = parse_mda(&bytes, "reg.json").unwrap();
+        let id = expected.meta.id.clone();
+
+        let state = open();
+        let req = ImportRequest {
+            file_name: "reg.json".into(),
+            data_b64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+        };
+        let resp = import_set(State(state.clone()), Json(req)).await.unwrap().0;
+        assert_eq!(resp.sets.len(), 1);
+        assert_eq!(resp.sets[0].spots, expected.spots.len());
+        drop(state);
+
+        // A restart: a new state on the same config, nothing in memory.
+        forget(&id);
+        let state = open();
+        assert_eq!(list_set_metas(&state).len(), 1);
+        let back = load_set(&state, &id).unwrap();
+        assert_eq!(back.meta.id, expected.meta.id);
+        assert_eq!(back.meta.spots, expected.meta.spots);
+        assert_eq!(back.spots, expected.spots);
+        assert_eq!(back.issues, expected.issues);
+        forget(&id);
+        let tree = get_tree(State(state.clone()), AxPath(id.clone())).await.unwrap().0;
+        assert_eq!(tree["spots"].as_array().unwrap().len(), expected.spots.len());
+        let spot = get_spot(State(state.clone()), AxPath(id.clone()), Query(SpotQuery { path: "LJ / Open".into() }))
+            .await
+            .unwrap()
+            .0;
+        assert_eq!(&spot, expected.spots.iter().find(|s| s.path == "LJ / Open").unwrap());
+
+        // A broken record: a clear error naming the set, not an empty screen.
+        let broken = |raw: &str| {
+            state.global_config.lock().unwrap().set_setting(&set_setting(&id), raw).unwrap();
+            forget(&id);
+            load_set(&state, &id).unwrap_err()
+        };
+        let e = broken("{\"id\":\"x\",\"spots\":658,\"spots\":[]}");
+        assert_eq!((e.status.as_u16(), e.code), (422, UNREADABLE_CODE));
+        assert!(e.message.contains("«Reg»") && e.message.contains("первой сборкой"), "{}", e.message);
+        assert_eq!(broken("{oops").code, UNREADABLE_CODE);
+        state.global_config.lock().unwrap().delete_setting(&set_setting(&id)).unwrap();
+        forget(&id);
+        assert_eq!(load_set(&state, &id).unwrap_err().code, UNREADABLE_CODE);
+        assert_eq!(load_set(&state, "nope").unwrap_err().status.as_u16(), 404);
+        // ... and it can be deleted.
+        let left = delete_set(State(state.clone()), AxPath(id.clone())).await.unwrap().0;
+        assert!(left.sets.is_empty());
+
+        // A broken index is rebuilt from the set records.
+        let req = ImportRequest {
+            file_name: "reg.json".into(),
+            data_b64: base64::engine::general_purpose::STANDARD.encode(&bytes),
+        };
+        let _ = import_set(State(state.clone()), Json(req)).await.unwrap();
+        state.global_config.lock().unwrap().set_setting(SETTING_INDEX, "{broken").unwrap();
+        let metas = list_set_metas(&state);
+        assert_eq!(metas.len(), 1);
+        assert_eq!((&metas[0].id, &metas[0].name, metas[0].spots), (&expected.meta.id, &expected.meta.name, expected.meta.spots));
+
+        forget(&id);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn player_type_names() {
         assert_eq!(player_type_name("reg"), "Reg");
         assert_eq!(player_type_name("fish35-50"), "Fish 35-50");
@@ -1584,7 +1768,10 @@ mod tests {
                 *keys.entry(&p.mkey).or_default() += 1;
             }
             println!("   distinct mkeys {}, spots sharing an mkey {}", keys.len(), keys.values().filter(|n| **n > 1).map(|n| *n).sum::<usize>());
-            println!("   json size {} MB", serde_json::to_string(&s).unwrap().len() as f64 / 1e6);
+            // The stored record reads back as it was.
+            let raw = encode_set(&s).unwrap();
+            assert_eq!(decode_set(&raw).unwrap(), s, "{}: stored record differs", s.meta.name);
+            println!("   stored record {} MB, reads back equal", raw.len() as f64 / 1e6);
             sets.push(s);
         }
         for a in &sets {

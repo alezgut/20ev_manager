@@ -24,6 +24,8 @@ const PREF_FORMAT = 'mda_copy_format';
 
 type Tr = (ru: string, en: string) => string;
 
+const errText = (e: unknown) => (e instanceof Error ? e.message : String(e));
+
 /** Colours of the app's action palette (the GTO tab's). */
 const KIND_COLOR: Record<MdaKind, string> = {
   F: 'var(--a-fold)',
@@ -94,7 +96,10 @@ function spotTitle(line: MdaStep[], tr: Tr): string {
   const last = [...line].reverse().find((s) => !s.hero && s.act !== 'F');
   if (raises.length === 0) {
     const limps = line.filter((s) => !s.hero && s.act === 'C').length;
-    if (limps === 0) return tr('Опен — все сфолдили до героя', 'Open: folded to the hero');
+    if (limps === 0) {
+      // LJ acts first at a 6-max table: nobody folded before it.
+      return line.length === 0 ? tr('Опен — первое слово', 'Open: first to act') : tr('Опен — все сфолдили до героя', 'Open: folded to the hero');
+    }
     return limps === 1 ? tr('Против лимпа', 'Vs a limp') : tr(`Против ${limps} лимпов`, `Vs ${limps} limps`);
   }
   if (last?.act === 'A') return tr('Против олл-ина', 'Vs an all-in');
@@ -118,21 +123,22 @@ function stepText(s: MdaStep, tr: Tr): string {
   return `${s.pos} ${tr('фолд', 'fold')}`;
 }
 
-/** The line as chips: who opened, who 3-bet, sizes in bb; the hero accented. */
+/** The line as chips: who opened, who 3-bet, sizes in bb; the hero accented. The hero who acts
+ *  first (LJ) has no line: only the hero is shown. */
 function LineChain({ line, hero }: { line: MdaStep[]; hero: string }) {
   const { tr } = useI18n();
   const acts = line.filter((s) => s.act !== 'F');
   const folds = line.filter((s) => s.act === 'F').map((s) => s.pos);
   return (
     <span className="mda-chain" title={folds.length ? `${tr('Сфолдили', 'Folded')}: ${folds.join(', ')}` : undefined}>
-      {acts.length === 0 ? <span className="mda-chip dim">{tr('все фолд', 'all fold')}</span> : null}
+      {line.length > 0 && acts.length === 0 ? <span className="mda-chip dim">{tr('все фолд', 'all fold')}</span> : null}
       {acts.map((s, i) => (
         <React.Fragment key={i}>
           {i > 0 ? <span className="mda-arrow">→</span> : null}
           <span className={`mda-chip${s.hero ? ' is-hero' : ''}${s.act === 'A' ? ' is-allin' : ''}`}>{stepText(s, tr)}</span>
         </React.Fragment>
       ))}
-      <span className="mda-arrow">→</span>
+      {line.length > 0 ? <span className="mda-arrow">→</span> : null}
       <span className="mda-chip is-hero is-now">{hero} ?</span>
     </span>
   );
@@ -181,6 +187,7 @@ function SpotTree({
   tree,
   selected,
   expanded,
+  revealKey,
   query,
   onSelect,
   onToggle,
@@ -189,6 +196,8 @@ function SpotTree({
   tree: { roots: TNode[]; byPath: Map<string, TNode> };
   selected: string | null;
   expanded: Set<string>;
+  /** Changes when the parent opened the selected spot's branch: the list scrolls to it. */
+  revealKey: number;
   query: string;
   onSelect: (path: string) => void;
   onToggle: (path: string, open?: boolean) => void;
@@ -210,11 +219,13 @@ function SpotTree({
     return out;
   }, [tree, expanded, q]);
 
+  // To the selected spot when it changes or its branch was opened for it; not when another branch
+  // is opened or closed by hand (the list would jump away from it).
   useEffect(() => {
     if (!selected) return;
     const el = listRef.current?.querySelector<HTMLElement>(`[data-path="${CSS.escape(selected)}"]`);
     el?.scrollIntoView({ block: 'nearest' });
-  }, [selected, visible]);
+  }, [selected, revealKey]);
 
   const onKey = (e: React.KeyboardEvent) => {
     if (!['ArrowUp', 'ArrowDown', 'ArrowLeft', 'ArrowRight', 'Home', 'End', 'Enter'].includes(e.key)) return;
@@ -791,9 +802,15 @@ export function MdaView({ visible }: { visible: boolean }) {
   const [selected, setSelected] = useState<string | null>(() => getUiPref<string | null>(PREF_SELECTED, null));
   const [spotPath, setSpotPath] = useState<string | null>(null);
   const [expanded, setExpanded] = useState<Set<string>>(() => new Set(getUiPref<string[]>(PREF_EXPANDED, [])));
+  const [revealKey, setRevealKey] = useState(0);
+  /** The set whose tree has had the selected spot's branch opened (once per set shown). */
+  const revealedFor = useRef('');
   const [query, setQuery] = useState('');
   const [spots, setSpots] = useState<Record<string, MdaSpot>>({});
-  const [compareMatch, setCompareMatch] = useState<{ key: string; path: string | null; exact: boolean } | null>(null);
+  const [compareMatch, setCompareMatch] = useState<{ key: string; path: string | null; exact: boolean; error?: string } | null>(null);
+  /** Sets whose tree could not be read (a broken record): the message, shown instead of the tree. */
+  const [treeErrors, setTreeErrors] = useState<Record<string, string>>({});
+  const [confirmDelete, setConfirmDelete] = useState(false);
   const [switchNote, setSwitchNote] = useState<string | null>(null);
   const [hover, setHover] = useState<string | null>(null);
   const [pinned, setPinned] = useState<string | null>(null);
@@ -857,26 +874,45 @@ export function MdaView({ visible }: { visible: boolean }) {
     // One request per set: a failed one is not repeated in a loop (choosing the set again retries).
     if (!activeId || trees[activeId] || treeLoading.current.has(activeId)) return;
     treeLoading.current.add(activeId);
-    void loadTree(activeId).catch((e) => setError(e instanceof Error ? e.message : String(e)));
+    void loadTree(activeId).catch((e) => setTreeErrors((m) => ({ ...m, [activeId]: errText(e) })));
   }, [activeId, trees, loadTree]);
+
+  const forgetTreeError = (id: string) => {
+    treeLoading.current.delete(id);
+    setTreeErrors((m) => {
+      if (!(id in m)) return m;
+      const n = { ...m };
+      delete n[id];
+      return n;
+    });
+  };
 
   const tree = activeId ? trees[activeId] : undefined;
   const built = useMemo(() => buildTree(tree?.spots ?? []), [tree]);
 
-  // A selection the set does not have (first visit, another set): the first spot.
+  /** Opens the branch of `path` and scrolls the tree to it. */
+  const reveal = useCallback((id: string, path: string) => {
+    revealedFor.current = id;
+    setExpanded((e) => (ancestors(path).every((a) => e.has(a)) ? e : new Set([...e, ...ancestors(path)])));
+    setRevealKey((k) => k + 1);
+  }, []);
+
+  // A selection the set does not have (first visit, another set): the first spot. The selected
+  // spot's branch is opened once the set's tree is there (the remembered branches may be others).
   useEffect(() => {
     if (!tree) return;
     const node = selected ? built.byPath.get(selected) : undefined;
     if (node) {
       if (node.spot) setSpotPath(node.path);
       else if (!spotPath || !built.byPath.get(spotPath)?.spot) setSpotPath(null);
+      if (revealedFor.current !== activeId) reveal(activeId, node.path);
       return;
     }
     const first = tree.spots[0]?.path ?? null;
     setSelected(first);
     setSpotPath(first);
-    if (first) setExpanded((e) => new Set([...e, ...ancestors(first)]));
-  }, [tree, built, selected, spotPath]);
+    if (first) reveal(activeId, first);
+  }, [tree, built, selected, spotPath, activeId, reveal]);
 
   useEffect(() => {
     if (selected) setUiPref(PREF_SELECTED, selected);
@@ -922,7 +958,9 @@ export function MdaView({ visible }: { visible: boolean }) {
         setCompareMatch({ key: cmpKey, path: m?.path ?? null, exact: !!m?.exact });
         if (m?.path) void fetchSpot(compareSet.id, m.path);
       })
-      .catch((e) => setError(e instanceof Error ? e.message : String(e)));
+      .catch((e) => {
+        if (!gone) setCompareMatch({ key: cmpKey, path: null, exact: false, error: errText(e) });
+      });
     return () => {
       gone = true;
     };
@@ -950,39 +988,45 @@ export function MdaView({ visible }: { visible: boolean }) {
     if (id === activeId) return;
     setSwitchNote(null);
     const target = sets?.find((s) => s.id === id);
+    let path: string | null = null;
+    let exact = true;
+    let failed = false;
     try {
-      let path: string | null = null;
-      let exact = true;
       if (activeId && spotPath) {
         const m = await mdaApi.match(activeId, id, spotPath);
         path = m?.path ?? null;
         exact = !!m?.exact;
       }
       await loadTree(id);
-      setSetId(id);
-      setUiPref(PREF_SET, id);
-      if (compareId === id) {
-        setCompareId(activeId);
-        setUiPref(PREF_COMPARE, activeId);
-      }
-      if (path) {
-        setSelected(path);
-        setSpotPath(path);
-        setExpanded((e) => new Set([...e, ...ancestors(path!)]));
-        if (!exact && target) {
-          setSwitchNote(
-            tr(
-              `В наборе ${target.name} нет такого спота — показан ближайший: ${path}`,
-              `${target.name} has no such spot: the nearest one is shown, ${path}`
-            )
-          );
-        }
-      } else if (spotPath && target) {
-        setSelected(null);
-        setSwitchNote(tr(`В наборе ${target.name} нет спотов этой позиции`, `${target.name} has no spots of this position`));
-      }
     } catch (e) {
-      setError(e instanceof Error ? e.message : String(e));
+      // The set is switched to all the same: it shows why it cannot be read and what to do.
+      treeLoading.current.add(id);
+      setTreeErrors((m) => ({ ...m, [id]: errText(e) }));
+      failed = true;
+    }
+    setConfirmDelete(false);
+    setSetId(id);
+    setUiPref(PREF_SET, id);
+    if (compareId === id) {
+      setCompareId(activeId);
+      setUiPref(PREF_COMPARE, activeId);
+    }
+    if (failed) return;
+    if (path) {
+      setSelected(path);
+      setSpotPath(path);
+      reveal(id, path);
+      if (!exact && target) {
+        setSwitchNote(
+          tr(
+            `В наборе ${target.name} нет такого спота — показан ближайший: ${path}`,
+            `${target.name} has no such spot: the nearest one is shown, ${path}`
+          )
+        );
+      }
+    } else if (spotPath && target) {
+      setSelected(null);
+      setSwitchNote(tr(`В наборе ${target.name} нет спотов этой позиции`, `${target.name} has no spots of this position`));
     }
   };
 
@@ -1009,7 +1053,7 @@ export function MdaView({ visible }: { visible: boolean }) {
           results.push({ file: f.name, name: r.imported.name, spots: r.imported.spots, replaced: r.imported.replaced, issues: r.imported.issues });
           // A replaced set: its tree and spots are read again.
           const id = r.imported.id;
-          treeLoading.current.delete(id);
+          forgetTreeError(id);
           setTrees((m) => {
             const n = { ...m };
             delete n[id];
@@ -1035,7 +1079,8 @@ export function MdaView({ visible }: { visible: boolean }) {
     try {
       const r = await mdaApi.deleteSet(id);
       setSets(r.sets);
-      treeLoading.current.delete(id);
+      forgetTreeError(id);
+      setConfirmDelete(false);
       setTrees((m) => {
         const n = { ...m };
         delete n[id];
@@ -1082,6 +1127,7 @@ export function MdaView({ visible }: { visible: boolean }) {
   const cmpSpot =
     compareSet && compareMatch?.key === cmpKey && compareMatch?.path ? spots[spotKey(compareSet.id, compareMatch.path)] : undefined;
   const pool = activeSet ? [activeSet.limit, activeSet.table_size, activeSet.ante].filter(Boolean).join(' · ') : '';
+  const treeError = activeId ? treeErrors[activeId] : undefined;
 
   return (
     <div className="mda-view">
@@ -1137,12 +1183,41 @@ export function MdaView({ visible }: { visible: boolean }) {
       ) : null}
       {notice ? <div className="mda-notice">{notice}</div> : null}
 
+      {treeError ? (
+        <div className="pd-panel mda-broken" role="alert">
+          <b>{tr(`Набор ${activeSet?.name ?? ''} не открывается`, `The ${activeSet?.name ?? ''} set cannot be opened`)}</b>
+          <p>{treeError}</p>
+          <div className="mda-broken-actions">
+            <button type="button" className="pd-btn gold" disabled={!!importing} onClick={() => fileRef.current?.click()}>
+              <Upload size={14} /> {tr('Импортировать файл заново', 'Import its file again')}
+            </button>
+            <button
+              type="button"
+              className={`pd-btn${confirmDelete ? ' danger' : ''}`}
+              onClick={() => (confirmDelete ? void onDelete(activeId) : setConfirmDelete(true))}
+            >
+              <Trash2 size={14} /> {confirmDelete ? tr('Точно удалить?', 'Delete it?') : tr('Удалить набор', 'Delete the set')}
+            </button>
+            <button
+              type="button"
+              className="pd-btn ghost"
+              onClick={() => {
+                setConfirmDelete(false);
+                forgetTreeError(activeId);
+              }}
+            >
+              {tr('Повторить', 'Retry')}
+            </button>
+          </div>
+        </div>
+      ) : (
       <div className={`mda-main${cmpSpot || compareSet ? ' is-compare' : ''}`}>
         {tree ? (
           <SpotTree
             tree={built}
             selected={selected}
             expanded={expanded}
+            revealKey={revealKey}
             query={query}
             onSelect={onSelect}
             onToggle={onToggle}
@@ -1188,9 +1263,11 @@ export function MdaView({ visible }: { visible: boolean }) {
                   />
                 ) : (
                   <div className="mda-spot faint mda-cmp-empty">
-                    {compareMatch?.key === cmpKey && !compareMatch.path
-                      ? tr(`В наборе ${compareSet.name} нет спотов этой позиции`, `${compareSet.name} has no spots of this position`)
-                      : tr('Загрузка…', 'Loading…')}
+                    {compareMatch?.key === cmpKey && compareMatch.error
+                      ? compareMatch.error
+                      : compareMatch?.key === cmpKey && !compareMatch.path
+                        ? tr(`В наборе ${compareSet.name} нет спотов этой позиции`, `${compareSet.name} has no spots of this position`)
+                        : tr('Загрузка…', 'Loading…')}
                   </div>
                 )
               ) : null}
@@ -1204,6 +1281,7 @@ export function MdaView({ visible }: { visible: boolean }) {
           )}
         </div>
       </div>
+      )}
     </div>
   );
 }

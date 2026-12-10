@@ -132,3 +132,45 @@
   .mda-main { grid-template-columns: 230px minmax(0, 1fr); }
   .mda-spots { flex-direction: column; }
 }
+
+/* Compare with GTO: the GTO side, the summary, the difference map */
+.mda-view { --mda-more: #e0823d; --mda-less: #4c8fd8; }
+:root[data-theme="light"] .mda-view { --mda-more: #d0681f; --mda-less: #2f74c4; }
+.mda-gto-toggle.is-off { opacity: 0.5; }
+.mda-gto-select { max-width: 260px; font-size: 12px; }
+.mda-gto-badge { font-size: 11px; font-weight: 760; color: var(--accent); border-color: var(--accent); background: var(--accent-soft); }
+.mda-gto-tname { font-weight: 650; color: var(--text); }
+.mda-gto-dot { flex: none; width: 6px; height: 6px; border-radius: 99px; background: var(--accent); opacity: 0.8; margin: 0 6px 0 4px; }
+.mda-gto-only { gap: 0; white-space: nowrap; }
+.mda-gto-only .mda-gto-dot { margin: 0 5px 0 0; }
+.mda-gto-only[aria-pressed="true"] { color: var(--accent); border-color: var(--accent); background: var(--accent-soft); }
+.mda-row.is-nogto .mda-row-name { color: var(--faint); }
+
+.mda-gto-miss { padding: 24px 8px; gap: 8px; max-width: 520px; }
+.mda-gto-miss p { margin: 0; font-size: 12.5px; line-height: 1.5; color: var(--dim); }
+.mda-gto-go { align-self: flex-start; gap: 5px; max-width: 100%; }
+.mda-gto-go-path { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; font-size: 11px; }
+
+.mda-diffbar { padding: 8px 12px; display: flex; flex-direction: column; gap: 6px; margin-bottom: 10px; }
+.mda-diffbar-head { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 12px; }
+.mda-diffbar-head b { font-size: 13px; color: var(--text-strong); }
+.mda-diffbar-mode { margin-left: auto; display: inline-flex; align-items: center; gap: 6px; }
+.mda-diffbar-mode .pd-seg button { font-size: 11.5px; }
+.mda-diffbar-rows { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 4px 18px; }
+.mda-diffrow { display: grid; grid-template-columns: auto 1fr auto; grid-template-areas: "name vals pp" "cap cap cap"; align-items: baseline; gap: 0 8px; font-size: 12.5px; padding: 2px 0; }
+.mda-diffrow-name { grid-area: name; font-weight: 700; white-space: nowrap; }
+.mda-diffrow-vals { grid-area: vals; color: var(--dim); white-space: nowrap; }
+.mda-diffrow-vals b { color: var(--text); }
+.mda-diffrow-pp { grid-area: pp; font-weight: 760; white-space: nowrap; }
+.mda-diffrow-cap { grid-area: cap; font-size: 11.5px; }
+.mda-pp-more { color: var(--mda-more); }
+.mda-pp-less { color: var(--mda-less); }
+.mda-diffbar-legend { font-size: 11px; display: flex; align-items: center; flex-wrap: wrap; gap: 0 2px; }
+
+.mda-diff-fill { border-top: none; }
+.mda-view .m-cell.mda-nocmp .m-cell-lbl { opacity: 0.55; }
+.mda-diff-quiet { color: var(--faint); }
+
+.mda-ev-neg { color: var(--dim); }
+.mda-hand-diff { margin-top: 6px; display: flex; flex-direction: column; gap: 2px; font-size: 12px; }
+.mda-hand-pp { font-weight: 700; }

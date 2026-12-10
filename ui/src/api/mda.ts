@@ -107,6 +107,71 @@ export interface MdaMatch {
   exact: boolean;
 }
 
+/** A hand of a GTO node, in the order of `MdaGtoSide.actions` (fold last). */
+export interface MdaGtoHand {
+  w: number;
+  f: number[];
+  /** EV of each action, bb (fold 0). */
+  ev: number[];
+}
+
+/** A solver template node in the shape of an MDA spot (a raise to the stack is `All-in`). */
+export interface MdaGtoSide {
+  /** The pack's folder and node name. */
+  path: string;
+  hero: string;
+  key: string;
+  /** The pack's line with sizes. */
+  line_key: string;
+  line: MdaStep[];
+  actions: MdaAction[];
+  reach: number;
+  hands: Record<string, MdaGtoHand>;
+}
+
+/** Why a spot has no node: `no_node` (no such line), `allin` (a step is an all-in on one side and a
+ *  raise on the other), `taken` (the node is `other_path`'s, with nearer sizes). */
+export interface MdaGtoMiss {
+  code: 'no_node' | 'allin' | 'taken';
+  pos?: string;
+  field_bb?: number;
+  gto_bb?: number;
+  field_allin?: boolean;
+  other_path?: string;
+}
+
+export interface MdaGtoDiffRow {
+  /** `F` fold, `C` call (check too), `R` raise (all-in too). */
+  kind: 'F' | 'C' | 'R';
+  /** % of the combos reaching the spot. */
+  field: number;
+  gto: number;
+  /** `field - gto`, p.p. */
+  diff: number;
+}
+
+export interface MdaGtoDiff {
+  field_reach: number;
+  gto_reach: number;
+  rows: MdaGtoDiffRow[];
+}
+
+export interface MdaGtoAnswer {
+  template_id: string;
+  template_name: string;
+  path: string;
+  gto?: MdaGtoSide;
+  diff?: MdaGtoDiff;
+  miss?: MdaGtoMiss;
+}
+
+export interface MdaGtoCoverage {
+  template_id: string;
+  template_name: string;
+  /** Spots of the set that have a node of the template. */
+  paths: string[];
+}
+
 function authHeaders(): Record<string, string> {
   const tok = (window as unknown as { __H2N5_API_TOKEN__?: unknown }).__H2N5_API_TOKEN__;
   return typeof tok === 'string' && tok.length > 0 ? { 'X-H2N5-Token': tok } : {};
@@ -143,5 +208,11 @@ export const mdaApi = {
   match: (from: string, to: string, path: string) =>
     req<MdaMatch | null>(
       `/api/mda/match?from=${encodeURIComponent(from)}&to=${encodeURIComponent(to)}&path=${encodeURIComponent(path)}`
+    ),
+  gtoCoverage: (set: string, template: string) =>
+    req<MdaGtoCoverage>(`/api/mda/gto/coverage?set=${encodeURIComponent(set)}&template=${encodeURIComponent(template)}`),
+  gtoSpot: (set: string, template: string, path: string) =>
+    req<MdaGtoAnswer>(
+      `/api/mda/gto/spot?set=${encodeURIComponent(set)}&template=${encodeURIComponent(template)}&path=${encodeURIComponent(path)}`
     ),
 };

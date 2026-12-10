@@ -26,7 +26,7 @@
 //! template node for the GTO report.
 
 use crate::error::{ApiError, ApiResult};
-use crate::gto_preflop::{combos, hand_label, seahash, GtoHand, GtoNode};
+use crate::gto_preflop::{combos, hand_label, load_template, seahash, GtoHand, GtoNode, GtoTemplate, KIND_CHART};
 use crate::state::AppState;
 use axum::extract::{Path as AxPath, Query, State};
 use axum::routing::get;
@@ -1011,6 +1011,331 @@ pub fn match_spot(src: &MdaSet, path: &str, dst: &MdaSet) -> Option<MdaMatch> {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Comparing with a GTO template
+// ---------------------------------------------------------------------------------------------
+
+/// A raise to at least this share of the template's stack is an all-in (the 100 bb packs write a
+/// shove as `R100`, and their largest non-all-in raise is under 30 bb).
+pub const GTO_ALLIN_SHARE: f64 = 0.9;
+/// The stack of a template is its largest raise; below this a template has no all-ins at all.
+const GTO_MIN_STACK_BB: f64 = 40.0;
+
+/// Effective stack of a solver template, bb: its largest raise-to (in a line or an action).
+pub fn template_stack(t: &GtoTemplate) -> Option<f64> {
+    let mut max = 0.0f64;
+    for n in &t.nodes {
+        for (_, act, size) in gto_line_steps(&n.line) {
+            if act == 'R' {
+                max = max.max(size.unwrap_or(0.0));
+            }
+        }
+        for s in n.sizes.iter().flatten() {
+            max = max.max(*s);
+        }
+    }
+    (max >= GTO_MIN_STACK_BB).then_some(max)
+}
+
+fn is_allin_size(size: Option<f64>, stack: Option<f64>) -> bool {
+    matches!((size, stack), (Some(s), Some(st)) if s >= st * GTO_ALLIN_SHARE)
+}
+
+/// `0:R2.5/1:F` -> (seat, action, size).
+fn gto_line_steps(line: &str) -> Vec<(usize, char, Option<f64>)> {
+    line.split('/')
+        .filter(|t| !t.is_empty())
+        .map(|t| {
+            let (p, a) = t.split_once(':').unwrap_or((t, ""));
+            let act = a.chars().next().unwrap_or('?');
+            let size = a.get(act.len_utf8()..).and_then(|x| x.parse::<f64>().ok());
+            (p.parse().unwrap_or(9), act, size)
+        })
+        .collect()
+}
+
+/// Why a spot has no node of the template.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct GtoMiss {
+    /// `no_node`: the template has no node with the spot's line; `allin`: it has the line, but a
+    /// step that is an all-in on one side is a raise on the other; `taken`: the node is the one of
+    /// another spot of the set with the same line and nearer sizes (`other_path`).
+    pub code: &'static str,
+    /// `allin`: the step that differs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pos: Option<String>,
+    /// `allin`: the step's size in the field's line and in the template's line, bb.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub field_bb: Option<f64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gto_bb: Option<f64>,
+    /// `allin`: the field's step is the all-in (else the template's is).
+    #[serde(skip_serializing_if = "is_false")]
+    pub field_allin: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub other_path: Option<String>,
+}
+
+impl GtoMiss {
+    fn code(code: &'static str) -> Self {
+        GtoMiss { code, pos: None, field_bb: None, gto_bb: None, field_allin: false, other_path: None }
+    }
+}
+
+/// The first step where the spot and the node disagree on an all-in (lines of one key).
+fn allin_conflict(spot: &MdaSpot, node: &GtoNode, stack: Option<f64>) -> Option<GtoMiss> {
+    let steps = gto_line_steps(&node.line);
+    for (s, (seat, act, size)) in spot.line.iter().zip(steps) {
+        let g = act == 'R' && is_allin_size(size, stack);
+        let f = s.act == "A";
+        if f != g {
+            return Some(GtoMiss {
+                pos: Some(POS.get(seat).copied().unwrap_or(s.pos.as_str()).to_string()),
+                field_bb: s.bb,
+                gto_bb: size,
+                field_allin: f,
+                ..GtoMiss::code("allin")
+            });
+        }
+    }
+    None
+}
+
+/// Log distance between the raise sizes of a spot's line and a node's line (all-ins left out).
+fn gto_size_distance(spot: &MdaSpot, node: &GtoNode, stack: Option<f64>) -> f64 {
+    let steps = gto_line_steps(&node.line);
+    spot.line
+        .iter()
+        .zip(steps)
+        .filter(|(s, (_, act, size))| s.act == "R" && *act == 'R' && !is_allin_size(*size, stack))
+        .map(|(s, (_, _, size))| (s.bb.unwrap_or(1.0).max(0.1) / size.unwrap_or(1.0).max(0.1)).ln().abs())
+        .sum()
+}
+
+/// The node of `t` for every spot of `set`, or why there is none.
+///
+/// A node is a spot's when the key (hero and line by action type) is the same and every step is an
+/// all-in on both sides or on neither: the template writes a shove as a raise to the stack
+/// (`R100`), so of the field's spots "vs HJ 8" and "vs HJ AI" (one key) at most one gets it. Spots
+/// of the set with the same line all-ins included (other sizes) share one node: it goes to the
+/// one with the nearest raise sizes, the others are `taken`. No node is ever replaced by a near one.
+pub fn gto_matches<'a>(set: &MdaSet, t: &'a GtoTemplate) -> Vec<Result<&'a GtoNode, GtoMiss>> {
+    let stack = template_stack(t);
+    let mut by_key: HashMap<&str, Vec<&GtoNode>> = HashMap::new();
+    for n in &t.nodes {
+        by_key.entry(n.key.as_str()).or_default().push(n);
+    }
+    // Candidate node of each spot (the nearest of the nodes agreeing on all-ins).
+    let first: Vec<Result<&GtoNode, GtoMiss>> = set
+        .spots
+        .iter()
+        .map(|s| {
+            let nodes = by_key.get(s.key.as_str()).ok_or_else(|| GtoMiss::code("no_node"))?;
+            let ok: Vec<&GtoNode> = nodes.iter().copied().filter(|n| allin_conflict(s, n, stack).is_none()).collect();
+            ok.into_iter()
+                .min_by(|a, b| {
+                    gto_size_distance(s, a, stack)
+                        .partial_cmp(&gto_size_distance(s, b, stack))
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .ok_or_else(|| allin_conflict(s, nodes[0], stack).unwrap_or_else(|| GtoMiss::code("no_node")))
+        })
+        .collect();
+    // One node, one spot: the nearest sizes win, the first in the tree on a tie.
+    let mut owner: HashMap<*const GtoNode, usize> = HashMap::new();
+    for (i, r) in first.iter().enumerate() {
+        let Ok(n) = r else { continue };
+        let d = gto_size_distance(&set.spots[i], n, stack);
+        owner
+            .entry(*n as *const GtoNode)
+            .and_modify(|o| {
+                if d < gto_size_distance(&set.spots[*o], n, stack) - 1e-9 {
+                    *o = i;
+                }
+            })
+            .or_insert(i);
+    }
+    first
+        .into_iter()
+        .enumerate()
+        .map(|(i, r)| {
+            let n = r?;
+            match owner.get(&(n as *const GtoNode)) {
+                Some(&o) if o != i => Err(GtoMiss { other_path: Some(set.spots[o].path.clone()), ..GtoMiss::code("taken") }),
+                _ => Ok(n),
+            }
+        })
+        .collect()
+}
+
+/// A hand of a GTO node in the order of [`GtoSide::actions`] (fold last).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct GtoSideHand {
+    pub w: f32,
+    pub f: Vec<f32>,
+    /// EV of each action, bb (fold 0).
+    pub ev: Vec<f32>,
+}
+
+/// A GTO node in the shape of an MDA spot, to be drawn by the same chart and legend: actions in
+/// the MDA order (check, call, raise, all-in, fold last), a raise to the stack as `All-in`.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct GtoSide {
+    /// The pack's folder and node name, `LJ / Open / vs HJ 8`.
+    pub path: String,
+    pub hero: String,
+    pub key: String,
+    /// The pack's line with sizes.
+    pub line_key: String,
+    pub line: Vec<MdaStep>,
+    pub actions: Vec<MdaAction>,
+    pub reach: f64,
+    pub hands: BTreeMap<String, GtoSideHand>,
+}
+
+fn round2(v: f64) -> f64 {
+    (v * 100.0).round() / 100.0
+}
+
+pub fn gto_side(node: &GtoNode, stack: Option<f64>) -> GtoSide {
+    // Kind of each node action; then the MDA order.
+    let kinds: Vec<char> = node
+        .kinds
+        .iter()
+        .zip(&node.sizes)
+        .map(|(k, s)| match k.as_str() {
+            "R" if is_allin_size(*s, stack) => 'A',
+            "R" => 'R',
+            "C" => 'C',
+            "X" => 'X',
+            _ => 'F',
+        })
+        .collect();
+    let rank = |k: char| KIND_ORDER.iter().position(|x| *x == k).unwrap_or(KIND_ORDER.len());
+    let mut order: Vec<usize> = (0..kinds.len()).collect();
+    order.sort_by_key(|&i| (rank(kinds[i]), i));
+    let mut tot = vec![0.0f64; order.len()];
+    let mut reach = 0.0f64;
+    let mut hands = BTreeMap::new();
+    for (label, h) in &node.hands {
+        if !(h.w > 0.0) {
+            continue;
+        }
+        let f: Vec<f32> = order.iter().map(|&i| h.f.get(i).copied().unwrap_or(0.0)).collect();
+        let ev: Vec<f32> = order.iter().map(|&i| h.ev.get(i).copied().unwrap_or(0.0)).collect();
+        let cw = combos(label) * h.w as f64;
+        reach += cw;
+        for (j, x) in f.iter().enumerate() {
+            tot[j] += cw * *x as f64;
+        }
+        hands.insert(label.clone(), GtoSideHand { w: h.w, f, ev });
+    }
+    let actions = order
+        .iter()
+        .enumerate()
+        .map(|(j, &i)| {
+            let kind = kinds[i];
+            MdaAction {
+                label: if kind == 'A' { "All-in".into() } else { node.actions[i].clone() },
+                kind: kind.to_string(),
+                size: if kind == 'R' || kind == 'A' { node.sizes.get(i).copied().flatten() } else { None },
+                combos: round2(tot[j]),
+                pct: round2(100.0 * tot[j] / ALL_COMBOS),
+                share: if reach > 0.0 { round2(100.0 * tot[j] / reach) } else { 0.0 },
+            }
+        })
+        .collect();
+    let hero_seat = POS.iter().position(|p| *p == node.hero);
+    let mut max = 1.0f64;
+    let line = gto_line_steps(&node.line)
+        .into_iter()
+        .map(|(seat, act, size)| {
+            let act = match act {
+                'R' if is_allin_size(size, stack) => 'A',
+                'R' => 'R',
+                'C' | 'X' => act,
+                _ => 'F',
+            };
+            let bb = match act {
+                'R' | 'A' => {
+                    max = max.max(size.unwrap_or(max));
+                    size
+                }
+                'C' => Some(max),
+                _ => None,
+            };
+            MdaStep {
+                pos: POS.get(seat).copied().unwrap_or("?").to_string(),
+                act: act.to_string(),
+                bb,
+                hero: Some(seat) == hero_seat,
+            }
+        })
+        .collect();
+    GtoSide {
+        path: if node.path.is_empty() { node.name.clone() } else { format!("{} / {}", node.path, node.name) },
+        hero: node.hero.clone(),
+        key: node.key.clone(),
+        line_key: node.line.clone(),
+        line,
+        actions,
+        reach: round2(reach),
+        hands,
+    }
+}
+
+/// One action type of the spot on both sides, % of the combos reaching the spot.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct GtoDiffRow {
+    /// `F` fold, `C` call (and check), `R` raise (and all-in).
+    pub kind: &'static str,
+    pub field: f64,
+    pub gto: f64,
+    /// `field - gto`, percentage points.
+    pub diff: f64,
+}
+
+/// Where the field leaves GTO in a spot: shares of the spot (the two ranges reaching it differ).
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct GtoDiff {
+    pub field_reach: f64,
+    pub gto_reach: f64,
+    pub rows: Vec<GtoDiffRow>,
+}
+
+fn diff_group(kind: &str) -> &'static str {
+    match kind {
+        "F" => "F",
+        "C" | "X" => "C",
+        _ => "R",
+    }
+}
+
+/// Fold / call / raise (all-in in) as a share of the spot on each side; a type neither side has
+/// is left out.
+pub fn gto_diff(spot: &MdaSpot, gto: &GtoSide) -> GtoDiff {
+    let shares = |acts: &[MdaAction], reach: f64, g: &str| -> Option<f64> {
+        let v: Vec<&MdaAction> = acts.iter().filter(|a| diff_group(&a.kind) == g).collect();
+        if v.is_empty() {
+            return None;
+        }
+        Some(if reach > 0.0 { 100.0 * v.iter().map(|a| a.combos).sum::<f64>() / reach } else { 0.0 })
+    };
+    let rows = ["F", "C", "R"]
+        .into_iter()
+        .filter_map(|g| {
+            let f = shares(&spot.actions, spot.reach, g);
+            let o = shares(&gto.actions, gto.reach, g);
+            if f.is_none() && o.is_none() {
+                return None;
+            }
+            let (f, o) = (f.unwrap_or(0.0), o.unwrap_or(0.0));
+            Some(GtoDiffRow { kind: g, field: round2(f), gto: round2(o), diff: round2(f - o) })
+        })
+        .collect();
+    GtoDiff { field_reach: spot.reach, gto_reach: gto.reach, rows }
+}
+
+// ---------------------------------------------------------------------------------------------
 // Storage
 // ---------------------------------------------------------------------------------------------
 
@@ -1157,6 +1482,8 @@ pub fn routes() -> Router<Arc<AppState>> {
         .route("/mda/sets/{id}/tree", get(get_tree))
         .route("/mda/sets/{id}/spot", get(get_spot))
         .route("/mda/match", get(match_handler))
+        .route("/mda/gto/coverage", get(gto_coverage_handler))
+        .route("/mda/gto/spot", get(gto_spot_handler))
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -1326,6 +1653,88 @@ pub async fn match_handler(
     let src = load_set(&state, &q.from)?;
     let dst = load_set(&state, &q.to)?;
     Ok(Json(match_spot(&src, &q.path, &dst)))
+}
+
+/// A solver template by id; a chart template is refused (it has no 6-max cash nodes).
+fn solver_template(state: &AppState, id: &str) -> ApiResult<Arc<GtoTemplate>> {
+    let t = load_template(state, id)?;
+    if t.kind == KIND_CHART {
+        return Err(ApiError::bad_request(format!("«{}» — чартовый шаблон, а сравнивать можно только с солверным (GTO)", t.name)));
+    }
+    Ok(t)
+}
+
+#[derive(Debug, Deserialize)]
+pub struct GtoQuery {
+    pub set: String,
+    pub template: String,
+    #[serde(default)]
+    pub path: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GtoCoverage {
+    pub template_id: String,
+    pub template_name: String,
+    /// Spots of the set that have a node of the template.
+    pub paths: Vec<String>,
+}
+
+pub async fn gto_coverage_handler(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<GtoQuery>,
+) -> ApiResult<Json<GtoCoverage>> {
+    let set = load_set(&state, &q.set)?;
+    let t = solver_template(&state, &q.template)?;
+    let paths = set
+        .spots
+        .iter()
+        .zip(gto_matches(&set, &t))
+        .filter(|(_, m)| m.is_ok())
+        .map(|(s, _)| s.path.clone())
+        .collect();
+    Ok(Json(GtoCoverage { template_id: t.id.clone(), template_name: t.name.clone(), paths }))
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct GtoSpotAnswer {
+    pub template_id: String,
+    pub template_name: String,
+    pub path: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub gto: Option<GtoSide>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diff: Option<GtoDiff>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub miss: Option<GtoMiss>,
+}
+
+/// The node of the template for a spot of a set (with where the field leaves it), or why there is none.
+pub fn gto_spot_answer(set: &MdaSet, path: &str, t: &GtoTemplate) -> Option<GtoSpotAnswer> {
+    let i = set.spots.iter().position(|s| s.path == path)?;
+    let m = gto_matches(set, t).swap_remove(i);
+    let spot = &set.spots[i];
+    let (gto, diff, miss) = match m {
+        Ok(n) => {
+            let side = gto_side(n, template_stack(t));
+            let diff = gto_diff(spot, &side);
+            (Some(side), Some(diff), None)
+        }
+        Err(miss) => (None, None, Some(miss)),
+    };
+    Some(GtoSpotAnswer { template_id: t.id.clone(), template_name: t.name.clone(), path: path.to_string(), gto, diff, miss })
+}
+
+pub async fn gto_spot_handler(
+    State(state): State<Arc<AppState>>,
+    Query(q): Query<GtoQuery>,
+) -> ApiResult<Json<GtoSpotAnswer>> {
+    let set = load_set(&state, &q.set)?;
+    let t = solver_template(&state, &q.template)?;
+    let path = q.path.unwrap_or_default();
+    gto_spot_answer(&set, &path, &t)
+        .map(Json)
+        .ok_or_else(|| ApiError::not_found(format!("spot «{path}» not found")))
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1726,6 +2135,229 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// A GTO node: `(hand, w, f)` in the order of `actions` (fold first), EV = 10 × frequency.
+    fn gto_node(hero: &str, line: &str, actions: &[&str], hands: &[(&str, f32, &[f32])]) -> GtoNode {
+        let kinds = actions.iter().map(|a| kind_of_hint(a).unwrap().to_string()).collect();
+        let sizes = actions.iter().map(|a| label_size(a)).collect();
+        let key = format!(
+            "{hero}|{}",
+            gto_line_steps(line).iter().map(|(p, a, _)| format!("{p}:{a}")).collect::<Vec<_>>().join("/")
+        );
+        GtoNode {
+            key,
+            path: format!("{hero} / x"),
+            name: "node".into(),
+            hero: hero.into(),
+            line: line.into(),
+            actions: actions.iter().map(|a| a.to_string()).collect(),
+            kinds,
+            sizes,
+            mix: vec![0.0; actions.len()],
+            reach: 0.0,
+            hands: hands
+                .iter()
+                .map(|(h, w, f)| (h.to_string(), GtoHand { w: *w, f: f.to_vec(), ev: f.iter().map(|x| x * 10.0).collect() }))
+                .collect(),
+            chart: None,
+        }
+    }
+
+    /// LJ open, LJ vs an HJ 3-bet to `hj` (with a hero shove), BB shoving over an LJ open, a BB node.
+    fn gto_template(hj: &str) -> GtoTemplate {
+        GtoTemplate {
+            id: "tst".into(),
+            name: "Test 100bb".into(),
+            source_file: "t.fbrange2".into(),
+            imported_at: 0,
+            kind: "gto".into(),
+            nodes: vec![
+                gto_node("LJ", "", &["Fold", "Raise 2.5"], &[("AA", 1.0, &[0.0, 1.0]), ("AKs", 1.0, &[0.5, 0.5]), ("72o", 1.0, &[1.0, 0.0])]),
+                gto_node(
+                    "LJ",
+                    &format!("0:R2.5/1:R{hj}/2:F/3:F/4:F/5:F"),
+                    &["Fold", "Call", "Raise 21.5", "Raise 100"],
+                    &[("AA", 1.0, &[0.0, 0.0, 0.25, 0.75]), ("AKs", 1.0, &[0.5, 0.5, 0.0, 0.0]), ("72o", 0.0, &[1.0, 0.0, 0.0, 0.0])],
+                ),
+                gto_node("LJ", "0:R2.5/1:F/2:F/3:F/4:F/5:R100", &["Fold", "Call"], &[("AA", 1.0, &[0.0, 1.0])]),
+                gto_node("BB", "0:F/1:F/2:F/3:R2.5/4:F", &["Fold", "Call", "Raise 13.5"], &[("AA", 1.0, &[0.0, 0.0, 1.0])]),
+            ],
+            stages: vec![],
+            villains: vec![],
+            unrecognized: vec![],
+        }
+    }
+
+    /// The fixture's "vs HJ 8" again under another name, with HJ's 3-bet changed.
+    fn with_vs_hj(set: &MdaSet, name: &str, act: &str, bb: f64) -> MdaSet {
+        let mut set = set.clone();
+        let mut s = set.spots.iter().find(|s| s.path == "LJ / Open / vs HJ 8").unwrap().clone();
+        s.path = format!("LJ / Open / {name}");
+        s.name = name.into();
+        s.line[1].act = act.into();
+        s.line[1].bb = Some(bb);
+        let (k, mk, lk) = line_keys(0, &s.line);
+        (s.key, s.mkey, s.line_key) = (k, mk, lk);
+        set.spots.push(s);
+        set
+    }
+
+    fn matched<'a>(set: &MdaSet, t: &'a GtoTemplate, path: &str) -> Result<&'a GtoNode, GtoMiss> {
+        let i = set.spots.iter().position(|s| s.path == path).unwrap();
+        gto_matches(set, t).swap_remove(i)
+    }
+
+    #[test]
+    fn gto_nodes_match_by_key() {
+        let set = parse_mda(&fixture("reg", 8.0), "reg.json").unwrap();
+        let t = gto_template("8");
+        assert_eq!(template_stack(&t), Some(100.0));
+        assert_eq!(matched(&set, &t, "LJ / Open").unwrap().key, "LJ|");
+        assert_eq!(matched(&set, &t, "LJ / Open / vs HJ 8").unwrap().line, "0:R2.5/1:R8/2:F/3:F/4:F/5:F");
+        // The 5-bet spot and the shove over a limp: the template has no such line.
+        assert_eq!(matched(&set, &t, "LJ / Open / vs HJ 8 / vs HJ 40").unwrap_err(), GtoMiss::code("no_node"));
+        assert_eq!(matched(&set, &t, "LJ / Open / vs BB AI (LJ 1)").unwrap_err().code, "no_node");
+        // The BB's shove is `R100` in the template and `A` in the field's line.
+        assert_eq!(matched(&set, &t, "LJ / Open / vs BB AI (LJ 2.5)").unwrap().line, "0:R2.5/1:F/2:F/3:F/4:F/5:R100");
+
+        // The node in the shape of a spot: MDA order, the raise to the stack as an all-in.
+        let a = gto_spot_answer(&set, "LJ / Open / vs HJ 8", &t).unwrap();
+        let g = a.gto.unwrap();
+        assert_eq!(g.actions.iter().map(|x| (x.label.as_str(), x.kind.as_str())).collect::<Vec<_>>(), [
+            ("Call", "C"),
+            ("Raise 21.5", "R"),
+            ("All-in", "A"),
+            ("Fold", "F")
+        ]);
+        // AA 6 + AKs 4 reach; AA 1.5 raise + 4.5 all-in, AKs 2 call + 2 fold.
+        assert_eq!(g.reach, 10.0);
+        assert_eq!(g.actions.iter().map(|x| x.combos).collect::<Vec<_>>(), [2.0, 1.5, 4.5, 2.0]);
+        assert_eq!(g.actions[2].share, 45.0);
+        assert_eq!(g.actions[2].size, Some(100.0));
+        assert_eq!(g.hands["AA"].f, vec![0.0, 0.25, 0.75, 0.0]);
+        assert_eq!(g.hands["AA"].ev, vec![0.0, 2.5, 7.5, 0.0]);
+        // A hand that does not reach the node is left out.
+        assert!(!g.hands.contains_key("72o"));
+        assert_eq!(g.line[0], MdaStep { pos: "LJ".into(), act: "R".into(), bb: Some(2.5), hero: true });
+        assert_eq!(g.line[1], MdaStep { pos: "HJ".into(), act: "R".into(), bb: Some(8.0), hero: false });
+        assert_eq!(g.line[2].act, "F");
+        let shove = gto_side(matched(&set, &t, "LJ / Open / vs BB AI (LJ 2.5)").unwrap(), Some(100.0));
+        assert_eq!(shove.line[5], MdaStep { pos: "BB".into(), act: "A".into(), bb: Some(100.0), hero: false });
+        assert!(gto_spot_answer(&set, "LJ / nope", &t).is_none());
+    }
+
+    #[test]
+    fn gto_node_goes_to_the_raise_or_to_the_allin() {
+        let base = parse_mda(&fixture("reg", 8.0), "reg.json").unwrap();
+        let set = with_vs_hj(&base, "vs HJ AI", "A", 100.0);
+        let ai = set.spots.last().unwrap();
+        assert_eq!(ai.key, "LJ|0:R/1:R/2:F/3:F/4:F/5:F");
+        assert_eq!(ai.mkey, "LJ|0:R/1:A/2:F/3:F/4:F/5:F");
+
+        // HJ 3-bets to 8 in the template: the node is the raise's, the all-in has none.
+        let t = gto_template("8");
+        assert!(matched(&set, &t, "LJ / Open / vs HJ 8").is_ok());
+        assert_eq!(
+            matched(&set, &t, "LJ / Open / vs HJ AI").unwrap_err(),
+            GtoMiss { pos: Some("HJ".into()), field_bb: Some(100.0), gto_bb: Some(8.0), field_allin: true, ..GtoMiss::code("allin") }
+        );
+        // HJ shoves in the template: the other way round.
+        let t = gto_template("100");
+        assert_eq!(matched(&set, &t, "LJ / Open / vs HJ AI").unwrap().line, "0:R2.5/1:R100/2:F/3:F/4:F/5:F");
+        assert_eq!(
+            matched(&set, &t, "LJ / Open / vs HJ 8").unwrap_err(),
+            GtoMiss { pos: Some("HJ".into()), field_bb: Some(8.0), gto_bb: Some(100.0), field_allin: false, ..GtoMiss::code("allin") }
+        );
+        let a = gto_spot_answer(&set, "LJ / Open / vs HJ AI", &t).unwrap();
+        assert_eq!(a.gto.unwrap().line[1].act, "A");
+
+        // Two field spots of one line, other sizes: the nearer one gets the node.
+        let set = with_vs_hj(&base, "vs HJ 12", "R", 12.0);
+        let t = gto_template("11");
+        assert!(matched(&set, &t, "LJ / Open / vs HJ 12").is_ok());
+        assert_eq!(
+            matched(&set, &t, "LJ / Open / vs HJ 8").unwrap_err(),
+            GtoMiss { other_path: Some("LJ / Open / vs HJ 12".into()), ..GtoMiss::code("taken") }
+        );
+        // Without a template stack (no raise of 40 bb or more) nothing is an all-in.
+        let mut small = gto_template("8");
+        small.nodes.retain(|n| n.line.is_empty());
+        small.nodes[0].sizes = vec![None, Some(2.5)];
+        assert_eq!(template_stack(&small), None);
+        assert!(!is_allin_size(Some(100.0), None));
+    }
+
+    #[test]
+    fn gto_diff_compares_shares_of_the_spot() {
+        let set = parse_mda(&fixture("reg", 8.0), "reg.json").unwrap();
+        let t = gto_template("8");
+        // Field: reach 9, call 6, all-in 3. GTO: reach 10, fold 2, call 2, raise 1.5 + all-in 4.5.
+        let d = gto_spot_answer(&set, "LJ / Open / vs HJ 8", &t).unwrap().diff.unwrap();
+        assert_eq!((d.field_reach, d.gto_reach), (9.0, 10.0));
+        assert_eq!(
+            d.rows,
+            vec![
+                GtoDiffRow { kind: "F", field: 0.0, gto: 20.0, diff: -20.0 },
+                GtoDiffRow { kind: "C", field: 66.67, gto: 20.0, diff: 46.67 },
+                GtoDiffRow { kind: "R", field: 33.33, gto: 60.0, diff: -26.67 },
+            ]
+        );
+        // The open: no call in GTO, a little in the field; a type neither side has is left out.
+        let open = gto_spot_answer(&set, "LJ / Open", &t).unwrap().diff.unwrap();
+        assert_eq!(open.rows.iter().map(|r| r.kind).collect::<Vec<_>>(), ["F", "C", "R"]);
+        assert_eq!(open.rows[1].gto, 0.0);
+        let shove = gto_spot_answer(&set, "LJ / Open / vs BB AI (LJ 2.5)", &t).unwrap().diff.unwrap();
+        assert_eq!(shove.rows.iter().map(|r| r.kind).collect::<Vec<_>>(), ["F", "C", "R"]);
+        let mut no_raise = t.clone();
+        no_raise.nodes[2].actions = vec!["Fold".into(), "Call".into()];
+        let mut field = set.clone();
+        let sp = field.spots.iter_mut().find(|s| s.path == "LJ / Open / vs BB AI (LJ 2.5)").unwrap();
+        sp.actions.retain(|a| a.kind == "C" || a.kind == "F");
+        let d = gto_spot_answer(&field, "LJ / Open / vs BB AI (LJ 2.5)", &no_raise).unwrap().diff.unwrap();
+        assert_eq!(d.rows.iter().map(|r| r.kind).collect::<Vec<_>>(), ["F", "C"]);
+    }
+
+    #[tokio::test]
+    async fn gto_routes_read_the_stored_template() {
+        use crate::state::ServerConfig;
+        use base64::Engine as _;
+
+        let dir = std::env::temp_dir().join(format!("pd_mda_gto_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg = ServerConfig { host: "127.0.0.1".into(), port: 0, initial_db: None, ui_dist_dir: None, ..Default::default() };
+        let state = AppState::new_with_config_path(cfg, dir.join("config.sqlite")).unwrap();
+        let bytes = fixture("fish35-50", 8.0);
+        let req = ImportRequest { file_name: "f.json".into(), data_b64: base64::engine::general_purpose::STANDARD.encode(&bytes) };
+        let set_id = import_set(State(state.clone()), Json(req)).await.unwrap().0.imported.unwrap().id;
+        let mut t = gto_template("8");
+        t.id = format!("mdagtotest{}", std::process::id());
+        let mut chart = t.clone();
+        chart.id = format!("{}c", t.id);
+        chart.kind = KIND_CHART.into();
+        for x in [&t, &chart] {
+            let raw = serde_json::to_string(x).unwrap();
+            state.global_config.lock().unwrap().set_setting(&format!("gto_template_{}", x.id), &raw).unwrap();
+        }
+        let q = |template: &str, path: Option<&str>| {
+            Query(GtoQuery { set: set_id.clone(), template: template.into(), path: path.map(String::from) })
+        };
+        let cov = gto_coverage_handler(State(state.clone()), q(&t.id, None)).await.unwrap().0;
+        assert_eq!(cov.template_name, "Test 100bb");
+        assert_eq!(cov.paths, ["LJ / Open", "LJ / Open / vs HJ 8", "LJ / Open / vs BB AI (LJ 2.5)"]);
+        let a = gto_spot_handler(State(state.clone()), q(&t.id, Some("LJ / Open / vs HJ 8 / vs HJ 40"))).await.unwrap().0;
+        assert!(a.gto.is_none() && a.diff.is_none());
+        assert_eq!(a.miss.unwrap().code, "no_node");
+        let v = serde_json::to_value(gto_spot_handler(State(state.clone()), q(&t.id, Some("LJ / Open"))).await.unwrap().0).unwrap();
+        assert_eq!(v["gto"]["actions"][0]["label"], json!("Raise 2.5"));
+        assert!(v.get("miss").is_none());
+        assert_eq!(gto_spot_handler(State(state.clone()), q(&t.id, Some("nope"))).await.unwrap_err().status.as_u16(), 404);
+        assert_eq!(gto_coverage_handler(State(state.clone()), q(&chart.id, None)).await.unwrap_err().status.as_u16(), 400);
+        assert_eq!(gto_coverage_handler(State(state.clone()), q("none", None)).await.unwrap_err().status.as_u16(), 404);
+        set_cache().lock().unwrap().remove(&set_id);
+        drop(state);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn player_type_names() {
         assert_eq!(player_type_name("reg"), "Reg");
@@ -1736,7 +2368,8 @@ mod tests {
     }
 
     /// Checks real exports outside the repository: `MDA_DIR=D:\...\freebetrange_mda cargo test
-    /// -p pd-server mda_real -- --ignored --nocapture`.
+    /// -p pd-server mda_real -- --ignored --nocapture` (`GTO_TEMPLATE_JSON=<stored template>` adds the
+    /// GTO coverage).
     #[test]
     #[ignore]
     fn mda_real_exports() {
@@ -1773,6 +2406,47 @@ mod tests {
             assert_eq!(decode_set(&raw).unwrap(), s, "{}: stored record differs", s.meta.name);
             println!("   stored record {} MB, reads back equal", raw.len() as f64 / 1e6);
             sets.push(s);
+        }
+        // With a solver template (its stored JSON, `GTO_TEMPLATE_JSON=...`): how many spots get a node.
+        if let Ok(tp) = std::env::var("GTO_TEMPLATE_JSON") {
+            let t: GtoTemplate = serde_json::from_str(&std::fs::read_to_string(tp).unwrap()).unwrap();
+            println!("GTO {} ({} nodes), stack {:?}", t.name, t.nodes.len(), template_stack(&t));
+            for s in &sets {
+                let ms = gto_matches(s, &t);
+                let by_key = s.spots.iter().filter(|p| t.nodes.iter().any(|n| n.key == p.key)).count();
+                let count = |c: &str| ms.iter().filter(|m| m.as_ref().err().is_some_and(|e| e.code == c)).count();
+                let ok: Vec<&GtoNode> = ms.iter().filter_map(|m| m.as_ref().ok().copied()).collect();
+                let distinct: HashSet<*const GtoNode> = ok.iter().map(|n| *n as *const GtoNode).collect();
+                println!(
+                    "   {}: {} of {} spots have a node ({} distinct; by key alone {}), no_node {}, allin {}, taken {}",
+                    s.meta.name,
+                    ok.len(),
+                    s.spots.len(),
+                    distinct.len(),
+                    by_key,
+                    count("no_node"),
+                    count("allin"),
+                    count("taken")
+                );
+                for (p, m) in s.spots.iter().zip(&ms) {
+                    if let Err(e) = m {
+                        if e.code != "no_node" {
+                            println!("      {} -> {:?}", p.path, e);
+                        }
+                    }
+                }
+                for path in ["LJ / Open / vs HJ 8", "LJ / Open / vs HJ AI"] {
+                    match gto_spot_answer(s, path, &t) {
+                        Some(a) => println!(
+                            "      {path}: node {:?}, miss {:?}, diff {:?}",
+                            a.gto.as_ref().map(|g| (&g.line_key, g.actions.iter().map(|x| (x.label.clone(), x.combos)).collect::<Vec<_>>())),
+                            a.miss,
+                            a.diff
+                        ),
+                        None => println!("      {path}: no such spot"),
+                    }
+                }
+            }
         }
         for a in &sets {
             for b in &sets {

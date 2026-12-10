@@ -66,7 +66,7 @@ impl Default for HudConfig {
             scale: 1.0,
             dynamic_enabled: false,
             dynamic_popup_id: None,
-            dynamic_min_hands: 5000,
+            dynamic_min_hands: 10_000,
             dynamic_hide_folded: true,
             db_path: None,
         }
@@ -1451,7 +1451,7 @@ pub async fn hud_players(
 // ---------------------------------------------------------------------------------------------
 
 /// Stat ids from the built-in canonical pack shown on the hover card, in response field order.
-const HUD_DETAIL_STATS: [&str; 10] = [
+const HUD_DETAIL_STATS: [&str; 11] = [
     "FOLD_TO_3BET",
     "CBET_FLOP",
     "FOLD_TO_CBET_FLOP",
@@ -1462,6 +1462,7 @@ const HUD_DETAIL_STATS: [&str; 10] = [
     "RFI_BTN",
     "BB_FOLD_VS_BTN_STEAL",
     "BB_3BET_VS_BTN_STEAL",
+    "FOLD_TO_4BET",
 ];
 
 const HUD_DETAIL_TTL_SECS: u64 = 30;
@@ -1497,6 +1498,8 @@ pub struct HudDetailResponse {
     pub btn_steal: HudDetailStat,
     pub bb_fold_vs_btn: HudDetailStat,
     pub bb_3bet_vs_btn: HudDetailStat,
+    /// Made a 3-bet as first action, faced a 4-bet, folded.
+    pub fold_to_4bet: HudDetailStat,
     /// Preflop against the active GTO template: open / vs open / vs 3-bet (empty without one).
     pub gto: Vec<crate::gto_preflop::GroupSummary>,
 }
@@ -1535,6 +1538,7 @@ fn detail_for(
         btn_steal: get(HUD_DETAIL_STATS[7]),
         bb_fold_vs_btn: get(HUD_DETAIL_STATS[8]),
         bb_3bet_vs_btn: get(HUD_DETAIL_STATS[9]),
+        fold_to_4bet: get(HUD_DETAIL_STATS[10]),
         gto: match (gto_template, pid) {
             (Some(t), p) if p != 0 => crate::gto_preflop::player_groups_cached(db_key, db, t, p),
             _ => Vec::new(),

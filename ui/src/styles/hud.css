@@ -172,6 +172,8 @@
   padding-bottom: 0.45em;
   border-bottom: 1px solid #2a2c31;
 }
+/* Preflop row with 4-Bet / Fold 4B next to the BTN/BB steal stats. */
+.hud-card-grid.is-5 { grid-template-columns: repeat(5, 1fr); }
 .hud-card-cell {
   display: flex;
   flex-direction: column;

@@ -204,7 +204,7 @@ export function HudSettingsSection({
           min={0}
           step={500}
           className="hud-set-num"
-          defaultValue={cfg.dynamic_min_hands ?? 5000}
+          defaultValue={cfg.dynamic_min_hands ?? 10000}
           key={`minh-${cfg.dynamic_min_hands}`}
           disabled={saving}
           onBlur={(e) => {

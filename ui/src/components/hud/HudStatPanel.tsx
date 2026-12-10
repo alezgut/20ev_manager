@@ -50,6 +50,7 @@ const BANDS: Record<string, [number, number, number]> = {
   check_raise: [5, 9, 14],
   donk: [5, 10, 20],
   four_bet: [5, 9, 14],
+  fold_to_4bet: [35, 50, 65],
   btn_steal: [35, 45, 55],
   bb_fold_vs_btn: [30, 45, 60],
   bb_3bet_vs_btn: [8, 12, 18],
@@ -487,8 +488,9 @@ function HudCard({
         <CardCell label="Donk" stat="donk" value={pctOf(detail?.donk)} opps={detail?.donk?.opps} />
         <CardCell label="Check/ Raise" stat="check_raise" value={pctOf(detail?.check_raise)} opps={detail?.check_raise.opps} />
       </span>
-      <span className="hud-card-grid">
+      <span className="hud-card-grid is-5">
         <CardCell label="4-Bet" stat="four_bet" value={pctOf(detail?.four_bet)} opps={detail?.four_bet?.opps} />
+        <CardCell label="Fold 4B" stat="fold_to_4bet" value={pctOf(detail?.fold_to_4bet)} opps={detail?.fold_to_4bet?.opps} />
         <CardCell label="BTN Steal" stat="btn_steal" value={pctOf(detail?.btn_steal)} opps={detail?.btn_steal?.opps} />
         <CardCell
           label="BB Fold vs BTN"

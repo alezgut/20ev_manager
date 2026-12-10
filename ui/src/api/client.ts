@@ -1874,6 +1874,8 @@ export interface HudPlayerDetail {
   check_raise: HudDetailStat;
   donk: HudDetailStat;
   four_bet: HudDetailStat;
+  /** Made a 3-bet as first action, faced a 4-bet, folded (FOLD_TO_4BET). */
+  fold_to_4bet: HudDetailStat;
   /** Open-raise from the button (RFI BTN). */
   btn_steal: HudDetailStat;
   /** BB against a button open with no callers. */

@@ -5,6 +5,7 @@ import {
   Cloud,
   Compass,
   FolderPlus,
+  MessageSquare,
   RefreshCw,
   Trash2,
 } from 'lucide-react';
@@ -19,6 +20,7 @@ import type {
 } from '../../api/types';
 import { useI18n } from '../../i18n';
 import { fmtDateCompact, fmtInt, fmtSignedBb, formatPositionLabel } from '../../utils/format';
+import { formatBadgeShort } from '../../utils/handText';
 import { CardRow } from '../CardTile';
 import { Modal } from '../Modal';
 import { PdSelect } from '../PdSelect';
@@ -28,7 +30,9 @@ import {
   BulochkaHandPanel,
   buildHeroDecisionStepMap,
   bulochkaActionLabel,
+  bulochkaConsensusDisplay,
   bulochkaStreetLabel,
+  findDecisionForCard,
   zoneCssClass,
 } from './BulochkaHandPanel';
 
@@ -1008,7 +1012,17 @@ export const BulochkaStudySpotsPane: React.FC<BulochkaStudySpotsPaneProps> = ({
                             <b>{bulochkaActionLabel(it.focus_hero_action, lang)}</b>
                             <span className="faint"> → </span>
                             <b style={{ color: 'var(--accent)' }}>
-                              {bulochkaActionLabel(it.focus_models_consensus, lang)}
+                              {
+                                bulochkaConsensusDisplay(
+                                  findDecisionForCard(
+                                    it.eval,
+                                    it.focus_dec_index,
+                                    (it.focus_street_matched && curSet?.focus_street) || it.primary_street
+                                  ),
+                                  it.focus_models_consensus,
+                                  lang
+                                ).label
+                              }
                             </b>
                           </span>
                           <span
@@ -1046,6 +1060,19 @@ export const BulochkaStudySpotsPane: React.FC<BulochkaStudySpotsPaneProps> = ({
                         )}
                         <span className="faint" style={{ fontSize: 10.5, display: 'inline-flex', alignItems: 'center', gap: 5 }}>
                           <span className="num">{fmtDateCompact(it.timestamp_utc)}</span>
+                          {(it.format === 'cash' || it.format === 'cash_hu') ? (
+                            <span className="vy-fmt-tag" data-felt="cash">
+                              {`${formatBadgeShort(it.format, lang)}${it.stakes ? ` ${it.stakes}` : ''}`}
+                            </span>
+                          ) : null}
+                          {it.has_ask ? (
+                            <span
+                              className="bul-has-ask-pill"
+                              title={tr('Есть ответ Булочки', 'Has Bulochka answer')}
+                            >
+                              <MessageSquare size={10} />
+                            </span>
+                          ) : null}
                           {it.starred ? <span style={{ color: 'var(--accent)' }}>★</span> : null}
                           {it.reviewed ? <span style={{ color: 'var(--hero)' }}>✓</span> : null}
                         </span>

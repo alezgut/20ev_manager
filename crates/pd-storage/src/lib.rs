@@ -6,9 +6,10 @@ pub mod meta;
 pub mod segment;
 
 pub use bulochka_cabinet::{
-    compute_global_eval_key, BulochkaCabinetAskRecord, BulochkaCabinetMistakeRecord,
-    BulochkaCabinetStore, BulochkaGlobalEvalRecord, BulochkaGlobalStudySetHandRecord,
-    CabinetEvalFilterRow, CabinetMistakeBadgeRow, GlobalEvalBadgeRow,
+    compute_global_eval_key, normalize_room_hand_id_for_link, AskPresenceSet,
+    BulochkaCabinetAskRecord, BulochkaCabinetMistakeRecord, BulochkaCabinetStore,
+    BulochkaGlobalEvalRecord, BulochkaGlobalStudySetHandRecord, CabinetEvalFilterRow,
+    CabinetMistakeBadgeRow, GlobalEvalBadgeRow,
 };
 pub use config_store::{
     default_global_config_path, folder_ancestors, normalize_folder_path, parent_folder,
@@ -28,9 +29,10 @@ pub use dedup::{
 };
 pub use error::{Result, StorageError};
 pub use meta::{
-    quarantine_fingerprint, read_legacy_study_data_from_inactive_db,
-    read_player_names_from_inactive_db, AliasRecord, BulochkaBadgeRecord, BulochkaHandAskRecord,
-    BulochkaHandEvalRecord, BulochkaStudySetHandRecord, BulochkaStudySetRecord,
+    quarantine_fingerprint, read_legacy_asks_from_inactive_db,
+    read_legacy_study_data_from_inactive_db, read_player_names_from_inactive_db, AliasRecord,
+    BulochkaBadgeRecord, BulochkaHandAskRecord,
+    BulochkaHandEvalRecord, BulochkaLocalBadgeRow, BulochkaStudySetHandRecord, BulochkaStudySetRecord,
     BulochkaUploadRecord, CohortRecord, HandBookmarkFolderRecord, HandBookmarkRecord,
     LegacyStudyDbPayload, MetaStore, PlayerInfo, PlayerMarkRecord, PlayerSummaryDelta,
     PlayerSummaryPage, PlayerSummaryQuery, PlayerSummaryRecord, PlayerSummaryRow, PopupRecord,
@@ -144,6 +146,13 @@ const TOURNEY_FORMAT_MASK: u32 = (1u32 << (GameFormat::Mtt as u32))
     | (1u32 << (GameFormat::Satellite as u32))
     | (1u32 << (GameFormat::Flipout as u32))
     | (1u32 << (GameFormat::BattleRoyale as u32));
+
+/// Current header backfill version; bumped whenever tournament/format header backfill rules change
+/// so up-to-date or already-migrated DBs hide the legacy «Обновить форматы и бай-ины» button.
+pub const CURRENT_HEADER_BACKFILL_VERSION: u32 = 2;
+
+const BACKFILL_RELEVANT_FORMAT_MASK: u32 =
+    TOURNEY_FORMAT_MASK | (1u32 << (GameFormat::AllInOrFold as u32));
 
 /// Live atomic progress counter updated while opening a large multi-segment `.pddb` database.
 #[derive(Default, Debug)]
@@ -268,6 +277,9 @@ pub struct DbManifest {
     /// Incremented whenever [`Database::backfill_hand_headers`] updates `.pddb` headers in place.
     #[serde(default, skip_serializing_if = "is_zero_u64")]
     pub header_migration_epoch: u64,
+    /// Schema/backfill epoch recorded once header format/buy-in backfill has run on this DB.
+    #[serde(default)]
+    pub header_backfill_version: u32,
 }
 
 fn is_zero_u64(v: &u64) -> bool {
@@ -290,6 +302,7 @@ impl DbManifest {
             compaction_dedup_pending: false,
             compaction_remove_masks: false,
             header_migration_epoch: 0,
+            header_backfill_version: CURRENT_HEADER_BACKFILL_VERSION,
         }
     }
 }
@@ -596,6 +609,8 @@ pub struct LightweightDbSummary {
     /// continues counting.
     #[serde(default)]
     pub counts_approx: bool,
+    #[serde(default)]
+    pub needs_formats_backfill: bool,
 }
 
 /// Zero-copy borrowed view of one player's participation in a live hand,
@@ -737,6 +752,8 @@ impl Database {
 
         let segments_dir = root.join("segments");
         let has_tombstones = !tombstoned.is_empty();
+        let check_backfill = manifest.header_backfill_version < CURRENT_HEADER_BACKFILL_VERSION;
+        let mut needs_formats_backfill = false;
         let mut total_hands = 0u64;
         let mut tombstoned_hands = 0u64;
         let mut total_events = 0u64;
@@ -767,6 +784,14 @@ impl Database {
             if has_tombstones && hdr.upload_id != 0 && tombstoned.contains(&hdr.upload_id) {
                 tombstoned_hands += hdr.n_hands;
                 continue;
+            }
+            if check_backfill
+                && !needs_formats_backfill
+                && hdr.n_hands > 0
+                && (hdr.format_mask == 0 || (hdr.format_mask & BACKFILL_RELEVANT_FORMAT_MASK) != 0)
+                && dir.join("raw_blocks.zst").is_file()
+            {
+                needs_formats_backfill = true;
             }
             // Header path for totals; per-game/format counts of mixed segments come from
             // `mix_counts.bin` (see below).
@@ -896,6 +921,7 @@ impl Database {
             game_format_counts,
             summary_dirty: manifest.summary_dirty,
             counts_approx,
+            needs_formats_backfill,
         })
     }
 
@@ -1291,6 +1317,29 @@ impl Database {
 
     pub fn manifest(&self) -> &DbManifest {
         &self.manifest
+    }
+
+    /// Returns `true` only when an older DB has live tournament/AoF segments with raw histories
+    /// created before `CURRENT_HEADER_BACKFILL_VERSION` and has not yet run header backfill.
+    pub fn needs_formats_buyins_backfill(&self) -> bool {
+        if self.manifest.header_backfill_version >= CURRENT_HEADER_BACKFILL_VERSION {
+            return false;
+        }
+        let has_tombstones = !self.tombstoned_uploads.is_empty();
+        self.segments.iter().any(|seg| {
+            let hdr = seg.header();
+            if hdr.n_hands == 0 {
+                return false;
+            }
+            if has_tombstones
+                && hdr.upload_id != 0
+                && self.tombstoned_uploads.contains(&hdr.upload_id)
+            {
+                return false;
+            }
+            (hdr.format_mask == 0 || (hdr.format_mask & BACKFILL_RELEVANT_FORMAT_MASK) != 0)
+                && seg.has_raw_text()
+        })
     }
 
     pub fn segments(&self) -> &[SegmentReader] {
@@ -4121,6 +4170,11 @@ impl Database {
             .collect();
 
         if candidates.is_empty() {
+            if self.manifest.header_backfill_version < CURRENT_HEADER_BACKFILL_VERSION {
+                self.manifest.header_backfill_version = CURRENT_HEADER_BACKFILL_VERSION;
+                self.manifest.updated_at = now_unix_secs();
+                self.save_manifest()?;
+            }
             return Ok(HeaderBackfillReport::default());
         }
 
@@ -4259,12 +4313,19 @@ impl Database {
             report.hands_updated = report.hands_updated.saturating_add(updated_len);
         }
 
-        if report.segments_written > 0 {
-            self.manifest.header_migration_epoch =
-                self.manifest.header_migration_epoch.saturating_add(1);
+        if report.segments_written > 0
+            || self.manifest.header_backfill_version < CURRENT_HEADER_BACKFILL_VERSION
+        {
+            if report.segments_written > 0 {
+                self.manifest.header_migration_epoch =
+                    self.manifest.header_migration_epoch.saturating_add(1);
+            }
+            self.manifest.header_backfill_version = CURRENT_HEADER_BACKFILL_VERSION;
             self.manifest.updated_at = now_unix_secs();
             self.save_manifest()?;
-            self.invalidate_disk_bytes_cache();
+            if report.segments_written > 0 {
+                self.invalidate_disk_bytes_cache();
+            }
         }
         Ok(report)
     }
@@ -5254,6 +5315,27 @@ impl Database {
             .get_bulochka_badges_for_hands_players(hand_uids, hero_player_ids)
     }
 
+    pub fn get_bulochka_badges_with_meta_for_hands_players(
+        &self,
+        hand_uids: &[u64],
+        hero_player_ids: Option<&[u64]>,
+    ) -> Result<Vec<BulochkaLocalBadgeRow>> {
+        self.meta
+            .get_bulochka_badges_with_meta_for_hands_players(hand_uids, hero_player_ids)
+    }
+
+    pub fn prune_stale_cabinet_hand_evals(
+        &self,
+        months: &[String],
+        hero_pids: &[u64],
+        keep_hand_uids: &HashSet<u64>,
+        full_prune: bool,
+    ) -> Result<usize> {
+        self.require_writable()?;
+        self.meta
+            .prune_stale_cabinet_hand_evals(months, hero_pids, keep_hand_uids, full_prune)
+    }
+
     pub fn upsert_bulochka_hand_ask(&self, rec: &BulochkaHandAskRecord) -> Result<()> {
         self.require_writable()?;
         self.meta.upsert_bulochka_hand_ask(rec)
@@ -5347,6 +5429,10 @@ impl Database {
             charged_hands,
             error_text,
         )
+    }
+
+    pub fn list_all_bulochka_hand_asks(&self, limit: usize) -> Result<Vec<BulochkaHandAskRecord>> {
+        self.meta.list_all_bulochka_hand_asks(limit)
     }
 }
 
@@ -9175,5 +9261,95 @@ mod tests {
             assert_eq!(db2.segment_idx_by_id.get(&s.segment_id()).copied(), Some(idx));
         }
         assert!(db2.get_hand_by_uid(uid2).unwrap().is_some());
+    }
+
+    #[test]
+    fn v5085_needs_formats_backfill_clears_after_run_and_new_db_clean() {
+        // 1. Brand-new DB with tournament hands -> `needs_formats_buyins_backfill()` is false
+        let mtt_dir = TempDbDir::new("pd_storage_v5085_bf_mtt");
+        {
+            let mut db = Database::open_or_create(&mtt_dir.0).unwrap();
+            let mut hand = make_sample_hand(
+                Room::IPoker,
+                "99001122",
+                1_796_700_100,
+                "HeroBf",
+                "As Kd",
+                "VilBf",
+                "Qc Qh",
+                "VilBf2",
+                "",
+                "<game gamecode=\"99001122\"></game>".to_string(),
+            );
+            hand.hand_rec.format = GameFormat::Mtt as u8;
+            db.ingest_hands("ipoker_bare.xml", vec![hand], vec![]).unwrap();
+            assert!(!db.needs_formats_buyins_backfill());
+        }
+        assert!(!Database::read_lightweight_summary(&mtt_dir.0)
+            .unwrap()
+            .needs_formats_backfill);
+
+        // 2. Simulate legacy DB before header_backfill_version existed (`header_backfill_version = 0`)
+        let manifest_path = mtt_dir.0.join("manifest.json");
+        let mut legacy_manifest: DbManifest =
+            serde_json::from_str(&fs::read_to_string(&manifest_path).unwrap()).unwrap();
+        legacy_manifest.header_backfill_version = 0;
+        fs::write(
+            &manifest_path,
+            serde_json::to_string_pretty(&legacy_manifest).unwrap(),
+        )
+        .unwrap();
+
+        assert!(Database::read_lightweight_summary(&mtt_dir.0)
+            .unwrap()
+            .needs_formats_backfill);
+        {
+            let mut db = Database::open_or_create(&mtt_dir.0).unwrap();
+            assert!(db.needs_formats_buyins_backfill());
+            // Backfill reclassifies 0 hands here (bare XML without tournamentcode), yet clears flag persistently!
+            let rep = db.backfill_hand_headers_with_source(|_, _, _, _| None).unwrap();
+            assert_eq!(rep.hands_updated, 0);
+            assert!(!db.needs_formats_buyins_backfill());
+        }
+        assert!(!Database::read_lightweight_summary(&mtt_dir.0)
+            .unwrap()
+            .needs_formats_backfill);
+        {
+            let ro = Database::open_read_only(&mtt_dir.0).unwrap();
+            assert!(!ro.needs_formats_buyins_backfill());
+        }
+
+        // 3. Legacy pure-Cash DB (`header_backfill_version = 0`) -> does NOT prompt backfill
+        let cash_dir = TempDbDir::new("pd_storage_v5085_bf_cash");
+        {
+            let mut db = Database::open_or_create(&cash_dir.0).unwrap();
+            let hand = make_sample_hand(
+                Room::PokerStars,
+                "88001122",
+                1_796_700_200,
+                "HeroCash",
+                "Ah Kc",
+                "VilCash",
+                "Jd Ts",
+                "VilCash2",
+                "",
+                "PokerStars Hand #88001122: Hold'em No Limit ($1/$2)".to_string(),
+            );
+            db.ingest_hands("cash.txt", vec![hand], vec![]).unwrap();
+        }
+        let cash_manifest_path = cash_dir.0.join("manifest.json");
+        let mut cash_manifest: DbManifest =
+            serde_json::from_str(&fs::read_to_string(&cash_manifest_path).unwrap()).unwrap();
+        cash_manifest.header_backfill_version = 0;
+        fs::write(
+            &cash_manifest_path,
+            serde_json::to_string_pretty(&cash_manifest).unwrap(),
+        )
+        .unwrap();
+        assert!(!Database::read_lightweight_summary(&cash_dir.0)
+            .unwrap()
+            .needs_formats_backfill);
+        let cash_ro = Database::open_read_only(&cash_dir.0).unwrap();
+        assert!(!cash_ro.needs_formats_buyins_backfill());
     }
 }
